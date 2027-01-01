@@ -19,6 +19,7 @@
 
 use crate::util;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -3379,8 +3380,32 @@ impl KeyCase {
             self.skew, self.hot, self.mult, self.modulus, self.key_type.0
         )
     }
+
+    /// The exact number of groups [`sql`](Self::sql) answers over [`SAMPLES`]
+    /// rows, NULL included.
+    fn distinct_groups(&self) -> usize {
+        (0..SAMPLES)
+            .map(|t| {
+                if self.null_every.is_some_and(|every| t % every == 0) {
+                    None
+                } else if t % 100 < self.skew {
+                    Some(self.hot)
+                } else {
+                    Some((t * self.mult) % self.modulus)
+                }
+            })
+            .collect::<HashSet<_>>()
+            .len()
+    }
 }
 
+/// The fewest groups of a random key case. Some partition of at most 4 then
+/// holds 128 of them, and under a uniform bucket hash the chance that they open
+/// fewer than the 25 buckets [`KEY_CASE_CAP`] refuses is under one in a billion.
+const KEY_CASE_MIN_GROUPS: usize = 4 * 128;
+
+/// Random key cases that engage and are refused: at least
+/// [`KEY_CASE_MIN_GROUPS`] groups.
 fn arb_key_case() -> impl proptest::strategy::Strategy<Value = KeyCase> {
     use proptest::prelude::*;
     (
@@ -3403,6 +3428,9 @@ fn arb_key_case() -> impl proptest::strategy::Strategy<Value = KeyCase> {
                 partitions,
             },
         )
+        .prop_filter("fewer than KEY_CASE_MIN_GROUPS groups", |case| {
+            case.distinct_groups() >= KEY_CASE_MIN_GROUPS
+        })
 }
 
 /// Batches of this many rows keep a batch's table working set small beside
@@ -3412,23 +3440,27 @@ const KEY_CASE_BATCH_ROWS: usize = 1024;
 /// The phase 2 cap of every key case: it holds one bucket's table while the
 /// stream drains, and is under the charge of one open
 /// `KEY_CASE_CHUNK_ROWS`-row chunk per bucket (32 x 41,984 bytes for an
-/// `Int16` key), so routing alone is refused whatever the case's groups.
+/// `Int16` key). Routing is refused only in a partition that reaches
+/// [`ENGAGE_GROUPS`] groups and whose rows open enough buckets for their
+/// chunks to pass the cap: 25 of the 32 for an `Int16` key, fewer for a wider
+/// one.
 const KEY_CASE_CAP: usize = 1 << 20;
 const KEY_CASE_CHUNK_ROWS: usize = 4 * SPILL_CHUNK_ROWS;
 
-/// The phase 2 spilled answer for `case` is the in-memory answer, within the
-/// write-once disk bound, and the case spilled.
-async fn check_key_case(case: KeyCase) {
+/// Run `case` with spill on under [`KEY_CASE_CAP`], asserting that the answer
+/// is the in-memory one and has [`KeyCase::distinct_groups`] rows.
+async fn run_key_case(case: &KeyCase) -> SpillRun {
     let sql = case.sql();
     let expected = unspilled_rows(&sql, case.partitions).await;
+    assert_eq!(
+        expected.len(),
+        case.distinct_groups(),
+        "{sql} ({case:?}): rows of the answer against the computed group count"
+    );
     let tuning = BucketedFinalAggregation {
         routed_chunk_rows: KEY_CASE_CHUNK_ROWS,
         ..PHASE_2.tuning()
     };
-    let open_chunks = ravel_sql::routed_chunk_charge(&[case.key_type.1, 8], KEY_CASE_CHUNK_ROWS)
-        .expect("fits")
-        << tuning.bits;
-    assert!(open_chunks > KEY_CASE_CAP, "{open_chunks}");
     let planned = Planned::new(&sql, sql_config(case.partitions, Some(tuning), None)).await;
     let run = run_spilled_with(
         &planned,
@@ -3441,6 +3473,18 @@ async fn check_key_case(case: KeyCase) {
     .await
     .unwrap_or_else(|e| panic!("{sql} ({case:?}): {e}"));
     assert_eq!(run.rows, expected, "{sql} ({case:?})");
+    run
+}
+
+/// The phase 2 spilled answer for `case` is the in-memory answer, within the
+/// write-once disk bound, and the case spilled.
+async fn check_key_case(case: KeyCase) {
+    let sql = case.sql();
+    let open_chunks = ravel_sql::routed_chunk_charge(&[case.key_type.1, 8], KEY_CASE_CHUNK_ROWS)
+        .expect("fits")
+        << PHASE_2.bits;
+    assert!(open_chunks > KEY_CASE_CAP, "{open_chunks}");
+    let run = run_key_case(&case).await;
     assert!(
         run.spilled_rows > 0,
         "{sql} ({case:?}) spilled nothing: {run:?}"
@@ -3450,9 +3494,29 @@ async fn check_key_case(case: KeyCase) {
         &run,
         case.key_type.1 + 8,
         2,
-        case.partitions << tuning.bits,
+        case.partitions << PHASE_2.bits,
         false,
     );
+}
+
+/// 241 groups over 4 partitions leave every partition under [`ENGAGE_GROUPS`]:
+/// the in-memory table answers, and nothing is routed, refused or spilled.
+#[tokio::test]
+async fn bucket_spill_partitions_under_the_engage_threshold_stay_in_memory() {
+    let case = KeyCase {
+        key_type: ("Int16", 2),
+        null_every: None,
+        skew: 52,
+        hot: 6512,
+        mult: 8,
+        modulus: 4000,
+        partitions: 4,
+    };
+    let run = run_key_case(&case).await;
+    assert_eq!(run.rows.len(), 241);
+    assert_eq!(run.routed_rows, 0, "{run:?}");
+    assert_eq!(run.refusals, 0, "{run:?}");
+    assert_eq!(run.spilled_rows, 0, "{run:?}");
 }
 
 proptest::proptest! {
