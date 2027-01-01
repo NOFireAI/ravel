@@ -33,7 +33,8 @@ comments of 2026-12-30 on issue #5567 (8205447380, corrected by 8234207934).
 Marks in every table. **measured 2026-12-27** is a figure from run R2,
 sub-batch ssd 1 (issue #5329, comment 8118715794), recomputed from the five
 servers' logs and raw metric samples. **predicted** names a model or
-arithmetic; no predicted figure has been checked against a build.
+arithmetic; of these, only the fixture figures for today's code have been
+checked against a build (task 2, issue #5967).
 **predicted: chosen** is a threshold that was picked, with no measurement and
 no model behind it. **rebuilt** is a figure computed from the logs for a
 moment between two scrapes, which no sample shows. Where a model gives a
@@ -1526,7 +1527,8 @@ One behaviour change a pull request. Documents land with the behaviour they
 describe. Each task's issue, opened when the task starts, has its crates,
 files, dependencies and risks, and the full text of an acceptance test that
 the table only names.
-Tasks 1a, 8b, 9a and 13 have landed (#5692, #5693, #5694, #5695).
+Tasks 1a, 2, 8b, 9a and 13 have landed (#5692, #5967, #5693, #5694, #5695).
+Test A2t of task 2 passed.
 
 | # | Task | Acceptance tests |
 |---|---|---|
@@ -1648,7 +1650,10 @@ The other fixtures store the object after the hold.
 - Whether the server writes a log line for a refusal on every transport
   today. No log call was found at the refusal sites that were searched.
 
-- No fixture band has been checked against a build. Nothing was compiled.
+- The fixture figures for the refund by piece and for 16 permits. Only T1 was
+  read once under a refund by piece, on a throwaway build: 0 refused, peak
+  294 MiB, as predicted. The figures for today's code are checked; the pull
+  request of issue #5967 has them beside the predicted ones.
 
 ## Reported, not changed
 
