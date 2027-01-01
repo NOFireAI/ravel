@@ -122,7 +122,7 @@ use datafusion::physical_plan::{
 use datafusion::scalar::ScalarValue;
 use ravel_catalog::ColumnStatsRequest;
 
-use crate::declared::{DeclaredColumn, DeclaredType};
+use crate::declared::{DeclaredColumn, DeclaredType, attribute_named};
 use crate::logs_pushdown::{filter_has_row_filter, filter_is_exact};
 use crate::logs_scan::{
     DeclaredColumnSum, DeclaredGroupCounts, DeclaredNotEqualCount, FigureCarrier, LogsScanExec,
@@ -523,7 +523,7 @@ pub(crate) fn logical_aggregate_answerable<'a>(
             for col in calls.iter().filter_map(StatsAggregate::col) {
                 if !sums
                     .iter()
-                    .any(|seen| matches!(seen, StampFigure::Sum(c) if c.key == col.key))
+                    .any(|seen| matches!(seen, StampFigure::Sum(c) if c.name() == col.name()))
                 {
                     sums.push(StampFigure::Sum(col));
                 }
@@ -534,7 +534,7 @@ pub(crate) fn logical_aggregate_answerable<'a>(
             let key = declared_named(declared, &key.name).filter(|col| not_str(col))?;
             // The q08 counts read the `.cstat` dictionary, never a stamp.
             Some((
-                ColumnStatsRequest::summary_only().with_dictionary(key.key.as_str()),
+                ColumnStatsRequest::summary_only().with_dictionary(key.name()),
                 None,
             ))
         }
@@ -552,11 +552,11 @@ pub(crate) fn logical_aggregate_answerable<'a>(
         let mut request = ColumnStatsRequest::summary_only();
         if !unknown.is_empty() {
             for (col, _) in not_equal.iter().filter(|(col, _)| not_str(col)) {
-                request.add_dictionary(col.key.as_str());
+                request.add_dictionary(col.name());
             }
             for conjunct in &unknown {
                 for col in non_str_declared_named(conjunct, declared) {
-                    request.add_dictionary(col.key.as_str());
+                    request.add_dictionary(col.name());
                 }
             }
             return (!request.is_summary_only()).then_some(AdmittedAggregate {
@@ -566,7 +566,7 @@ pub(crate) fn logical_aggregate_answerable<'a>(
         }
         return match not_equal.as_slice() {
             [(col, literal)] if not_str(col) => Some(AdmittedAggregate {
-                request: request.with_dictionary(col.key.as_str()),
+                request: request.with_dictionary(col.name()),
                 stamp_figures: own_typed_literal(col, literal)
                     .map(|literal| vec![StampFigure::NotEqual(col, literal)]),
             }),
@@ -775,7 +775,7 @@ fn logical_not_equal_parts<'a, 'e>(
 
 /// The declared column whose key is `name`.
 fn declared_named<'a>(declared: &'a [DeclaredColumn], name: &str) -> Option<&'a DeclaredColumn> {
-    declared.iter().find(|d| d.key == name)
+    attribute_named(declared, name)
 }
 
 /// Try to rewrite one node. Returns it unchanged unless it is a Final-output

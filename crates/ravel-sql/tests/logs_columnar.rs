@@ -39,7 +39,8 @@ use ravel_codec::encoding::Enc;
 use ravel_logseg::block::{ColumnPlan, write_block};
 use ravel_logseg::field_dir::FieldDir;
 use ravel_logseg::footer::{
-    COMP_NONE, LogFooter, SectionDesc, kind, open as open_footer, write_footer_and_trailer,
+    COMP_NONE, LogFooter, SectionDesc, VERSION_6, WriteVersion, kind, open as open_footer,
+    write_footer_and_trailer,
 };
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::reader::read_section;
@@ -47,8 +48,8 @@ use ravel_logseg::record::{ColumnValue, ResolvedRow};
 use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::writer::{BlocksBuilder, ObjectIdentity};
 use ravel_logseg::{
-    AttrValue, FieldSel, FieldType, LogRecord, Predicate, RlogConfig, RlogWriter,
-    stream_attrs_bytes,
+    AttrValue, BodyPathColumn, BodyPathType, FieldSel, FieldType, LogRecord, Predicate, RlogConfig,
+    RlogWriter, stream_attrs_bytes,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
@@ -355,6 +356,8 @@ struct ScanRun {
     pages_decoded: usize,
     pages_skipped: usize,
     reopens: usize,
+    /// Objects, rows and body bytes read through the body-path fallback.
+    body_path_fallback: [usize; 3],
 }
 
 /// Execute a `LogsScanExec` directly over `segments` with the given projection,
@@ -430,6 +433,11 @@ async fn run_scan_on(
         pages_decoded: count("pages_decoded"),
         pages_skipped: count("pages_skipped"),
         reopens: count("reopens"),
+        body_path_fallback: [
+            count("body_path_fallback_objects"),
+            count("body_path_fallback_rows"),
+            count("body_path_fallback_body_bytes"),
+        ],
         batches,
     }
 }
@@ -730,6 +738,154 @@ proptest! {
             let want = rows(&row.batches, &scenario.projection, &declared);
             let got = rows(&fast.batches, &scenario.projection, &declared);
             prop_assert_eq!(got, want, "fast path output must equal the row path exactly");
+            Ok(())
+        })?;
+    }
+}
+
+// --- body columns ----------------------------------------------------------
+
+/// Three body columns (ADR-5699), each named like an attribute the corpus
+/// sets, and one attribute column.
+fn body_declared_columns() -> Vec<DeclaredColumn> {
+    let path = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+    vec![
+        DeclaredColumn::from_body_path("dur", path(&["n"]), BodyPathType::I64),
+        DeclaredColumn::from_body_path("name", path(&["s"]), BodyPathType::Str),
+        DeclaredColumn::from_body_path("ok", path(&["o", "b"]), BodyPathType::Bool),
+        DeclaredColumn::new("blob", DeclaredType::Bytes),
+    ]
+}
+
+/// JSON bodies with and without each path, at the declared type and at
+/// others, among bodies that are not JSON.
+fn arb_json_body() -> impl Strategy<Value = String> {
+    let n = prop::sample::select(vec!["", r#""n":7,"#, r#""n":2.5,"#, r#""n":"x","#]);
+    let s = prop::sample::select(vec!["", r#""s":"timeout","#, r#""s":"","#, r#""s":1,"#]);
+    let o = prop::sample::select(vec![r#""o":{"b":true}"#, r#""o":{"b":0}"#, r#""o":[]"#]);
+    prop_oneof![
+        4 => (n, s, o).prop_map(|(n, s, o)| format!("{{{n}{s}{o}}}")),
+        1 => arb_body(),
+        1 => Just(String::new()),
+    ]
+}
+
+/// Encode `records` as RLOG 5 (`listed` absent) or as RLOG 6 listing the paths
+/// of `listed`.
+fn encode_body_form(records: &[LogRecord], listed: Option<&[DeclaredColumn]>) -> Vec<u8> {
+    let mut w = RlogWriter::new(small_blocks(), identity());
+    if let Some(listed) = listed {
+        let paths = listed
+            .iter()
+            .filter_map(|c| {
+                let ty = match c.ty {
+                    DeclaredType::I64 => BodyPathType::I64,
+                    DeclaredType::Str => BodyPathType::Str,
+                    DeclaredType::Bool => BodyPathType::Bool,
+                    DeclaredType::Bytes => return None,
+                };
+                Some(BodyPathColumn {
+                    path: c.body_path()?.to_vec(),
+                    ty,
+                    postings: false,
+                    key_index: false,
+                })
+            })
+            .collect();
+        w = w
+            .with_write_version(WriteVersion::new(VERSION_6).expect("version 6"))
+            .with_body_paths(paths);
+    }
+    for r in records {
+        w.push(r.clone()).expect("push");
+    }
+    w.finish().expect("finish")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+    /// The same equality with body columns declared, over a table of RLOG 5,
+    /// RLOG 6 listing no path and RLOG 6 listing some of them. Both paths also
+    /// report the same fallback figures.
+    #[test]
+    fn columnar_fast_path_matches_row_path_with_body_columns(
+        scenario in arb_scenario(),
+        bodies in prop::collection::vec(arb_json_body(), 12),
+        listed in 0usize..=3,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let declared = body_declared_columns();
+            let records: Vec<LogRecord> = scenario
+                .records
+                .iter()
+                .zip(&bodies)
+                .map(|(spec, body)| LogRecord { body: body.clone(), ..build_record(spec) })
+                .collect();
+            let min = records.iter().map(|r| r.ts_ns).min().expect("nonempty");
+            let max = records.iter().map(|r| r.ts_ns).max().expect("nonempty");
+            let store = MemoryStore::new();
+            let mut segments = Vec::new();
+            for (key, form) in [
+                ("logs/v5.rlog", None),
+                ("logs/v6.rlog", Some(&declared[..0])),
+                ("logs/v6-listed.rlog", Some(&declared[..listed])),
+            ] {
+                let bytes = encode_body_form(&records, form);
+                segments.push(put_object(&store, key, bytes, min, max, records.len()).await);
+            }
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(store);
+            let content: Vec<Predicate> = scenario
+                .word
+                .clone()
+                .map(|w| Predicate::HasWord { field: FieldSel::Body, word: w })
+                .into_iter()
+                .collect();
+            let run = |erasure| {
+                run_scan(
+                    Arc::clone(&store),
+                    segments.clone(),
+                    declared.clone(),
+                    Some(scenario.projection.clone()),
+                    content.clone(),
+                    erasure,
+                )
+            };
+            let fast = run(Vec::new()).await;
+            let row = run(no_match_erasure()).await;
+
+            let n = total_rows(&fast.batches);
+            prop_assert_eq!(fast.rowpath_batches, 0);
+            prop_assert_eq!(fast.columnar_batches > 0, n > 0);
+            prop_assert_eq!(row.columnar_batches, 0);
+            prop_assert_eq!(row.rowpath_batches > 0, n > 0);
+            prop_assert_eq!(
+                rows(&fast.batches, &scenario.projection, &declared),
+                rows(&row.batches, &scenario.projection, &declared)
+            );
+            prop_assert_eq!(fast.body_path_fallback, row.body_path_fallback);
+
+            if content.is_empty() {
+                let projected: Vec<&DeclaredColumn> = scenario
+                    .projection
+                    .iter()
+                    .filter_map(|i| declared.get(i.checked_sub(FIRST_DECLARED_COL)?))
+                    .filter(|c| c.body_path().is_some())
+                    .collect();
+                let unlisted = projected
+                    .iter()
+                    .any(|c| !declared[..listed].contains(c));
+                let objects = if projected.is_empty() { 0 } else { 2 + usize::from(unlisted) };
+                let bytes: usize = records.iter().map(|r| r.body.len()).sum();
+                prop_assert_eq!(
+                    fast.body_path_fallback,
+                    [objects, objects * records.len(), objects * bytes]
+                );
+            }
             Ok(())
         })?;
     }

@@ -908,7 +908,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                 if body_arm {
                     set.insert(COL_BODY);
                 }
-                set
+                Arc::new(set)
             }),
             arms: compiled,
             deferred,
@@ -1511,7 +1511,7 @@ pub struct BlockScan {
     /// ids are self-generated and dense (docs on [`ColumnIdSet`]), so this
     /// re-collects `resolve`'s std `HashSet<u32>` into the crate's faster set
     /// rather than paying SipHash on every page of every block decoded.
-    columns: Option<ColumnIdSet>,
+    columns: Option<Arc<ColumnIdSet>>,
     /// The exact content filter, its arms resolved against the directories
     /// once per scan and evaluated per decoded block ([`block_survivors`]).
     arms: Vec<Arm>,
@@ -1720,7 +1720,8 @@ impl BlockScan {
         Ok(Some(
             ColumnarBlockView::new(&self.stream_dir, &self.field_dir, decoded, &self.surviving)
                 .with_served(&self.served)
-                .with_pins(&self.pins),
+                .with_pins(&self.pins)
+                .with_selected(self.columns.as_deref()),
         ))
     }
 
@@ -1760,7 +1761,7 @@ impl BlockScan {
             field_dir: Arc::clone(&self.field_dir),
             block,
             rows,
-            projected: !strict,
+            columns: self.columns.clone(),
         }))
     }
 
@@ -1886,7 +1887,7 @@ impl BlockScan {
             &validate,
             &cached,
             &self.plans,
-            self.columns.as_ref(),
+            self.columns.as_deref(),
         )?;
         drop(cached);
         if let Some(attach) = cache {
@@ -1957,9 +1958,9 @@ pub struct RowBlock {
     block: DecodedBlock,
     /// Block row positions of the surviving rows, ascending.
     rows: Vec<usize>,
-    /// Whether the scan decoded a column subset, so [`Self::gather`] would
-    /// read a skipped column as absent.
-    projected: bool,
+    /// The column ids the scan decoded, `None` for all. With a subset
+    /// [`Self::gather`] would read a skipped column as absent.
+    columns: Option<Arc<ColumnIdSet>>,
 }
 
 impl std::fmt::Debug for RowBlock {
@@ -1974,7 +1975,7 @@ impl std::fmt::Debug for RowBlock {
 impl RowBlock {
     /// A view of every surviving row, surviving row `i` at index `i`.
     pub fn view(&self) -> ColumnarBlockView<'_> {
-        ColumnarBlockView::new(&self.stream_dir, &self.field_dir, &self.block, &self.rows)
+        self.view_over(&self.rows)
     }
 
     /// A view of the block rows `rows` only, row `rows[i]` at index `i`.
@@ -1983,6 +1984,7 @@ impl RowBlock {
     /// column.
     pub fn view_over<'a>(&'a self, rows: &'a [usize]) -> ColumnarBlockView<'a> {
         ColumnarBlockView::new(&self.stream_dir, &self.field_dir, &self.block, rows)
+            .with_selected(self.columns.as_deref())
     }
 
     /// Block row positions of the surviving rows, ascending.
@@ -2006,7 +2008,7 @@ impl RowBlock {
         &self,
         range: std::ops::Range<usize>,
     ) -> Result<crate::ColumnarLogBatch, LogSegError> {
-        if self.projected {
+        if self.columns.is_some() {
             return Err(LogSegError::LimitExceeded(
                 "gather needs a block decoded with every column".into(),
             ));

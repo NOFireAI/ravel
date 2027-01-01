@@ -43,6 +43,8 @@ pub struct ColumnSelection {
     attrs: BTreeSet<String>,
     /// Requested body-path columns, resolved per object against FIELD_DIR.
     body_paths: BTreeSet<(Vec<String>, BodyPathType)>,
+    /// Decode `body` in an object without the column of one of `body_paths`.
+    body_for_missing_path: bool,
 }
 
 impl ColumnSelection {
@@ -57,6 +59,7 @@ impl ColumnSelection {
             fixed: BTreeSet::new(),
             attrs: BTreeSet::new(),
             body_paths: BTreeSet::new(),
+            body_for_missing_path: false,
         }
     }
 
@@ -70,6 +73,7 @@ impl ColumnSelection {
             fixed: BTreeSet::new(),
             attrs: BTreeSet::new(),
             body_paths: BTreeSet::new(),
+            body_for_missing_path: false,
         }
     }
 
@@ -167,6 +171,19 @@ impl ColumnSelection {
         self
     }
 
+    /// Decode what answers body path `path` at type `ty` in any object: its
+    /// column where the object has one, `body` where it does not. The choice is
+    /// made per object by [`resolve`](Self::resolve), so the fetch and the
+    /// decode make the same one. In a selection built with this, an object
+    /// without the column of a path named by [`with_body_path`](Self::with_body_path)
+    /// decodes `body` too.
+    #[must_use]
+    pub fn with_body_path_or_body(self, path: Vec<String>, ty: BodyPathType) -> Self {
+        let mut sel = self.with_body_path(path, ty);
+        sel.body_for_missing_path = true;
+        sel
+    }
+
     fn with_fixed(mut self, column_id: u32) -> Self {
         self.fixed.insert(column_id);
         self
@@ -222,8 +239,14 @@ impl ColumnSelection {
             }
         }
         for (path, ty) in &self.body_paths {
-            if let Some(e) = field_dir.body_path_column(path, *ty) {
-                out.insert(e.column_id);
+            match field_dir.body_path_column(path, *ty) {
+                Some(e) => {
+                    out.insert(e.column_id);
+                }
+                None if self.body_for_missing_path => {
+                    out.insert(COL_BODY);
+                }
+                None => {}
             }
         }
         Some(out)

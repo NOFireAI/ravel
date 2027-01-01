@@ -4451,8 +4451,17 @@ their version byte, an error rather than wrong rows. A count of 0 or over 1,024,
 keys out of order, is `InvalidKeySet`. Versions 8 to 11 encode byte for byte
 as before version 12 existed, each pinned by a golden-bytes test
 (`version_11_bytes_unchanged_and_version_12_carries_key_set`). Each surface
-decodes its own set: the client surface versions 8, 9 and 10, the slice
-surface 8, 9, 11 and 12. A version 11 or 12 ticket on the client surface is
+decodes its own set: the client surface versions 8, 9, 10 and 13, the slice
+surface 8, 9, 11, 12 and 13. Version 13 is a ticket that declares a body
+column (see [Declared body columns](#declared-body-columns-adr-5699)):
+the byte 13, then the version the ticket would have without one, then that
+version's layout with a source after each column the ticket declares, and for a
+body column its path. The second byte is held to the surface's own set as well. A ticket
+without a body column keeps its version and its bytes. A worker on version 12
+refuses a version 13 ticket on its version byte; read under its own layout, the
+column would be the attribute of the same name
+(`a_body_column_round_trips_as_version_13`,
+`version_13_wire_bytes_are_pinned`). A version 11 or 12 ticket on the client surface is
 refused as an unsupported version, as a version 10 ticket is on the slice
 surface. Each surface mints only its own set: `FlightTicket::encode_for_surface`, which
 `SqlTicketKeys` and the coordinator's slice client mint through, refuses a
@@ -5951,6 +5960,18 @@ and block-level reported independently:
   `NOT LIKE '%literal%'` arm (`Predicate::Contains`, ADR-2773 contains-arm
   amendment) tested for its needle: a dictionary entry once per test, a
   plain-page cell once. 0 when no such arm was pushed.
+- `bodyPathFallbackObjects`, `bodyPathFallbackRows` and
+  `bodyPathFallbackBodyBytes`: the log objects whose body text a scan read for
+  a declared body column because the object has no column of the path and type,
+  the rows it built that way, and the body text bytes of those rows,
+  decompressed. An object is counted once in a scan however many partitions
+  read it, and a body once however many body columns are read from it. The
+  columnar path builds a block's columns before it applies the filters the scan
+  evaluates itself (`<>` and `i64` `=` on a declared attribute), so there the
+  rows and bytes include rows those filters drop. The row path filters first
+  and does not count them. All
+  three are 0 when every object the scan read has the columns
+  (`fallback_rows_and_bytes_are_reported`).
 - `strCellsValidated`: string cells the scan UTF-8 validated, in two
   halves. The reader's half is every string dictionary entry it validated,
   once per validation, on either path, so undeclared attribute columns'
@@ -5991,7 +6012,7 @@ and block-level reported independently:
 The two key-index counts are 0 for a statement with no spans
 `trace_id =` lookup and are sums over every spans scan in the plan. The two
 carrier counts are 0 for a statement with no metadata-only answer. The
-other twenty-four counts after `segments` are 0 for a statement with no logs scan.
+other counts after `segments` are 0 for a statement with no logs scan.
 They are sums over every logs scan in the plan (`stats.timings.scans`),
 while `segments` counts every segment of every resolved snapshot. With one
 scan, `segmentsPrunedByStats` is a subset of `segments`; with two, each scan
@@ -8168,6 +8189,53 @@ pages it needs. Moving an equality predicate from
 index (subject to the section-version caveat above). Declare for typed
 comparisons and aggregates, which the map cannot express at all.
 
+#### Declared body columns (ADR-5699)
+
+A column of the declared list can read a path inside the JSON body instead of an
+attribute. `DeclaredColumn::from_body_path` takes the SQL name, the path and
+the type (`str`, `i64` or `bool`) as three separate facts. The server does not
+build such a column yet: the list it resolves for a tenant holds the tenant's
+attribute declarations only, so this section describes the library and not a
+statement a client can send.
+
+**One route per object.** A scan decides for each object, by the full
+`(path, type)` pair in its FIELD_DIR:
+
+- The object has the column: the column is read, and the body is not fetched
+  for it (`body_is_not_fetched_for_an_object_that_lists_the_path`). A block
+  without a page of the column holds nulls and is not a fallback.
+- It does not (RLOG 5, RLOG 6 that does not list the path, or the path at
+  another type only): the values come from the body text of its rows, through
+  the function ingest extracts with. Every such column of a statement is read
+  in one scan of each body.
+
+Both routes return the same rows
+(`column_route_and_fallback_route_return_identical_rows`), on the columnar path
+and on the row path
+(`columnar_fast_path_matches_row_path_with_body_columns`). A block whose scan
+selected neither the column nor the body is an internal error, not nulls.
+
+**Separate from attributes.** The SQL name of a body column is not looked up
+as an attribute. `attrs['k']` and the `attrs` map hold attributes only,
+whatever body column is named `k`. Two columns of one name, a fixed column's
+included, make a `logs` statement fail with
+`ValidationError::DuplicateLogsColumn`. ES|QL binds the same list, so a body
+column has its SQL name there too.
+
+**What a body column does not have yet.** A predicate on one is a residual
+filter: it is not pushed into the reader, prunes no segment and no block, and
+gives no key to the KEY_IDX probe. A conjunct on another column of the same
+statement still prunes. No statistic describes a body column, so `MIN`,
+`MAX` and `COUNT` over one scan
+(`a_body_column_prunes_nothing_and_is_read_by_the_scan`).
+
+**Seeing the fallback.** The three `bodyPathFallback` figures of
+`stats.pruning` count its objects, rows and body bytes. A plan shown after it
+ran has `body_path_fallback=[...]` on its `LogsScanExec` line: the first ten
+fallback objects in key order, then `and N more`
+(`analysed_plan_names_objects_on_the_fallback_route`). A plan that has not run
+has opened no object and names none.
+
 #### Exact-key probe (KEY_IDX tier 1, ADR-2707 decision 5)
 
 An equality on a declared `i64`, `str` or `bytes` column, or on `trace_id`,
@@ -8784,7 +8852,9 @@ does not sort. What makes a row ref resolvable is that pruning never consults
 the column selection, so both phases see the same surviving blocks in the same
 order, and the object is immutable with the etag pinned across the read. The
 rule declines under a pending selective erasure, where scan-layer exclusion
-would shift surviving-row positions between the phases.
+would shift surviving-row positions between the phases. It also declines when
+the statement projects or filters on a declared body column: phase 2 builds its
+rows from records, which do not say whether their object has the column.
 
 What it costs is at most `k` logical block fetches (winners in one block
 share a fetch); the object-store requests behind them depend on the fetch

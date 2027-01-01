@@ -160,10 +160,8 @@ fn try_rewrite(root: &Arc<dyn ExecutionPlan>) -> DFResult<Option<Arc<dyn Executi
     };
 
     // Only a scan that could otherwise take the columnar path, and that this
-    // rule has not already rewritten. `late_materialization_candidate` is
-    // exactly "no pending erasure and not itself a row-ref phase 1", both of
-    // which this rewrite also requires.
-    if scan.has_attr_keys() || !scan.late_materialization_candidate() {
+    // rule has not already rewritten.
+    if scan.has_attr_keys() || !scan.attrs_per_key_candidate() {
         return Ok(None);
     }
 

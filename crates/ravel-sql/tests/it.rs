@@ -84,6 +84,8 @@ mod io_shape_accounting;
 mod labels_dict_compaction;
 #[path = "live_accounting.rs"]
 mod live_accounting;
+#[path = "logs_body_columns.rs"]
+mod logs_body_columns;
 #[path = "logs_body_regex.rs"]
 mod logs_body_regex;
 #[path = "logs_columnar.rs"]

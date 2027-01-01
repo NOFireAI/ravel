@@ -2639,14 +2639,8 @@ mod describe_data {
     #[tokio::test]
     async fn logs_declared_columns_and_indexed_keys_are_the_tenant_declarations() {
         let declared = StaticDeclaredColumns::new(vec![
-            DeclaredColumn {
-                key: "service.version".to_string(),
-                ty: DeclaredType::Str,
-            },
-            DeclaredColumn {
-                key: "http.status".to_string(),
-                ty: DeclaredType::I64,
-            },
+            DeclaredColumn::new("service.version", DeclaredType::Str),
+            DeclaredColumn::new("http.status", DeclaredType::I64),
         ])
         .with_key_index(KeyIndexDeclaration {
             columns: vec!["http.status".to_string()],

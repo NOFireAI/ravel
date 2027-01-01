@@ -1189,6 +1189,10 @@ struct ColumnarBlockJob {
     /// [`BlockMetrics::str_cells_validated`], which the build adds its
     /// plain-page validations to.
     str_cells_validated: Count,
+    /// The object's key and the partition's [`BlockMetrics::body_fallback`],
+    /// for the body columns the build reads from body text.
+    object: String,
+    body_fallback: BodyFallback,
     /// Panic inside the gate job instead of running it.
     #[cfg(test)]
     panic_for_test: bool,
@@ -1239,6 +1243,8 @@ impl ColumnarBlockJob {
                         }),
                         &self.str_values,
                         &self.str_cells_validated,
+                        &self.object,
+                        &self.body_fallback,
                     )
                 });
                 let filtered = built.and_then(|batches| match &self.row_filters {
@@ -2193,6 +2199,7 @@ impl LogScanStream {
             erasure: &self.erasure,
             key,
             attrs_built: &self.blocks.attrs_rows_built,
+            body_fallback: &self.blocks.body_fallback,
         };
         let batch = loop {
             if *pos >= block.len() {
@@ -3088,6 +3095,12 @@ impl LogScanStream {
                                 block,
                                 str_values: Arc::clone(&this.str_values),
                                 str_cells_validated: this.blocks.str_cells_validated.clone(),
+                                object: this
+                                    .current_seg
+                                    .as_ref()
+                                    .map(|s| s.data_object_key.clone())
+                                    .unwrap_or_default(),
+                                body_fallback: this.blocks.body_fallback.clone(),
                                 #[cfg(test)]
                                 panic_for_test: take_columnar_job_panic(
                                     this.current_seg

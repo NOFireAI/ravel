@@ -22,6 +22,11 @@ use ravel_logseg::decoded_cache::{MemoSource, ReservationCell, StrBuffers, Value
 /// NULL for an absent key or a variant that does not match the declared type,
 /// never a cast (ADR-0090 decision 7), with the one `bytes` normalization of a
 /// `List`/`Map` value through [`canonical_value_bytes`].
+///
+/// A declared body column is refused: records do not say which columns their
+/// object extracted, so this cannot choose the column's route.
+/// [`LogsScanExec::late_materialization_candidate`] keeps every scan
+/// projecting one off this path.
 pub(super) fn build_batch(
     records: &[LogRecord],
     schema: SchemaRef,
@@ -38,6 +43,13 @@ pub(super) fn build_batch(
     let needs_merged = projection
         .iter()
         .any(|&i| i == LOG_COL_ATTRS || i >= FIRST_DECLARED_COL);
+    if let Some((dc, _)) = projection.iter().find_map(|&i| body_column_at(i, declared)) {
+        return Err(SqlError::Internal(format!(
+            "body column {:?} cannot be built from fetched records",
+            dc.name()
+        ))
+        .into());
+    }
     let merged: Vec<Vec<(String, AttrValue)>> = if needs_merged {
         let mut v = Vec::with_capacity(records.len());
         for r in records {
@@ -188,7 +200,10 @@ pub(super) fn build_batch(
 /// column reads identically to the same logical value that overflowed into
 /// `attrs_raw` and decoded back as `List`/`Map`.
 fn declared_column_array(dc: &DeclaredColumn, merged: &[Vec<(String, AttrValue)>]) -> ArrayRef {
-    declared_values_array(dc, merged.iter().map(|row| find_attr(row, &dc.key)))
+    declared_values_array(
+        dc,
+        merged.iter().map(|row| find_attr(row, dc.attribute_key()?)),
+    )
 }
 
 /// [`declared_column_array`] over each row's already-resolved value for the
@@ -358,8 +373,8 @@ impl<'a> KeyCells<'a> {
 
 /// The attribute key the column at projection index `index` reads, mirroring
 /// [`build_batch`]'s dispatch: `attr_keys[index - full_len]` at or past
-/// `full_len`, else the declared column at `index - FIRST_DECLARED_COL`, else
-/// none (a fixed column).
+/// `full_len`, else the declared attribute column at
+/// `index - FIRST_DECLARED_COL`, else none (a fixed column or a body column).
 fn projected_key<'k>(
     index: usize,
     declared: &'k [DeclaredColumn],
@@ -372,7 +387,7 @@ fn projected_key<'k>(
     index
         .checked_sub(FIRST_DECLARED_COL)
         .and_then(|k| declared.get(k))
-        .map(|dc| dc.key.as_str())
+        .and_then(DeclaredColumn::attribute_key)
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +479,28 @@ pub(super) struct RowBatchShape<'s> {
     /// Counts the rows whose `attrs` map the build materialized
     /// ([`BlockMetrics::attrs_rows_built`]).
     pub(super) attrs_built: &'s Count,
+    /// Counts what the build's body columns read from body text.
+    pub(super) body_fallback: &'s BodyFallback,
+}
+
+impl RowBatchShape<'_> {
+    /// [`body_columns`] of this shape over view rows `start..end`.
+    fn body_columns(
+        &self,
+        view: &ColumnarBlockView<'_>,
+        start: usize,
+        end: usize,
+    ) -> DFResult<HashMap<usize, ArrayRef>> {
+        body_columns(
+            view,
+            self.projection,
+            self.declared,
+            start,
+            end,
+            self.key,
+            self.body_fallback,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -750,12 +787,7 @@ fn build_filter_columns(
     }
     let erasure = !shape.erasure.is_empty();
     if keys.is_empty() && !erasure {
-        let mut columns = Vec::with_capacity(shape.projection.len());
-        for &idx in shape.projection {
-            columns.push(fixed_column_array(&view, idx, start, end)?.ok_or_else(|| {
-                DataFusionError::Internal(format!("logs scan projection index {idx} out of range"))
-            })?);
-        }
+        let columns = keyless_columns(&view, start, end, shape)?;
         return Ok(FilterPass {
             columns,
             kept: (start..end).collect(),
@@ -900,10 +932,15 @@ fn build_filter_columns(
         kept_rows = block_rows(block, &kept);
         (block.view_over(&kept_rows), 0, kept_rows.len())
     };
+    let bodies = shape.body_columns(&fixed_view, fixed_start, fixed_end)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(shape.projection.len());
     for &idx in shape.projection {
         if let Some(array) = fixed_column_array(&fixed_view, idx, fixed_start, fixed_end)? {
             columns.push(array);
+            continue;
+        }
+        if let Some(array) = bodies.get(&idx) {
+            columns.push(Arc::clone(array));
             continue;
         }
         let cells = slot_of_index
@@ -912,6 +949,30 @@ fn build_filter_columns(
         columns.push(keyed_column_array(idx, cells, shape)?);
     }
     Ok(FilterPass { columns, kept, raw })
+}
+
+/// The columns of a projection without an attribute, over view rows
+/// `start..end`: fixed columns and body columns.
+fn keyless_columns(
+    view: &ColumnarBlockView<'_>,
+    start: usize,
+    end: usize,
+    shape: &RowBatchShape<'_>,
+) -> DFResult<Vec<ArrayRef>> {
+    let bodies = shape.body_columns(view, start, end)?;
+    shape
+        .projection
+        .iter()
+        .map(|&idx| {
+            fixed_column_array(view, idx, start, end)?
+                .or_else(|| bodies.get(&idx).map(Arc::clone))
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "logs scan projection index {idx} out of range"
+                    ))
+                })
+        })
+        .collect()
 }
 
 /// The first entry of `attrs` under `key`, the one the attrs merge keeps.
@@ -1015,7 +1076,10 @@ fn build_row_columns(
     let attrs_projected = shape.projection.contains(&LOG_COL_ATTRS);
     let needs_attrs = !shape.erasure.is_empty()
         || attrs_projected
-        || shape.projection.iter().any(|&i| i >= FIRST_DECLARED_COL);
+        || shape
+            .projection
+            .iter()
+            .any(|&i| projected_key(i, shape.declared, shape.attr_keys, shape.full_len).is_some());
     if !needs_attrs {
         let mapped: Vec<usize>;
         let (fixed_view, fixed_start, fixed_end) = match rows {
@@ -1025,16 +1089,7 @@ fn build_row_columns(
                 (block.view_over(&mapped), 0, mapped.len())
             }
         };
-        let mut columns = Vec::with_capacity(shape.projection.len());
-        for &idx in shape.projection {
-            columns.push(
-                fixed_column_array(&fixed_view, idx, fixed_start, fixed_end)?.ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "logs scan projection index {idx} out of range"
-                    ))
-                })?,
-            );
-        }
+        let columns = keyless_columns(&fixed_view, fixed_start, fixed_end, shape)?;
         return Ok((columns, None));
     }
 
@@ -1249,10 +1304,15 @@ fn build_row_columns(
         kept_rows = block_rows(block, &kept);
         (block.view_over(&kept_rows), 0, kept_rows.len())
     };
+    let bodies = shape.body_columns(&fixed_view, fixed_start, fixed_end)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(shape.projection.len());
     for &idx in shape.projection {
         if let Some(array) = fixed_column_array(&fixed_view, idx, fixed_start, fixed_end)? {
             columns.push(array);
+            continue;
+        }
+        if let Some(array) = bodies.get(&idx) {
+            columns.push(Arc::clone(array));
             continue;
         }
         let array: ArrayRef = if idx == LOG_COL_ATTRS {
@@ -2442,6 +2502,8 @@ fn winner_at<'a>(
 /// cursors with no per-cell column lookup (#875).
 struct DeclaredPlan<'d, 'a> {
     dc: &'d DeclaredColumn,
+    /// The attribute `dc` reads.
+    key: &'d str,
     /// The raw FIELD_DIR columns of this key, across all stored types. Kept for
     /// their type bytes, which order the occurrences ([`winner_at`]).
     cols: Vec<AttrColumn>,
@@ -2455,20 +2517,23 @@ struct DeclaredPlan<'d, 'a> {
 }
 
 impl<'d, 'a> DeclaredPlan<'d, 'a> {
-    fn build(view: &ColumnarBlockView<'a>, dc: &'d DeclaredColumn) -> DeclaredPlan<'d, 'a> {
-        let cols: Vec<AttrColumn> = view.attr_columns_for(&dc.key).collect();
+    /// `None` for a body column, which reads no attribute.
+    fn build(view: &ColumnarBlockView<'a>, dc: &'d DeclaredColumn) -> Option<DeclaredPlan<'d, 'a>> {
+        let key = dc.attribute_key()?;
+        let cols: Vec<AttrColumn> = view.attr_columns_for(key).collect();
         let declared_ty = declared_field_type(dc.ty);
         let matching_idx = cols.iter().position(|c| c.ty == declared_ty);
         let cursors = cols
             .iter()
             .map(|&c| DeclaredCursor::resolve(view, c))
             .collect();
-        DeclaredPlan {
+        Some(DeclaredPlan {
             dc,
+            key,
             cols,
             cursors,
             matching_idx,
-        }
+        })
     }
 
     /// The cursor over the declared-type column, if any.
@@ -2630,7 +2695,7 @@ impl<'p, 'd, 'a> DeclaredResolver<'p, 'd, 'a> {
             std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let resource = resource_attrs(view, cache, stream_ref)?;
-                let value = find_attr(resource, &self.plan.dc.key).cloned();
+                let value = find_attr(resource, self.plan.key).cloned();
                 self.resolve_count += 1;
                 Ok(e.insert(value))
             }
@@ -3235,7 +3300,7 @@ fn build_attr_key_columnar_array(
 /// A UTF-8 log field (`body`, `severity_text`) read from the view; a violation
 /// is the same client-visible corruption class the row path's `string_from_bytes`
 /// produces, never a panic or silently-wrong data.
-fn view_str(bytes: &[u8]) -> DFResult<&str> {
+pub(super) fn view_str(bytes: &[u8]) -> DFResult<&str> {
     std::str::from_utf8(bytes)
         .map_err(|_| SqlError::CorruptStreamAttrs("log text field not utf-8".to_string()).into())
 }
@@ -3262,6 +3327,8 @@ pub(super) fn build_columnar_batches(
     row_refs: Option<RowRefRange>,
     str_values: &SharedStrValuesCache,
     str_cells_validated: &Count,
+    object: &str,
+    body_fallback: &BodyFallback,
 ) -> DFResult<Vec<RecordBatch>> {
     let n = view.surviving_count();
     // Resolve each projected declared column's FIELD_DIR columns to cursors once
@@ -3273,8 +3340,9 @@ pub(super) fn build_columnar_batches(
     for &idx in projection {
         if (FIRST_DECLARED_COL..full_len).contains(&idx)
             && let Some(dc) = declared.get(idx - FIRST_DECLARED_COL)
+            && let Some(plan) = DeclaredPlan::build(view, dc)
         {
-            plans.insert(idx, DeclaredPlan::build(view, dc));
+            plans.insert(idx, plan);
         }
     }
     // Synthetic per-key attribute columns (issue #1768): one plan per projected
@@ -3309,10 +3377,20 @@ pub(super) fn build_columnar_batches(
     let mut start = 0;
     while start < n {
         let end = (start + BATCH_ROWS).min(n);
+        let bodies = body_columns(
+            view,
+            projection,
+            declared,
+            start,
+            end,
+            object,
+            body_fallback,
+        )?;
         out.push(build_columnar_batch(
             view,
             schema,
             projection,
+            &bodies,
             &mut resolvers,
             &mut attr_resolvers,
             &mut cache,
@@ -3497,12 +3575,13 @@ fn fixed_column_array(
 /// Build one output batch for surviving rows `start..end` from the view, one
 /// array per projected column. The column set is the same eligible set
 /// [`columnar_static_eligible`] admits: fixed columns and declared typed
-/// columns, never the `attrs` map.
+/// columns, never the `attrs` map. `bodies` holds the rows' body columns.
 #[allow(clippy::too_many_arguments)]
 fn build_columnar_batch(
     view: &ColumnarBlockView<'_>,
     schema: &SchemaRef,
     projection: &[usize],
+    bodies: &HashMap<usize, ArrayRef>,
     resolvers: &mut HashMap<usize, DeclaredResolver<'_, '_, '_>>,
     attr_resolvers: &mut HashMap<usize, AttrKeyResolver<'_, '_>>,
     cache: &mut HashMap<u32, Arc<Vec<(String, AttrValue)>>>,
@@ -3525,7 +3604,9 @@ fn build_columnar_batch(
                 ));
             }
             other => {
-                if let Some(resolver) = resolvers.get_mut(&other) {
+                if let Some(array) = bodies.get(&other) {
+                    Arc::clone(array)
+                } else if let Some(resolver) = resolvers.get_mut(&other) {
                     build_declared_columnar_array(view, resolver, start, end, cache)?
                 } else if let Some(resolver) = attr_resolvers.get_mut(&other) {
                     build_attr_key_columnar_array(view, resolver, start, end, cache)?
@@ -3633,7 +3714,7 @@ mod columnar_lookup_tests {
 
         let dc = DeclaredColumn::new("k", DeclaredType::I64);
         let base = view.column_lookups();
-        let plan = DeclaredPlan::build(&view, &dc);
+        let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
         assert!(
             plan.single_matching(),
             "the key has exactly one FIELD_DIR column, of the declared type"
@@ -3822,7 +3903,7 @@ mod columnar_lookup_tests {
             .expect("columnar exit")
             .expect("one block");
         let rows = view.surviving_count();
-        let plan = DeclaredPlan::build(&view, &dc);
+        let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
         assert!(
             !plan.single_matching(),
             "the key has an I64 and a Str FIELD_DIR column, so the multi-column \
@@ -3944,7 +4025,7 @@ mod columnar_lookup_tests {
         let rows = view.surviving_count();
         assert_eq!(rows, 5, "five surviving rows");
 
-        let plan = DeclaredPlan::build(&view, &dc);
+        let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
         // No record sets `k`, so the fallback is consulted for every row and the
         // resolve count is purely a function of the memoization.
         let mut streams = std::collections::HashSet::new();
@@ -4013,7 +4094,7 @@ mod columnar_lookup_tests {
         let rows = view.surviving_count();
         assert_eq!(rows, 6, "six surviving rows");
 
-        let plan = DeclaredPlan::build(&view, &dc);
+        let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
         let mut resolver = DeclaredResolver::new(&plan);
         let mut cache = HashMap::new();
         // Two chunk-shaped passes over ONE resolver, as build_columnar_batches
@@ -4247,7 +4328,7 @@ mod columnar_lookup_tests {
             (DeclaredType::Bytes, &want_bytes),
         ] {
             let dc = DeclaredColumn::new("k", ty);
-            let plan = DeclaredPlan::build(&view, &dc);
+            let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
             assert!(
                 !plan.single_matching(),
                 "{ty:?}: `k` has a Str, I64, Bool and Bytes FIELD_DIR column, so \
@@ -4345,7 +4426,7 @@ mod columnar_lookup_tests {
             blocks += 1;
             let rows = view.surviving_count();
             assert_eq!(rows, block_rows, "every block holds {block_rows} rows");
-            let plan = DeclaredPlan::build(&view, &dc);
+            let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
             let Some(DeclaredCursor::Str(StrCursor {
                 dict: Some(page), ..
             })) = plan.matching_cursor()
@@ -4482,7 +4563,7 @@ mod columnar_lookup_tests {
             let block = held.len();
             let rows = view.surviving_count();
             assert_eq!(rows, FALLBACK_BLOCK_ROWS, "block {block}: rows");
-            let plan = DeclaredPlan::build(&view, &dc);
+            let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
             let Some(DeclaredCursor::Str(StrCursor {
                 dict: Some(page), ..
             })) = plan.matching_cursor()
@@ -5153,7 +5234,7 @@ mod tests {
 
             for ty in DECLARED {
                 let dc = DeclaredColumn::new(KEY, ty);
-                let plan = DeclaredPlan::build(&view, &dc);
+                let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
                 let mut resolver = DeclaredResolver::new(&plan);
                 let mut cache = HashMap::new();
                 let mut cells = Vec::with_capacity(n);
@@ -5364,7 +5445,7 @@ mod tests {
                 (None, None) => {}
             }
 
-            let plan = DeclaredPlan::build(&view, &dc);
+            let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
             let mut resolver = DeclaredResolver::with_str_values(&plan, Arc::clone(&shared));
             let mut cache = HashMap::new();
             let mut cells = Vec::with_capacity(n);
@@ -5720,7 +5801,7 @@ mod tests {
         let dc = DeclaredColumn::new(KEY, DeclaredType::Str);
         let n = view.surviving_count();
         let before = validations();
-        let plan = DeclaredPlan::build(&view, &dc);
+        let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
         let dict_page = matches!(
             plan.matching_cursor(),
             Some(DeclaredCursor::Str(c)) if c.dict.is_some()
@@ -5928,6 +6009,8 @@ mod tests {
             None,
             &test_str_values(&unbounded_pool()),
             &counter,
+            "test.rlog",
+            &BodyFallback::for_test(),
         )
         .expect("batches");
         (counter.value(), validations() - before)
@@ -6051,6 +6134,8 @@ mod tests {
                 None,
                 &test_str_values(&pool),
                 &counter,
+                "test.rlog",
+                &BodyFallback::for_test(),
             )
             .expect("batches");
             let cells = batches
@@ -6254,7 +6339,7 @@ mod tests {
             .expect("columnar exit")
             .expect("one block");
         let dc = DeclaredColumn::new(KEY, DeclaredType::Str);
-        let plan = DeclaredPlan::build(&view, &dc);
+        let plan = DeclaredPlan::build(&view, &dc).expect("an attribute column");
         let Some(DeclaredCursor::Str(StrCursor {
             dict: Some(page), ..
         })) = plan.matching_cursor()
@@ -6668,7 +6753,7 @@ mod tests {
             shared: &SharedStrValuesCache,
         ) -> (StrBlock, bool) {
             let dc = DeclaredColumn::new(KEY, DeclaredType::Str);
-            let plan = DeclaredPlan::build(view, &dc);
+            let plan = DeclaredPlan::build(view, &dc).expect("an attribute column");
             let mut resolver = DeclaredResolver::with_str_values(&plan, Arc::clone(shared));
             let single = resolver.single_matching;
             let block =
@@ -6697,6 +6782,8 @@ mod tests {
                 None,
                 shared,
                 validated,
+                "test.rlog",
+                &BodyFallback::for_test(),
             )
             .expect("batches")
         }
@@ -7221,6 +7308,8 @@ mod tests {
                     None,
                     &shared,
                     &Count::new(),
+                    "test.rlog",
+                    &BodyFallback::for_test(),
                 )
                 .expect("batches");
                 assert_eq!(
@@ -7923,6 +8012,7 @@ mod row_path_tests {
             erasure,
             key: "test.rlog",
             attrs_built: Box::leak(Box::new(Count::new())),
+            body_fallback: Box::leak(Box::new(BodyFallback::for_test())),
         }
     }
 

@@ -483,6 +483,7 @@ use ravel_catalog::{
 };
 use ravel_commit::declared_stats::{StatCarrier, observe_declared_stat_drops};
 use ravel_cpu_gate::{CpuGateError, JobSize, ReadGate, ReadSite};
+use ravel_logseg::body_path::BodyPathType;
 use ravel_logseg::footer::LogFooter;
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::{
@@ -510,7 +511,7 @@ use ravel_types::declared_stats::{DeclaredStatType, DeclaredStatValue};
 use ravel_types::logstream::AttrValue;
 use tokio::sync::OnceCell;
 
-use crate::declared::{DeclaredColumn, DeclaredType};
+use crate::declared::{DeclaredColumn, DeclaredType, body_path_type};
 use crate::error::SqlError;
 use crate::late_materialization::{RowRef, row_ref_field};
 use crate::logs_pushdown::{content_is_route_neutral, prune_is_rewrite_neutral};
@@ -524,6 +525,7 @@ use crate::scan_budget::{ReadHold, ScanBudget};
 use ravel_logseg::record::canonical_value_bytes;
 
 mod batch;
+mod body_columns;
 mod count_index;
 mod drain_route;
 mod limit_hint;
@@ -536,6 +538,11 @@ mod threshold;
 mod wanted;
 
 use batch::*;
+use body_columns::{BodyFallback, FallbackObjects, body_column_at, body_columns};
+pub(crate) use body_columns::{
+    METRIC_BODY_PATH_FALLBACK_BODY_BYTES, METRIC_BODY_PATH_FALLBACK_OBJECTS,
+    METRIC_BODY_PATH_FALLBACK_ROWS,
+};
 use drain_route::{DrainDecision, DrainRoute, SampleOpen};
 pub(crate) use plan::ScanExecutions;
 use plan::*;
@@ -710,7 +717,7 @@ impl ResolvedColumns {
 /// The block columns one query needs decoded (ADR-0087 decision 3, extended by
 /// ADR-0090 decision 4).
 ///
-/// Five contributors, and every one of them is load-bearing:
+/// Six contributors, and every one of them is load-bearing:
 ///
 /// - the **projected schema columns**, which are what the query's output and
 ///   DataFusion's residual `FilterExec` above this leaf read (the projection
@@ -740,6 +747,11 @@ impl ResolvedColumns {
 ///   selection here regardless, because the prune channel narrows candidate
 ///   blocks but never substitutes for DataFusion's own Inexact residual
 ///   re-evaluation of the original predicate above the scan.
+/// - every **declared body column** the projection names (ADR-5699), which
+///   selects its `(path, type)` column in an object that extracted the path and
+///   `body` in one that did not. The width counts the path and not the body,
+///   since which objects lack the column is not known before their footers are
+///   read.
 ///
 /// The prune-only channel contributes nothing: its arms drive POSTINGS block
 /// pruning and are never evaluated per row, so no page has to be decoded for
@@ -765,6 +777,7 @@ fn resolve_columns(
     let mut all_attrs = false;
     let mut fixed: BTreeSet<usize> = BTreeSet::new();
     let mut attrs: BTreeSet<String> = BTreeSet::new();
+    let mut body_paths: BTreeSet<(Vec<String>, BodyPathType)> = BTreeSet::new();
 
     for &i in projection {
         match i {
@@ -804,9 +817,20 @@ fn resolve_columns(
                 .checked_sub(FIRST_DECLARED_COL)
                 .and_then(|k| declared.get(k))
             {
-                Some(dc) => {
-                    attrs.insert(dc.key.clone());
-                }
+                // A body column: its column where the object extracted the
+                // path, the body where it did not, chosen per object.
+                Some(dc) => match (dc.body_path(), dc.attribute_key()) {
+                    (Some(path), _) => match body_path_type(dc.ty) {
+                        Some(ty) => {
+                            body_paths.insert((path.to_vec(), ty));
+                        }
+                        None => all = true,
+                    },
+                    (None, Some(key)) => {
+                        attrs.insert(key.to_string());
+                    }
+                    (None, None) => all = true,
+                },
                 None => all = true,
             },
         }
@@ -843,12 +867,15 @@ fn resolve_columns(
         for key in &attrs {
             sel = sel.with_attr(key.clone());
         }
+        for (path, ty) in &body_paths {
+            sel = sel.with_body_path_or_body(path.clone(), *ty);
+        }
         sel
     };
     let width = if all || all_attrs {
         None
     } else {
-        Some(IMPLICIT_OBJECT_COLUMNS + fixed.len() + attrs.len())
+        Some(IMPLICIT_OBJECT_COLUMNS + fixed.len() + attrs.len() + body_paths.len())
     };
     ResolvedColumns { selection, width }
 }
@@ -904,8 +931,9 @@ fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BT
 /// - **(a) the projection touches only fixed and declared typed columns.** A
 ///   reference to the merged `attrs` map ([`LOG_COL_ATTRS`]) makes the query
 ///   ineligible: the map needs the stream-blob overlay the fast path exists to
-///   avoid. A declared typed column (index `>= FIRST_DECLARED_COL`) is fine --
-///   it resolves to a FIELD_DIR column the view reads directly.
+///   avoid. A declared typed column (index `>= FIRST_DECLARED_COL`) is fine: it
+///   is read from a FIELD_DIR column of the view or, for a body column the
+///   object does not list, from the view's body page.
 /// - **(c) no pending erasure predicate applies.** Erasure exclusion is
 ///   record-level and has no columnar form yet, so a scan carrying one drains
 ///   the row path. This clause fails closed on purpose: the failure mode of
@@ -1058,12 +1086,14 @@ fn stamp_scalar(ty: DeclaredType, value: DeclaredStatValue) -> Option<ScalarValu
 /// column (ADR-0873 clause 6 drops every occurrence of a duplicated name, so a
 /// duplicate arrives here as no entry at all) and the lookup is a lookup rather
 /// than a pick between claims.
+///
+/// `None` for a body column: a stamp of its SQL name is an attribute's.
 pub(crate) fn stamp_coverage(
     declared: &DeclaredColumn,
     stamps: &DeclaredColumnStats,
 ) -> Option<SegmentCoverage> {
     let stat_type = stamp_type_of(declared.ty)?;
-    let stat = stamps.column(&declared.key)?;
+    let stat = stamps.column(declared.attribute_key()?)?;
     if stat.declared_type() != stat_type {
         return None;
     }
@@ -1170,7 +1200,7 @@ pub(crate) fn cstat_coverage(
     seg: &SegmentRef,
     seg_stats: Option<&ColumnStatsSegment>,
 ) -> Option<SegmentCoverage> {
-    let stat = reconciled_column_stat(seg_stats?, seg, &declared.key)?;
+    let stat = reconciled_column_stat(seg_stats?, seg, declared.attribute_key()?)?;
     entry_coverage(declared, stat)
 }
 
@@ -1261,7 +1291,7 @@ fn merged_view_entry<'a>(
     seg: &SegmentRef,
     seg_stats: &'a ColumnStatsSegment,
 ) -> Option<&'a ColumnStat> {
-    let stat = reconciled_column_stat(seg_stats, seg, &declared.key)?;
+    let stat = reconciled_column_stat(seg_stats, seg, declared.attribute_key()?)?;
     let stamp = stamp_coverage(declared, &seg.declared_column_stats)?;
     stamp
         .agrees_with(&entry_coverage(declared, stat)?)
@@ -1320,7 +1350,7 @@ fn stamp_entry<'a>(
     SegmentCoverage,
 )> {
     let coverage = stamp_coverage(declared, stamps)?;
-    Some((stamps.column(&declared.key)?, coverage))
+    Some((stamps.column(declared.attribute_key()?)?, coverage))
 }
 
 /// The stamp's answer to `request` for one segment, or `None` when the stamp
@@ -1416,7 +1446,7 @@ fn cstat_figure(
 ) -> Option<SegmentFigure> {
     let stats = column_stats?;
     if let FigureRequest::NotEqual(_) = request
-        && !stats.dictionary_loaded(&declared.key)
+        && !stats.dictionary_loaded(declared.attribute_key()?)
     {
         return None;
     }
@@ -1773,6 +1803,9 @@ pub struct LogsScanExec {
     /// [`ExecutionPlan::metrics`] publishes beside [`Self::metrics`]. Shared
     /// wherever that set is.
     unit_tallies: Arc<std::sync::Mutex<Vec<scan::UnitTallies>>>,
+    /// The objects a body column was read from body text in, which an executed
+    /// plan's line names. Shared wherever [`Self::metrics`] is.
+    fallback_objects: Arc<FallbackObjects>,
     /// The wanted-bytes rule's estimate, reservations and counters
     /// ([`wanted`]), one per plan node and shared by its partitions. A scan
     /// built from this one shares it wherever it shares [`Self::metrics`]; one
@@ -2006,6 +2039,9 @@ struct BlockMetrics {
     /// from the decoded-column cache adds nothing. The row path's per-cell
     /// plain-page validations are not counted.
     str_cells_validated: Count,
+    /// What this partition's declared body columns read from body text, in the
+    /// objects that did not extract their path ([`body_columns`]).
+    body_fallback: BodyFallback,
     /// String dictionary values arrays this partition's declared `Str` columns
     /// built: one per row group dictionary per scan opening, one per per-block
     /// dictionary page (with a pushed `Contains` arm, one per block that keeps
@@ -2189,8 +2225,14 @@ impl BlockMetrics {
         }
     }
 
-    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize, keyed: bool) -> Self {
+    fn new(
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+        keyed: bool,
+        fallback_objects: &Arc<FallbackObjects>,
+    ) -> Self {
         BlockMetrics {
+            body_fallback: BodyFallback::new(metrics, partition, fallback_objects),
             key_index_figures: keyed.then(|| {
                 std::array::from_fn(|i| {
                     MetricBuilder::new(metrics)
@@ -2848,6 +2890,7 @@ impl LogsScanExec {
             phase_accounting: self.phase_accounting.clone(),
             metrics: self.metrics.clone(),
             unit_tallies: Arc::clone(&self.unit_tallies),
+            fallback_objects: Arc::clone(&self.fallback_objects),
             wanted: Arc::clone(&self.wanted),
             created_at: self.created_at,
             scan_executions: self.scan_executions.clone(),
@@ -3044,6 +3087,7 @@ impl LogsScanExec {
             phase_accounting,
             metrics: ExecutionPlanMetricsSet::new(),
             unit_tallies: Arc::default(),
+            fallback_objects: Arc::default(),
             wanted,
             created_at: Instant::now(),
             scan_executions: None,
@@ -3221,7 +3265,7 @@ impl LogsScanExec {
 
         // Per-column running extrema and NULL-count sum, plus a "declined"
         // flag: a column declines its whole answer the moment one touched
-        // segment has no stamp for it. A `Str` column declines up front.
+        // segment has no stamp for it. A `Str` or body column declines up front.
         struct Acc {
             declined: bool,
             min: Option<ScalarValue>,
@@ -3232,7 +3276,7 @@ impl LogsScanExec {
             .declared
             .iter()
             .map(|d| Acc {
-                declined: matches!(d.ty, DeclaredType::Str),
+                declined: matches!(d.ty, DeclaredType::Str) || d.attribute_key().is_none(),
                 min: None,
                 max: None,
                 null_count: Some(0),
@@ -3339,7 +3383,8 @@ impl LogsScanExec {
 
     /// The declared-column index (into `self.declared`) that this scan's
     /// output column `output_col` projects, or `None` when that output column
-    /// is not a declared typed column. The metadata-only aggregate rule
+    /// is not a declared attribute column: no statistics describe a body column
+    /// (ADR-5699). The metadata-only aggregate rule
     /// receives filter and group-key column indices in this scan's *output*
     /// space (projection pushdown has already rewritten them by the time the
     /// rule fires), so it resolves them through `self.projection` before
@@ -3348,8 +3393,11 @@ impl LogsScanExec {
     /// would consult the wrong column whenever the scan is projected.
     pub(crate) fn declared_index_for_output(&self, output_col: usize) -> Option<usize> {
         let full = *self.projection.get(output_col)?;
-        full.checked_sub(FIRST_DECLARED_COL)
-            .filter(|k| *k < self.declared.len())
+        full.checked_sub(FIRST_DECLARED_COL).filter(|&k| {
+            self.declared
+                .get(k)
+                .is_some_and(|d| d.attribute_key().is_some())
+        })
     }
 
     /// Exact GROUP BY value -> COUNT(*) for the declared column at schema
@@ -3374,7 +3422,7 @@ impl LogsScanExec {
             return None;
         }
         let stats = self.column_stats.as_ref()?;
-        if !stats.dictionary_loaded(&declared.key) {
+        if !stats.dictionary_loaded(declared.attribute_key()?) {
             return None;
         }
         let mut merged: HashMap<ScalarValue, u64> = HashMap::new();
@@ -3682,10 +3730,20 @@ impl LogsScanExec {
         !self.attr_keys.is_empty()
     }
 
+    /// Whether this scan's `attrs` map may be replaced with per-key columns
+    /// (issue #1768): no pending erasure, and not phase 1 of a row-ref fetch.
+    pub(crate) fn attrs_per_key_candidate(&self) -> bool {
+        self.erasure.is_empty() && !self.row_refs
+    }
+
     /// Whether this scan can be split into a narrow phase 1 and a row-ref
     /// fetch (ADR-0774).
     ///
-    /// The one refusal is a pending selective erasure. A row-ref addresses a
+    /// Two refusals. A projected body column (ADR-5699), which a filter on one
+    /// also projects: phase 2 builds its rows from records, which do not say
+    /// whether their object extracted the column's path ([`build_batch`]).
+    ///
+    /// And a pending selective erasure. A row-ref addresses a
     /// row by its position in the block's surviving-row list, and the scan
     /// layer's erasure exclusion ([`build_row_batch`]) removes rows from that
     /// list after the reader produced it, so the position a phase-1 row
@@ -3696,7 +3754,11 @@ impl LogsScanExec {
     /// A scan that already emits row refs is not a candidate either: it is
     /// itself phase 1 of a rewrite this rule already performed.
     pub(crate) fn late_materialization_candidate(&self) -> bool {
-        self.erasure.is_empty() && !self.row_refs
+        self.attrs_per_key_candidate()
+            && !self
+                .build_projection
+                .iter()
+                .any(|&i| body_column_at(i, &self.declared).is_some())
     }
 
     /// Everything [`crate::late_materialization::LogsRowFetchExec`] needs to
@@ -3994,6 +4056,9 @@ impl DisplayAs for LogsScanExec {
         }
         if let Some(hint) = self.limit_hint {
             write!(f, ", limit_hint={hint}")?;
+        }
+        if let Some(objects) = self.fallback_objects.describe() {
+            write!(f, ", body_path_fallback={objects}")?;
         }
         Ok(())
     }
@@ -4304,7 +4369,12 @@ impl ExecutionPlan for LogsScanExec {
         // and a `ts` TopK the catalog spans do not separate (ADR-5173 decision
         // 2), falls to the plan-then-stripe path below, byte for byte, and
         // records which conjunct sent it there.
-        let blocks = BlockMetrics::new(&self.metrics, partition, self.has_key_equals());
+        let blocks = BlockMetrics::new(
+            &self.metrics,
+            partition,
+            self.has_key_equals(),
+            &self.fallback_objects,
+        );
         let unit_tallies = scan::UnitTallies::new(self.phase_accounting.scan(), partition);
         self.unit_tallies
             .lock()

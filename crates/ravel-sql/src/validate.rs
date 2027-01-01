@@ -263,6 +263,13 @@ pub enum ValidationError {
     /// validation errors.
     #[error("{0}")]
     TooComplex(#[from] complexity_guard::StatementTooComplex),
+
+    /// Two columns of the tenant's `logs` table share the SQL name `name`: two
+    /// declared columns, or a declared column and a fixed one. The name could
+    /// not say which of them a statement reads, so no statement over the table
+    /// plans until the declarations differ.
+    #[error("the logs table declares two columns named {name:?}")]
+    DuplicateLogsColumn { name: String },
 }
 
 impl From<complexity_guard::GuardedParseError> for ValidationError {

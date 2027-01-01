@@ -34,7 +34,7 @@ use ravel_catalog::{LoadedColumnStats, SegmentRef};
 use ravel_logseg::{FieldSel, FieldType, Predicate};
 use ravel_proto::catalog::v1::ColumnStatsSegment;
 
-use crate::declared::{DeclaredColumn, DeclaredType};
+use crate::declared::{DeclaredColumn, DeclaredType, attribute_named};
 use crate::logs_scan::{cstat_coverage, segment_column_stats, stamp_coverage};
 
 /// One `NumRange` arm resolved to the declared column it constrains, with its
@@ -63,7 +63,7 @@ fn resolve_arms<'a>(prune: &[Predicate], declared: &'a [DeclaredColumn]) -> Vec<
             else {
                 return None;
             };
-            let column = declared.iter().find(|d| &d.key == name)?;
+            let column = attribute_named(declared, name)?;
             let type_matches = matches!(
                 (column.ty, ty),
                 (DeclaredType::I64, FieldType::I64) | (DeclaredType::Bool, FieldType::Bool)

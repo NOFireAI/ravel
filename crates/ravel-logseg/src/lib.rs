@@ -66,8 +66,8 @@ pub use body_path::{
     MAX_BODY_JSON_DEPTH, body_path_value,
 };
 pub use columnar::{
-    AttrColumn, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor, I64Cursor, I64Values,
-    StrDictColumn,
+    AttrColumn, BodyPathSource, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor,
+    I64Cursor, I64Values, StrDictColumn,
 };
 pub use columnar_append::{CellAppendError, CellValue, ColumnarCellAppender, RecordFields};
 pub use columnar_batch::{

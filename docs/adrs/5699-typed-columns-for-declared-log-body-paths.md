@@ -2,8 +2,9 @@
 
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
 decision 9, the function of decision 3, the RLOG 6 object of decision 5,
-extraction at ingest flush, and decision 7: the backfill in every rewrite and
-the operator job; not the SQL columns of decision 6). Epic #5699.
+extraction at ingest flush, decision 7 with the backfill in every rewrite and
+the operator job, and the columns of decision 6 in the SQL engine library, which
+no server exposes yet; not their pruning). Epic #5699.
 The number is the epic issue number. It bumps the RLOG trailer to version 6
 (class A, family `rlog`) and adds a version-stamped member to the tenant
 configuration record.
@@ -200,8 +201,10 @@ flowchart LR
    one function over the same bytes, so they agree by construction, and a
    differential test pins it over generated bodies, including duplicate
    keys, integers beyond 2^53 and string bodies. The fallback's rows and bytes are
-   reported in the scan's decode phase as their own figures, and
-   `EXPLAIN` names the objects that took it, so a slow query over old
+   reported in the scan's decode phase as their own figures
+   (corrected by the SQL-columns amendment below), and
+   `EXPLAIN` names the objects that took it
+   (corrected by the SQL-columns amendment below), so a slow query over old
    data is attributable and is not mistaken for a slow column read. An
    object on the fallback route cannot be pruned by the predicate.
    The fallback must not cost more than the workaround it replaces
@@ -678,3 +681,59 @@ A re-encode adds a link to the bucket's chain of superseding records, and a
 more than 64 records. Only a changed declaration makes the job re-encode a bucket
 again, so reaching that takes as many changes, each followed by a run, without a
 sweep in between.
+
+## Amendment (2027-01-01): body columns in the SQL engine library (issue #5763)
+
+<!-- amendment-applies: sections="Decision" pointer="SQL-columns amendment" -->
+<!-- amendment-supersedes: phrase="reported in the scan's decode phase as their own figures" pointer="SQL-columns amendment" -->
+<!-- amendment-supersedes: phrase="`EXPLAIN` names the objects that took it" pointer="SQL-columns amendment" -->
+
+Decision 6 is built in three parts. This part is the SQL engine library
+(`crates/ravel-sql`, over `crates/ravel-logseg`): given a list with a body
+column in it, a statement gets the column's values from every stored object.
+Nothing gives it such a list in production. Part two is the server: the
+declared-column overlay, the describe route and the tools that read the list.
+Part three is pruning: skip index, statistics, postings and key index for a
+body column. Until part three, a predicate on a body column is a residual
+filter and no aggregate over one is answered from metadata.
+
+Two sentences of decision 6 are corrected:
+
+- **The fallback's figures are the scan's own, not the decode phase's.** A
+  statement's cost split has no decode phase (`phase_costs_json` lists
+  `resolve`, `plan`, `probe`, `scan`, `keyIndex` and `fetch`), and its entries
+  count no rows. The figures are three counters of the scan, and
+  `stats.pruning` carries them as `bodyPathFallbackObjects`,
+  `bodyPathFallbackRows` and `bodyPathFallbackBodyBytes`. The bytes are the
+  body text bytes scanned, decompressed.
+- **A plan that ran names the objects, a plain `EXPLAIN` does not.** Which
+  route an object takes is in its FIELD_DIR, and a plain `EXPLAIN` opens no
+  object. The analysed plan names the first ten fallback objects in key order
+  and counts the others.
+
+Seven points the decision left open are settled:
+
+1. **Name, path and type are separate.** A declared column has a source: an
+   attribute, whose key is the SQL name, or a body path with its keys. No
+   lookup by SQL name finds an attribute, a stamp, a `.cstat` entry, a KEY_IDX
+   field or a posting list for a body column.
+2. **The pair decides the route.** An object that lists the path at another
+   type only is a fallback object. An object that lists the pair is not one, in a
+   block without a page of the column either: the block's values are null.
+3. **The body is fetched where it is read.** The selection of an object
+   without the column has the body in place of it; the selection of an object
+   with the column has the body only when the statement reads `body` itself.
+   A block that has neither is a typed internal error.
+4. **No late materialization.** A TopK that projects or filters on a body
+   column is not split into a narrow scan and a row fetch. The fetch builds rows
+   from records, and a record does not say which route its object takes.
+5. **The Flight ticket carries the source.** A ticket with a body column is
+   version 13, over the layout of the version it would otherwise have. A ticket
+   without one has the bytes it had. An older worker refuses version 13.
+6. **One name, one column.** A list that gives the `logs` table two columns of
+   one name, a fixed column's name included, is a typed validation error. Which
+   of two declarations wins is for the caller that builds the list.
+7. **Width.** The estimate that chooses between a ranged and a whole read
+   counts a body column as one column, for a fallback object too, so it
+   understates what a fallback object needs. It decides how the bytes are
+   fetched and not which.
