@@ -1563,13 +1563,23 @@ The target, derived or given, counts the buffer's estimated
 **uncompressed** content (on logs: body, severity text, stream attributes,
 attribute names and values, and fixed per-row fields), not the stored
 object size. Stored objects come out much
-smaller. On ClickBench `hits.parquet` the estimate counts about 7.4 KB per
-row and a stored object holds about 102 bytes per row, so stored objects
-are about 65 to 75 times below the target: a target of 375,000,000 stored
-5.7 MB objects (median, 66 times), 1,650,000,000 about 22 MB (75 times),
-and 1,850,000,000 25.1 MB (mean, 74 times). The ratio is a
-property of that corpus, not a rule; measure your own stored objects
-before sizing the target from it.
+smaller, by a ratio that depends on the data, so measure your own stored
+objects.
+
+To get objects of a given number of rows, set the target to that number
+times the estimated bytes per row, which the load prints as
+`est_bytes_per_row` in its JSON report. On ClickBench `hits.parquet` the
+estimate is 2,177 bytes, and a target of 980,000,000 wrote 224 objects of
+about 450,000 rows from 100 million rows.
+
+**Set a logs target again if you tuned it on a release before 0.39.0.**
+Those releases charged a logs buffer more than three times as much per row
+as the printed estimate, so a buffer reached its target with far fewer
+rows. The charge now matches the estimate, and the same value writes larger
+objects. With `--target-bytes 3700000000` on ClickBench, 0.37.0 wrote 222
+objects in 486 s, and 0.41.0 wrote 93 objects in 740 to 757 s and retried
+four uploads that timed out. A load without `--target-bytes` is sized in
+rows and needs no change.
 
 ### Pipeline depth and the depth flush: `--pipeline-depth`
 
@@ -1665,8 +1675,8 @@ the load with `timed out waiting for shard ack`. The deadline is the
 larger of 60 s <!-- pin: const:load.ack_deadline_floor --> and `--max-flush-delay` plus a margin. The margin is 60 s <!-- pin: const:load.ack_margin_base -->
 plus the target divided by 100,000,000 bytes per second<!-- pin: const:load.encode_bytes_per_second -->, the time a
 flush the age trigger released may spend encoding a target-sized object
-before its PUT starts. At the 60 s default delay the stock
-1,850,000,000 <!-- pin-allow: derived: 250,000 rows x the first batch's bytes per row --> target adds 18.5 s, a 138.5 s deadline; a 7,400,000,000
+before its PUT starts. At the 60 s default delay a
+1,850,000,000 <!-- pin-allow: example value --> target adds 18.5 s, a 138.5 s deadline; a 7,400,000,000
 target at `--max-flush-delay 90s` gets 224 s. Only `--target-bytes 1`
 adds nothing, so its deadline stays the delay plus 60 s. A
 `--target-bytes` above 360,000,000,000 is refused whether or not
@@ -1727,6 +1737,12 @@ have, and the same text goes to stderr. The JSON line carries the same
 report for a script to parse.
 
 #### Measured recipe for large objects
+
+These loads ran before 0.39.0, so their targets are in the old charge and
+give larger objects on a current release. Objects of about the same number
+of rows now need no `--target-bytes`: the default is 250,000 <!-- pin: const:load.object_rows -->
+rows. The load
+times and memory figures below were not measured again.
 
 On ClickBench `hits.parquet`, loaded into S3-compatible storage on a
 16-vCPU host with 128 GB of memory, this stored objects of 24.5 MB

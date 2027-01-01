@@ -159,6 +159,14 @@ that was the default before issue #2753 (target `1`, depth `4`) at
 `--batch-rows 65536` over 100M rows wrote 8424 objects of 1.32MB each: 16,850 PUTs during the load and an 8424-GET floor on every query
 afterward. `IngestConfig`'s own default target is 8MiB.
 
+The upstream ClickBench entry sets an explicit target on machines with 30 GB
+of memory or more: 980,000,000, which is 450,000 rows at this corpus's 2,177
+estimated bytes per row (224 objects, measured on c6a.4xlarge with v0.41.0,
+issue #5826). Its earlier value, 3,700,000,000, was tuned before v0.39.0 and
+writes 93 objects there. Below 30 GB the earlier value was 1,850,000,000, or
+about 250,000 rows, which is what the loader derives with the flag unset.
+That default has not been measured on those machines yet (issue #5835).
+
 The trade is ack timing, not durability. A Strict write's ack is still sent
 only after that flush's data object and commit record are published, so an ack
 always means the records are durable. But above `1` the flush that answers a
