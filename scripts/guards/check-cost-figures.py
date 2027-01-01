@@ -166,7 +166,7 @@ def check_model(text, findings):
     return evaluate(formulas[queries], {**inputs, "Q": Fraction(1000)})
 
 
-def check_measured(root, text, readme, query_formula, findings):
+def check_measured(root, text, model, readme, query_formula, findings):
     runs = re.findall(r"figures below are from GitHub Actions run (\d+)", flat(text))
     if len(runs) != 1:
         raise CannotCheck(f"{MEASURED}: does not name one run as the source of its figures")
@@ -229,8 +229,14 @@ def check_measured(root, text, readme, query_formula, findings):
     if query_formula != measured:
         findings.append(
             f"{MODEL}: the query formula gives {dollars(query_formula, 6)} for 1,000 queries,"
-            f" the run measured {dollars(measured, 6)}"
+            f" the run measured {dollars(measured, 6)}, at its own shard count"
         )
+    want = f"the run's own {dollars(unit['per_billion_rows'][0])} includes"
+    if want not in flat(model):
+        findings.append(f"{MODEL}: 'Rows per object' does not say {want!r}")
+    want = f"GitHub Actions run {runs[0]} "
+    if want not in flat(readme):
+        findings.append(f"{README}: does not cite the run of {MEASURED}, {runs[0]}")
     cost = [r for r in table(readme, README, "| Unit | Price |") if r[0].startswith("1,000 queries")]
     want = f"{dollars(measured, 3)}, measured"
     if len(cost) != 1 or cost[0][1] != want:
@@ -244,10 +250,15 @@ def main(argv):
     root = argv[1] if len(argv) == 2 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
     findings = []
     try:
-        query_formula = check_model(read(root, MODEL), findings)
-        check_measured(root, read(root, MEASURED), read(root, README), query_formula, findings)
+        model = read(root, MODEL)
+        query_formula = check_model(model, findings)
+        check_measured(root, read(root, MEASURED), model, read(root, README), query_formula, findings)
     except CannotCheck as e:
         print(f"check-cost-figures.py: could not check: {e}", file=sys.stderr)
+        return 2
+    except (ArithmeticError, LookupError, TypeError, ValueError) as e:
+        # A page or run file of a shape that no check above names.
+        print(f"check-cost-figures.py: could not check: {e!r}", file=sys.stderr)
         return 2
     for finding in findings:
         print(finding)
