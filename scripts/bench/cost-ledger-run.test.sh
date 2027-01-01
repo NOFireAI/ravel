@@ -55,7 +55,7 @@ import json, os, sys
 
 out, figure, how = (sys.argv[1:] + ["", ""])[:3]
 want = dict(l.split("\t")[:2] for l in open(os.path.join(os.path.dirname(out), "figures")))
-want = {k: int(v) for k, v in want.items()}
+want = {k: int(float(v)) for k, v in want.items()}
 want.update(send_window_seconds=10, data_puts_logs=20, data_puts_metrics=4)
 high = {"send_window_seconds": 21, "data_puts_logs": 45, "data_puts_metrics": 45}
 if figure and figure not in want:
@@ -450,11 +450,11 @@ cat > "$TMP/no-bill-bin/python3" << EOF
 exec "$(command -v python3)" "\$@"
 EOF
 chmod +x "$TMP/server" "$TMP/cli" "$TMP/fast/sleep" "$TMP/no-bill-bin/python3"
-# Three pairs of free ports next to each other.
+# Five pairs of free ports next to each other.
 read -r -a FREE < <(python3 -c '
 import socket
 held, pairs = [], []
-while len(pairs) < 3:
+while len(pairs) < 5:
     a, b = socket.socket(), socket.socket()
     held += [a, b]
     a.bind(("127.0.0.1", 0))
@@ -534,6 +534,193 @@ if [ "$(grep -c '^ended: ' "$TMP/no-bill/run/run.txt")" -eq 1 ] && ! grep -q '^b
   ok "such a run has its end, no hours and no ledger"
 else
   bad "such a run has its end, no hours and no ledger: $(cat "$TMP/no-bill/run/run.txt")"
+fi
+
+# --- the sealed hour: a whole run --------------------------------------------
+
+# A run by a clock that starts at 23:48:30 and goes 400 times as fast, for the
+# script (date, sleep), its client and the server (time, through sitecustomize).
+# The sending is left out: client.tsv gets what it would have written.
+mkdir "$TMP/clock" "$TMP/clock-py"
+CLOCK_FROM=$(date -u -d 2026-12-29T23:48:30Z +%s)
+cat > "$TMP/clock-py/sitecustomize.py" << 'EOF'
+import os, time
+start, began, speed = (float(v) for v in open(os.environ["FAKE_DIR"] + "/clock").read().split())
+real, nap = time.time, time.sleep
+time.time = lambda: start + (real() - began) * speed
+time.monotonic = time.time
+time.sleep = lambda s: nap(s / speed)
+EOF
+cat > "$TMP/clock/date" << EOF
+#!/usr/bin/env bash
+read -r start began speed < "\$FAKE_DIR/clock"
+now=\$(awk -v s="\$start" -v b="\$began" -v n="\$("$(command -v date)" +%s.%N)" -v k="\$speed" 'BEGIN { printf "%d", s + (n - b) * k }')
+exec "$(command -v date)" -u -d "@\$now" "\${@: -1}"
+EOF
+# No shorter than 0.1 s, so that the 120 s bound of a stop is 12 s.
+cat > "$TMP/clock/sleep" << EOF
+#!/usr/bin/env bash
+read -r _ _ speed < "\$FAKE_DIR/clock"
+exec "$(command -v sleep)" "\$(awk -v s="\$1" -v k="\$speed" 'BEGIN { t = s / k; print (t < 0.1 ? 0.1 : t) }')"
+EOF
+cat > "$TMP/clock/python3" << EOF
+#!/usr/bin/env bash
+if [ "\${2:-}" = send ]; then
+  echo "\$*" > "\$FAKE_DIR/send-args"
+  printf '%s\t600\n' requests_{sent,acknowledged}_{logs,metrics} > "\${@: -1}"
+  exit 0
+fi
+PYTHONPATH="$TMP/clock-py" exec "$(command -v python3)" "\$@"
+EOF
+cat > "$TMP/clock-server" << EOF
+#!/usr/bin/env bash
+echo "\$*" > "\$FAKE_DIR/server-args"
+while [ "\$1" != --listen-http ]; do shift; done
+exec python3 "$TMP/long.py" "\$FAKE_DIR" "\${2##*:}"
+EOF
+cat > "$TMP/clock-cli" << EOF
+#!/usr/bin/env bash
+echo "\$*" >> "\$FAKE_DIR/cli-args"
+echo '{"total": {"objects": 1, "bytes": 30}}'
+EOF
+# The server: a pass every 320 s and a fold of each signal every 310 s, by its
+# clock. The first pass 66 minutes after the hour merges it, and the first fold 80
+# minutes after it folds it, unless the file no-fold is there.
+cat > "$TMP/long.py" << 'EOF'
+import http.server, json, os, sys, time
+
+sys.path.insert(0, os.environ["BENCH"])
+import cost_ledger_run as c
+
+folder, port = sys.argv[1], int(sys.argv[2])
+with open(folder + "/fake.pid", "w") as f:
+    f.write(str(os.getpid()))
+start = time.time()
+open(folder + "/server-start", "w").write(time.strftime(c.UTC, time.gmtime(start)))
+hour_end = (start // 3600 + 1) * 3600
+
+def since(first, every, now, after):
+    """Cycles that ended by now, and whether one of them began after `after`."""
+    n = int((now - start - first) // every) + 1
+    return max(n, 0), start + first + (n - 1) * every if n > 0 else 0, n > 0 and start + first + (n - 1) * every >= after
+
+def metrics():
+    now = time.time()
+    passes, stamp, merged = since(20, 320, now, hour_end + 3960)
+    folds, _, folded = since(10, 310, now, hour_end + 4800)
+    folded = folded and not os.path.exists(folder + "/no-fold")
+    text = "%s %d\n%s 1\n%s 1\n%s 0\n%s 0\n" % (
+        c.LAST_PASS, stamp, c.MAINTAINED, c.DISCOVERED, c.NOT_DISCOVERED, c.NOT_HELD)
+    text += '%s{tenant_hash="%s"} 1\n' % (c.ADMITTED, "ab" * 16)
+    for s in c.LOOPS:
+        text += '%s{signal="%s"} %d\n%s{signal="%s"} 0\n%s{signal="%s"} 0\n' % (c.FOLDS, s, folds, c.NOT_SCANNED, s, c.FOLDS_FAILED, s)
+    for s in c.SIGNALS:
+        text += '%s{signal="%s"} %d\n%s{signal="%s"} 0\n' % (c.MERGED, s, 4 * merged, c.UNWRITTEN, s)
+    for cache, n in (("commit", 1900), ("compaction", 8)):
+        text += '%s{cache="%s"} 0\n%s{cache="%s"} %d\n' % (c.CACHE_HITS, cache, c.CACHE_MISSES, cache, n * folded)
+    calls = {
+        ("maintenance", "list"): 56 * passes, ("maintenance", "list_delimited"): 15 * passes,
+        ("compaction", "list"): 8 * passes, ("compaction", "list_delimited"): passes,
+        ("compaction", "get"): passes + 8410 * merged, ("compaction", "put"): 32 * merged,
+        ("fold", "list"): folds + 336 * folded, ("fold", "list_delimited"): 3 * folds,
+    }
+    for task in ("maintenance", "compaction", "fold"):
+        for op in c.OPS:
+            text += '%s{op="%s",task="%s"} %d\n' % (c.CALLS, op, task, calls.get((task, op), 0))
+    return text.encode()
+
+class Fake(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/metrics":
+            body = metrics()
+        elif self.path.startswith("/api/v1/series"):
+            body = json.dumps({"data": [0] * 8000}).encode()
+        elif self.path.startswith("/api/v1/query_range"):
+            body = json.dumps({"data": {"result": [0] * 5}}).encode()
+        else:
+            count = 8000 if "count%28" in self.path else 1228800
+            body = json.dumps({"data": {"result": [{"value": [0, str(count)]}]}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Fake).serve_forever()
+EOF
+chmod +x "$TMP/clock/"* "$TMP/clock-server" "$TMP/clock-cli"
+# long NAME PORT: a sealed-hour run, as whole does a short one.
+long() {
+  local dir=$TMP/$1 code=0
+  echo "$CLOCK_FROM $(date +%s.%N) 400" > "$dir/clock"
+  env RAVEL_S3_BUCKET=b RAVEL_S3_REGION=r RAVEL_S3_ACCESS_KEY=a RAVEL_S3_SECRET_KEY=s COST_LEDGER_COMMIT=c \
+    COST_LEDGER_MODE=sealed-hour PATH="$TMP/clock:$PATH" FAKE_DIR="$dir" BENCH="$HERE" COST_LEDGER_PORT="$2" \
+    COST_LEDGER_SERVER="$TMP/clock-server" COST_LEDGER_CLI="$TMP/clock-cli" \
+    "$RUN" --out "$dir/run" > "$dir/out" 2>&1 || code=$?
+  echo "$code" > "$dir/code"
+}
+mkdir "$TMP/hour" "$TMP/gave-up"
+touch "$TMP/gave-up/no-fold"
+long hour "${FREE[3]}" &
+RUNS=("$!")
+long gave-up "${FREE[4]}" &
+RUNS+=("$!")
+wait "${RUNS[@]}"
+
+# The stub of ravel-cli prices nothing, so both runs end with a failed judge.
+expect "a sealed-hour run says that it waits for the next hour" 1 "waiting for the next hour" came_out hour
+if [[ "$(cat "$TMP/hour/server-start")" == 2026-12-30T00:0* ]] \
+  && grep -qx "ingest hour ends: 2026-12-30T01:00:00Z" "$TMP/hour/run/run.txt"; then
+  ok "its server starts in the next hour, which is of the next day"
+else
+  bad "its server starts in the next hour, which is of the next day: $(cat "$TMP/hour/server-start" "$TMP/hour/run/run.txt")"
+fi
+for text in "--maintain-interval-secs 300 --fold-interval-secs 300"; do
+  if grep -qF -- "$text" "$TMP/hour/server-args"; then ok "its server has $text"; else bad "its server has $text"; fi
+done
+for text in "--requests 600 --records 2048 --services 1024 --series 8000 --interval-ms 1000" "--body-words 80 --pod-hex 64"; do
+  if grep -qF -- "$text" "$TMP/hour/send-args"; then ok "its sending has $text"; else bad "its sending has $text"; fi
+done
+for figure in merges_logs merges_metrics compaction_puts_per_merge fold_compaction_records_read maintenance_pass_lists \
+  maintenance_pass_delimited_lists compaction_pass_lists compaction_pass_delimited_lists fold_tick_delimited_lists \
+  fold_tick_lists_metrics ledger_exit_sealed_json ledger_exit_sealed_markdown; do
+  if grep -F "| $figure |" "$TMP/hour/run/judged.md" | grep -qF "| pass |"; then
+    ok "a whole sealed-hour run measures $figure"
+  else
+    bad "a whole sealed-hour run measures $figure: $(grep -F "| $figure |" "$TMP/hour/run/judged.md" || tail -n 20 "$TMP/hour/out")"
+  fi
+done
+priced() { grep -cF -- "--before $TMP/$1/run/$2.prom --after $TMP/$1/run/$3.prom" "$TMP/$1/cli-args" || true; }
+if [ "$(priced hour before after)" -eq 2 ] && [ "$(priced hour after sealed)" -eq 2 ] && [ "$(priced hour before sealed)" -eq 0 ] \
+  && [ -s "$TMP/hour/run/ledger.json" ] && [ -s "$TMP/hour/run/ledger-sealed.json" ] && [ -s "$TMP/hour/run/ledger-sealed.md" ]; then
+  ok "the sending and the sealed hour are priced apart"
+else
+  bad "the sending and the sealed hour are priced apart: $(cat "$TMP/hour/cli-args")"
+fi
+stamps=$(sed -nE 's/^(started|first scrape|second scrape|third scrape|ended): //p' "$TMP/hour/run/run.txt")
+if [ "$(wc -l <<< "$stamps")" -eq 5 ] && sort -c <<< "$stamps" && grep -qx "mode: sealed-hour" "$TMP/hour/run/run.txt"; then
+  ok "a sealed-hour run names its mode and has a third scrape, in order"
+else
+  bad "a sealed-hour run names its mode and has a third scrape, in order: $(cat "$TMP/hour/run/run.txt")"
+fi
+expect "a wait that gives up says what is missing" 1 \
+  "no sealed hour after 9300 s; still missing: the fold of the hour, compaction records read 0 of 8" came_out gave-up
+if [ -s "$TMP/gave-up/run/last.prom" ] && [ ! -e "$TMP/gave-up/run/sealed.prom" ] && [ -s "$TMP/gave-up/run/ledger.json" ] \
+  && [ ! -e "$TMP/gave-up/run/ledger-sealed.json" ] && [ -s "$TMP/gave-up/run/inventory.json" ] \
+  && grep -qF "| fold_compaction_records_read | 8 | none | FAIL: missing |" "$TMP/gave-up/run/judged.md" \
+  && [ "$(grep -c '^ended: ' "$TMP/gave-up/run/run.txt")" -eq 1 ]; then
+  ok "such a run keeps its files, prices its first part and is judged"
+else
+  bad "such a run keeps its files, prices its first part and is judged: $(ls "$TMP/gave-up/run")"
+fi
+if grep -q "mode: " "$TMP/whole/run/run.txt" || ls "$TMP/whole/run" | grep -qE "sealed|last.prom|pass-|fold"; then
+  bad "a short run leaves no file and no line of the sealed hour: $(ls "$TMP/whole/run")"
+else
+  ok "a short run leaves no file and no line of the sealed hour"
 fi
 
 # --- the second profile of a whole run ---------------------------------------
@@ -649,6 +836,8 @@ if [ "$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d[
 else
   bad "economics.json has the same verdicts"
 fi
+printf 'mode: sealed-hour\n' >> "$TMP/econ/run.txt"
+expect "a sealed hour has no band for the cost of its queries" 0 "3 of 3 figures passed." "$RUN" economics "$TMP/econ"
 econ lists
 expect "a sixth listing of a query's resolve fails the economics" 1 \
   "| resolve_lists_per_query | 5 | 6 | FAIL: outside the band |" "$RUN" economics "$TMP/econ"
@@ -734,6 +923,7 @@ passed() {
 joined
 expect "a join in its bands exits 0" 0 "## Bill" "${BILL[@]}"
 passed "the join is of the hours of run.txt" --bill-from 2026-12-29T17:00:00Z
+passed "the join of a short run ends at its second scrape" --after "$TMP/econ/after.prom"
 passed "the join ends with the hours of run.txt" --bill-to 2026-12-29T18:00:00Z
 passed "the join is of the bucket of the environment" --bill-bucket bucket
 passed "a run on a qualified bucket has the narrow tier 1 band" --bill-band-tier1 -5..80
@@ -749,6 +939,10 @@ if [ "$(grep -cxF -- --bill "$TMP/econ/bill.json")" -eq 2 ] && [ "$(grep -cxF --
 else
   bad "the join passes each file, and asks for JSON once"
 fi
+joined
+touch "$TMP/econ/sealed.prom"
+expect "a join of a sealed-hour run exits 0" 0 "## Bill" "${BILL[@]}"
+passed "the join of a sealed-hour run ends at its third scrape" --after "$TMP/econ/sealed.prom"
 joined qualified
 touch "$TMP/econ/profile-region.toml"
 expect "a join of a run that qualified its bucket exits 0" 0 "tier 1 1000..2300, tier 2 -5..500" "${BILL[@]}"
@@ -778,6 +972,370 @@ expect "a first scrape with no attempts is refused" 64 "could not read the first
 expect "bill needs a file" 64 "usage: cost-ledger-run.sh" "$RUN" bill "$TMP/econ"
 expect "economics needs a directory" 64 "usage: cost-ledger-run.sh" "$RUN" economics
 
+# --- the sealed hour: its figures --------------------------------------------
+
+# A passing sealed-hour run in DIR, over the one of canned.py, with one figure
+# changed. The truth is typed here and not read from the figures: 1,000 log and
+# 900 metric objects, 4 shards, 28 tenant prefixes. Before the second scrape and
+# after each window the counters hold other amounts, so a judge that reads the
+# wrong two scrapes is outside the bands.
+# usage: sealed.py DIR [FIGURE below|above|missing|doubled]
+cat > "$TMP/sealed.py" << 'EOF'
+import json, os, sys
+
+out, figure, how = (sys.argv[1:] + ["", ""])[:3]
+LOGS, METRICS = 1000, 900
+off = {"above": 1, "below": -1}.get(how, 0)
+copies = {"missing": 0, "doubled": 2}.get(how, 1)
+
+def moved(*figures):
+    return off if figure in figures else 0
+
+FAMILY = {
+    "lag": "ravel_maintain_hour_publish_lag_seconds_count", "calls": "ravel_store_calls_total",
+    "hits": "ravel_catalog_record_cache_hits_total", "misses": "ravel_catalog_record_cache_misses_total",
+    "folds": "ravel_catalog_fold_cycles_total", "bytes": "ravel_store_bytes_total",
+}
+# What happens in each step, by series: (family, labels).
+def call(task, op):
+    return ("calls", (("op", op), ("task", task)))
+def by(family, name, value):
+    return (family, ((name, value),))
+
+LAG = {s: by("lag", "signal", s) for s in ("logs", "metrics")}
+FOLDS = {s: by("folds", "signal", s) for s in ("logs", "metrics", "spans")}
+every_fold = lambda n: {FOLDS[s]: n for s in FOLDS}
+merging = {
+    LAG["logs"]: 4 + moved("merges_logs"), LAG["metrics"]: 4 + moved("merges_metrics"),
+    call("compaction", "get"): 6 * METRICS + 3 * LOGS + 10 + 3 + {
+        "compaction_gets_besides_inputs": 3 * off, "compaction_gets_per_input": 2000 * off}.get(figure, 0),
+    call("compaction", "list_delimited"): 3, call("compaction", "list"): 40,
+    call("compaction", "put"): 32 + {"compaction_puts_per_merge": 2 * off, "compaction_puts_per_input": 12 * off}.get(figure, 0),
+    call("maintenance", "list"): 300, call("maintenance", "list_delimited"): 75, call("maintenance", "get"): 250,
+    call("fold", "list"): 9, call("fold", "list_delimited"): 27, call("fold", "get"): 864, **every_fold(9),
+    ("bytes", (("op", "get"), ("task", "compaction"))): 5000, ("bytes", (("op", "put"), ("task", "compaction"))): 2000,
+}
+# The fold of the hour: 21 GETs besides its records and what an idle fold sends.
+folding = {
+    by("misses", "cache", "compaction"): 8 + moved("fold_compaction_records_read"),
+    by("hits", "cache", "commit"): LOGS + METRICS + {"fold_reads_per_commit_record": off}.get(figure, 0),
+    by("misses", "cache", "commit"): {"fold_gets_per_commit_record": off}.get(figure, 0),
+    call("fold", "get"): 3 * 32 + 8 + 21, call("fold", "list"): 337, call("fold", "list_delimited"): 3, **every_fold(1),
+}
+if figure == "fold_gets_per_commit_record":
+    folding[by("hits", "cache", "commit")] -= off
+one_pass = {
+    call("maintenance", "list_delimited"): 15 + moved("maintenance_pass_delimited_lists"),
+    call("maintenance", "list"): 56 + moved("maintenance_pass_lists"), call("maintenance", "get"): 66,
+    call("compaction", "list_delimited"): 1 + moved("compaction_pass_delimited_lists"),
+    call("compaction", "list"): 8 + moved("compaction_pass_lists"), call("compaction", "get"): 1,
+}
+if figure == "compaction_pass_delimited_lists":
+    one_pass[call("compaction", "get")] += off
+ticking = {
+    call("fold", "list_delimited"): 6 + 6 * moved("fold_tick_delimited_lists"),
+    call("fold", "list"): 2 + 2 * moved("fold_tick_lists_metrics"), call("fold", "get"): 192, **every_fold(2),
+}
+OPS = ("put", "get", "head", "list", "list_delimited", "delete")
+SERIES = [*LAG.values(), *FOLDS.values()] + [by(f, "cache", c) for f in ("hits", "misses") for c in ("commit", "compaction")]
+SERIES += [call(t, o) for t in ("compaction", "maintenance", "fold") for o in OPS]
+SERIES += [("bytes", (("op", o), ("task", "compaction"))) for o in ("get", "put")]
+
+# The series whose absence or repetition takes one figure, and where.
+SOURCE = {
+    "fold_compaction_records_read": (by("misses", "cache", "compaction"), ("fold-before", "folded")),
+    "maintenance_pass_delimited_lists": (call("maintenance", "list_delimited"), ("pass-start", "pass-end")),
+    "maintenance_pass_lists": (call("maintenance", "list"), ("pass-start", "pass-end")),
+    "compaction_pass_delimited_lists": (call("compaction", "list_delimited"), ("pass-start", "pass-end")),
+    "compaction_pass_lists": (call("compaction", "list"), ("pass-start", "pass-end")),
+    "fold_reads_per_commit_record": (by("hits", "cache", "commit"), ("fold-before", "folded")),
+    "fold_tick_delimited_lists": (call("fold", "list_delimited"), ("sealed",)),
+    "fold_tick_lists_metrics": (call("fold", "list"), ("sealed",)),
+}
+source, where = SOURCE.get(figure, (None, ()))
+
+state = {s: 7 for s in SERIES}
+def scrape(name, *steps):
+    for step in steps:
+        for series, n in step.items():
+            state[series] += n
+    text = open(os.path.join(out, name + ".prom")).read() if name == "after" else ""
+    for (family, labels), value in state.items():
+        line = '%s{mode="all",%s} %d\n' % (FAMILY[family], ",".join('%s="%s"' % pair for pair in labels), value)
+        text += line * (copies if (family, labels) == source and name in where else 1)
+    text += 'ravel_maintain_tenants_discovered{mode="all"} 28\n'
+    with open(os.path.join(out, name + ".prom"), "w") as f:
+        f.write(text)
+
+scrape("after")
+scrape("fold-before", merging)
+scrape("folded", folding)
+scrape("pass-start")
+scrape("pass-end", one_pass)
+scrape("sealed", ticking)
+
+ledger = json.load(open(os.path.join(out, "ledger.json")))
+ledger["ingest_data_puts"]["rows"] = [
+    {"trigger": "age", "signal": s, "data_puts": n, "body_bytes": 10} for s, n in (("logs", LOGS), ("metrics", METRICS))]
+json.dump(ledger, open(os.path.join(out, "ledger.json"), "w"))
+json.dump({"requests": {"rows": [{"task": "compaction", "op": "put", "attempts": 32}], "total": {"nanodollars": 77}}},
+          open(os.path.join(out, "ledger-sealed.json"), "w"))
+stored = {"below": 0, "above": 2**31 + 1}.get(how, 30) if figure == "stored_bytes" else 30
+text = '{"total": {"objects": 3%s}}' % ((', "bytes": %d' % stored) * (copies if figure == "stored_bytes" else 1))
+open(os.path.join(out, "inventory.json"), "w").write(text)
+with open(os.path.join(out, "exits.tsv"), "a") as f:
+    for name in ("sealed_json", "sealed_markdown"):
+        mine = figure == "ledger_exit_" + name
+        f.write("ledger_%s\t%d\n" % (name, off if mine else 0) * (copies if mine else 1))
+with open(os.path.join(out, "run.txt"), "a") as f:
+    f.write("mode: sealed-hour\nserver: --mode all --shards 4\n")
+EOF
+
+mkdir "$TMP/long"
+COST_LEDGER_MODE=sealed-hour "$RUN" figures > "$TMP/long/figures"
+# sealed [FIGURE HOW]: a canned sealed-hour run in $TMP/long/run.
+sealed() {
+  rm -rf "$TMP/long/run"
+  mkdir "$TMP/long/run"
+  python3 "$TMP/canned.py" "$TMP/long/run"
+  python3 "$TMP/sealed.py" "$TMP/long/run" "$@"
+}
+# sealed_judged FIGURE HOW TEXT [OTHERS]: that figure fails so, and no figure
+# fails but it and OTHERS, which are made from the same series.
+sealed_judged() {
+  local figure=$1 how=$2 text=$3 others=" $1 ${4:-} " code=0 row name wrong=
+  sealed "$figure" "$how"
+  "$RUN" judge "$TMP/long/run" > "$TMP/out" 2>&1 || code=$?
+  while IFS= read -r row; do
+    name=${row#| }
+    name=${name%% *}
+    if [[ "$others" != *" $name "* ]]; then wrong="$wrong $name"; fi
+  done < <(grep '| FAIL' "$TMP/long/run/judged.md" || true)
+  if [ "$code" -eq 1 ] && [ -z "$wrong" ] && grep -F "| $figure |" "$TMP/long/run/judged.md" | grep -qF "| FAIL: $text |"; then
+    ok "sealed hour: $figure $how"
+  else
+    bad "sealed hour: $figure $how: exit $code, want it to fail with \"$text\", also failing:${wrong:- none}, got: $(
+      grep -F "| $figure |" "$TMP/long/run/judged.md" || cat "$TMP/out")"
+  fi
+}
+
+sealed
+expect "a sealed-hour run with every figure in its band passes" 0 "40 of 40 figures passed." "$RUN" judge "$TMP/long/run"
+for row in "merges_logs | 4 | 4" "merges_metrics | 4 | 4" "compaction_gets_besides_inputs | 8 to 12 | 10" \
+  "fold_compaction_records_read | 8 | 8" "fold_reads_per_commit_record | 1 | 1" "maintenance_pass_lists | 56 | 56" \
+  "maintenance_pass_delimited_lists | 15 | 15" "fold_tick_delimited_lists | 1 | 1" \
+  "sealed hour, not predicted: GETs of the maintenance pass | 66" \
+  "sealed hour, not predicted: GETs of the fold of the hour besides its records and the idle folds | 21" \
+  "sealed hour, not predicted: plain LISTs of the fold in the same window | 337" \
+  "sealed hour, not predicted: bytes the merges read | 5000" "sealed hour, not predicted: attempts, compaction put | 32"; do
+  if grep -qF "| $row |" "$TMP/long/run/judged.md"; then
+    ok "in a judged sealed hour: $row"
+  else
+    bad "in a judged sealed hour: want $row, got: $(grep -F "| ${row%% |*} |" "$TMP/long/run/judged.md")"
+  fi
+done
+
+# The figures that the sealed hour adds. Some share a series, so one that moves
+# it fails with the other: a merge more or less is also a change of the PUTs of
+# each, and an input's GETs are in both figures of the compaction's GETs.
+PAIR_merges_logs=compaction_puts_per_merge
+PAIR_merges_metrics=compaction_puts_per_merge
+PAIR_compaction_gets_per_input=compaction_gets_besides_inputs
+PAIR_compaction_puts_per_input=compaction_puts_per_merge
+while IFS=$'\t' read -r figure low _; do
+  pair=PAIR_$figure
+  sealed_judged "$figure" above "outside the band" "${!pair:-}"
+  if [ "$low" != 0 ]; then sealed_judged "$figure" below "outside the band" "${!pair:-}"; fi
+done < <(sed '1,/^bill_line/d' "$TMP/long/figures")
+# The figures with a source of their own, in the scrapes that bound them.
+for figure in fold_compaction_records_read fold_reads_per_commit_record maintenance_pass_delimited_lists \
+  maintenance_pass_lists compaction_pass_delimited_lists compaction_pass_lists fold_tick_delimited_lists \
+  fold_tick_lists_metrics ledger_exit_sealed_json ledger_exit_sealed_markdown stored_bytes; do
+  sealed_judged "$figure" missing missing
+  sealed_judged "$figure" doubled "present 2 times"
+done
+# series_in FILE SERIES missing|doubled: one line of a scrape left out or repeated.
+series_in() {
+  if [ "$3" = missing ]; then sed -i "/^$2 /d" "$TMP/long/run/$1"; else sed -i "/^$2 /p" "$TMP/long/run/$1"; fi
+}
+# The others come from the third scrape, where one series feeds several.
+while IFS='|' read -r figure series; do
+  for how in missing doubled; do
+    sealed
+    series_in sealed.prom "$series" "$how"
+    want="| FAIL: missing |"
+    if [ "$how" = doubled ]; then want="| FAIL: present 2 times |"; fi
+    "$RUN" judge "$TMP/long/run" > "$TMP/out" 2>&1 && code=0 || code=$?
+    if [ "$code" -eq 1 ] && grep -F "| $figure |" "$TMP/long/run/judged.md" | grep -qF "$want"; then
+      ok "sealed hour: $figure $how"
+    else
+      bad "sealed hour: $figure $how: exit $code, got: $(grep -F "| $figure |" "$TMP/long/run/judged.md")"
+    fi
+  done
+done << 'EOF'
+merges_logs|ravel_maintain_hour_publish_lag_seconds_count{mode="all",signal="logs"}
+merges_metrics|ravel_maintain_hour_publish_lag_seconds_count{mode="all",signal="metrics"}
+compaction_gets_per_input|ravel_store_calls_total{mode="all",op="get",task="compaction"}
+compaction_gets_besides_inputs|ravel_store_calls_total{mode="all",op="get",task="compaction"}
+compaction_puts_per_merge|ravel_store_calls_total{mode="all",op="put",task="compaction"}
+compaction_puts_per_input|ravel_store_calls_total{mode="all",op="put",task="compaction"}
+EOF
+for how in missing doubled; do
+  sealed
+  series_in folded.prom 'ravel_catalog_record_cache_misses_total{mode="all",cache="commit"}' "$how"
+  want="FAIL: missing"
+  if [ "$how" = doubled ]; then want="FAIL: present 2 times"; fi
+  expect "sealed hour: fold_gets_per_commit_record $how" 1 "$want | none: the queries of the run left" "$RUN" judge "$TMP/long/run"
+done
+
+sealed
+rm "$TMP/long/run/sealed.prom" "$TMP/long/run/ledger-sealed.json"
+expect "a run whose wait gave up has no merges to judge" 1 "| merges_logs | 4 | none | FAIL: missing |" \
+  "$RUN" judge "$TMP/long/run"
+expect "and keeps the figures of its first part" 1 "| rows_admitted_logs | 1228800 | 1228800 | pass |" \
+  "$RUN" judge "$TMP/long/run"
+sealed
+sed -i '/^mode: /d' "$TMP/long/run/run.txt"
+expect "a run that does not name its mode is not judged as a sealed hour" 1 "differ on the figures" "$RUN" judge "$TMP/long/run"
+LONG=(env COST_LEDGER_MODE=sealed-hour "$RUN")
+expect "the bands of the sealed hour follow from its constants" 0 $'data_puts_logs\t748\t1224\t' "${LONG[@]}" figures
+expect "the GETs of an input have the band of the formula" 0 $'compaction_gets_per_input\t4.14198\t4.86816\t' "${LONG[@]}" figures
+expect "the short mode has no figure of the sealed hour" 0 "22" bash -c "'$RUN' figures | wc -l"
+expect "an unknown mode is refused" 64 "COST_LEDGER_MODE is short or sealed-hour, not long" env COST_LEDGER_MODE=long "$RUN" figures
+
+# --- the sealed hour: its clock ----------------------------------------------
+
+# The script asks for 720 s.
+expect "the sending has room when 59 minutes are left" 0 "0 2026-12-29T11:00:00Z" \
+  python3 "$CLIENT" hour --now 2026-12-29T10:01:00Z --need 720
+expect "the sending has room when 12 minutes are left" 0 "0 2026-12-29T11:00:00Z" \
+  python3 "$CLIENT" hour --now 2026-12-29T10:48:00Z --need 720
+expect "a second less than 12 minutes is waited out" 0 "719 2026-12-29T12:00:00Z" \
+  python3 "$CLIENT" hour --now 2026-12-29T10:48:01Z --need 720
+expect "11 minutes are waited out" 0 "660 2026-12-29T12:00:00Z" \
+  python3 "$CLIENT" hour --now 2026-12-29T10:49:00Z --need 720
+expect "11 minutes at the end of a year are waited out into the next day" 0 "660 2027-01-01T01:00:00Z" \
+  python3 "$CLIENT" hour --now 2026-12-31T23:49:00Z --need 720
+expect "the last hour of a day ends on the next day" 0 "0 2027-01-01T00:00:00Z" \
+  python3 "$CLIENT" hour --now 2026-12-31T23:01:00Z --need 720
+expect "a new hour has room" 0 "0 2027-01-01T01:00:00Z" \
+  python3 "$CLIENT" hour --now 2027-01-01T00:00:00Z --need 720
+
+# --- the sealed hour: its wait -----------------------------------------------
+
+# One story of scrapes for SealedHour, with the time of each in seconds from the
+# end of the hour, and one thing changed. Prints each scrape's time at which the
+# state changed and, when the wait ended, "done at T" and what bounds the windows.
+cat > "$TMP/wait.py" << 'EOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import cost_ledger_run as c
+
+how = sys.argv[2]
+HOUR_END = 1_800_000_000
+base = {"stamp": HOUR_END - 2900, "logs": 0, "metrics": 0, "commit": 50, "compaction": 0, "tenants": 1, "unscanned": 0,
+        "fold_logs": 9, "fold_metrics": 9, "fold_spans": 9, "fold": 500, "maintenance": 300, "compacting": 0, "unheld": 0}
+
+def scrape(now):
+    text = "%s %d\n%s %d\n%s 0\n%s %d\n" % (
+        c.LAST_PASS, now["stamp"], c.MAINTAINED, now["tenants"], c.NOT_DISCOVERED, c.NOT_HELD, now["unheld"])
+    for s in c.LOOPS:
+        text += '%s{signal="%s"} %d\n' % (c.FOLDS, s, now["fold_" + s])
+        text += '%s{signal="%s"} %d\n' % (c.NOT_SCANNED, s, now["unscanned"])
+        text += '%s{signal="%s"} 0\n' % (c.FOLDS_FAILED, s)
+    for s in c.SIGNALS:
+        text += '%s{signal="%s"} %d\n' % (c.MERGED, s, now[s])
+    for cache in ("commit", "compaction"):
+        text += '%s{cache="%s"} 3\n%s{cache="%s"} %d\n' % (c.CACHE_HITS, cache, c.CACHE_MISSES, cache, now[cache])
+    for task, calls in (("fold", "fold"), ("maintenance", "maintenance"), ("compaction", "compacting")):
+        for op in c.OPS:
+            text += '%s{op="%s",task="%s"} %d\n' % (c.CALLS, op, task, now[calls] if op == "get" else 1)
+    return text
+
+folds = {"fold_logs": 1, "fold_metrics": 1, "fold_spans": 1}
+story = [
+    (4000, {"logs": 2, "metrics": 1, "compacting": 800}),            # a part of the merges
+    (4020, {"logs": 2, "metrics": 3, "compacting": 800}),            # all of them
+    (4025, {"stamp": ("at", 4024), "maintenance": 70}),              # the pass that merged ends
+    (4040, {"stamp": ("at", 4039), "maintenance": 50}),              # the pass that follows it at once
+    (4350, {"stamp": ("at", 4349), "maintenance": 70}),
+    (4660, {"stamp": ("at", 4659), "maintenance": 70}),
+    (4790, dict(folds, fold=96)),                                    # folds that find nothing: not sealed yet
+    (4970, {"stamp": ("at", 4969), "maintenance": 70}),
+    (5090, {"fold": 40, "commit": 900, "compaction": 4}),            # the fold of the hour, halfway
+    (5100, dict(folds, fold=60, commit=1000, compaction=4)),         # and ended
+    (5280, {"stamp": ("at", 5279), "maintenance": 70}),              # a pass after the fold
+    (5390, {"fold": 20}),                                            # one more fold, halfway
+    (5400, dict(folds, fold=76)),
+    (5590, {"stamp": ("at", 5589), "maintenance": 70}),              # one more pass
+    (5700, dict(folds, fold=96)),
+]
+if how == "folded-first":
+    story[1] = (4020, {"logs": 2, "metrics": 2, "commit": 1000, "compacting": 700})
+if how == "per-signal":                                              # one shard of each signal
+    story[0], story[1] = (4000, {"logs": 1, "metrics": 1, "compacting": 800}), (4020, {"compacting": 1})
+    for n in (8, 9):
+        story[n][1].update(commit=0)
+if how == "no-fold":
+    del story[8:10]
+    story[10] = (5400, {"compacting": 0})
+if how == "spans-late":                                              # the spans loop advances an interval later
+    del story[9][1]["fold_spans"]
+if how == "two-tenants":
+    story[3][1]["tenants"] = 1
+if how == "unscanned":
+    story[10][1]["unscanned"] = 4
+    story[13][1]["unscanned"] = -4
+if how == "unheld":
+    story[10][1]["unheld"] = 1
+
+now = dict(base)
+first = scrape(now)
+watch = c.SealedHour(first, HOUR_END, 4)
+ends, names = {}, set()
+for t in range(-2400, 5801, 5):
+    while story and story[0][0] <= t:
+        for name, rise in story.pop(0)[1].items():
+            now[name] = HOUR_END + rise[1] if isinstance(rise, tuple) else now[name] + rise
+    done, state = watch.see(scrape(now), HOUR_END + t)
+    for name, text in watch.scrapes.items():
+        if ends.get(name, ("", 0))[0] != text:
+            ends[name] = (text, t)
+    if t in (4020, 4800, 5085, 5100, 5300):
+        print("at %d %s" % (t, state))
+    if done:
+        print("done at %d" % t)
+        break
+else:
+    print("never done; " + state)
+    sys.exit(1)
+stamps = {n: int(c.one(watch.scrapes[n], c.LAST_PASS)) - HOUR_END for n in ("pass-start", "pass-end")}
+print("pass from %(pass-start)d to %(pass-end)d" % stamps)
+print("fold window %d lookups, folded at %d" % (
+    c.one(watch.scrapes["folded"], c.CACHE_MISSES, cache="commit")
+    - c.one(watch.scrapes["fold-before"], c.CACHE_MISSES, cache="commit"), ends["folded"][1]))
+EOF
+WAIT=(python3 "$TMP/wait.py" "$HERE")
+# The fold is at rest again at the scrape after the one that saw it end: 5105. The
+# pass that ends at 5279 may have begun before the fold ended by what its first
+# stamp says (4969 + 300 = 5269, after 5105), so it did not.
+expect "the wait ends after the merge, the fold, and a pass and a fold more" 0 "done at 5405" "${WAIT[@]}" good
+for text in "at 4020 still missing: the fold of the hour" "at 5085 still missing: the fold of the hour, compaction records read 0 of 8" \
+  "at 5300 still missing: one more fold of each signal" "pass from 4969 to 5279" "fold window 1900 lookups, folded at 5105"; do
+  if grep -qF -- "$text" "$TMP/out"; then ok "the wait: $text"; else bad "the wait: $text, got: $(cat "$TMP/out")"; fi
+done
+expect "a merge with no fold does not end the wait" 1 "never done; still missing: the fold of the hour" "${WAIT[@]}" no-fold
+expect "a merge of one shard of each signal does not end the wait" 1 \
+  "the merge of every shard, merged so far {'logs': 1, 'metrics': 1} of 4 each" "${WAIT[@]}" per-signal
+expect "a fold before the merge ends the run" 1 "the hour was folded before it was merged" "${WAIT[@]}" folded-first
+expect "the wait is for the spans loop's fold of the hour too" 0 "folded at 5405" "${WAIT[@]}" spans-late
+expect "two maintained tenants end the run" 1 "the server maintains 2 tenants" "${WAIT[@]}" two-tenants
+expect "a pass that skipped units is not the pass" 0 "pass from 5279 to 5589" "${WAIT[@]}" unscanned
+expect "a pass that skipped a tenant is not the pass" 0 "pass from 5279 to 5589" "${WAIT[@]}" unheld
+expect "the sealed wait needs its hour" 2 "needs --since, --hour-end, --out and --shards" \
+  python3 "$CLIENT" wait --url http://127.0.0.1:1 --for sealed --timeout 1
+
 # --- usage -------------------------------------------------------------------
 
 expect "an unknown flag is bad usage" 64 "usage: cost-ledger-run.sh" "$RUN" --what
@@ -785,6 +1343,9 @@ expect "--out needs a directory" 64 "usage: cost-ledger-run.sh" "$RUN" --out
 expect "a run with no store is refused" 64 "RAVEL_S3_BUCKET is not set" env -u RAVEL_S3_BUCKET "$RUN"
 STORE=(env RAVEL_S3_BUCKET=b RAVEL_S3_REGION=r RAVEL_S3_ACCESS_KEY=a RAVEL_S3_SECRET_KEY=s)
 expect "a missing binary is refused" 64 "no binary at $TMP/none" "${STORE[@]}" COST_LEDGER_SERVER="$TMP/none" "$RUN"
+expect "a sealed hour on a keyed bucket is refused" 64 "for a bucket with the unkeyed tenant hash" "${STORE[@]}" \
+  COST_LEDGER_SERVER=/bin/true COST_LEDGER_CLI=/bin/true COST_LEDGER_MODE=sealed-hour \
+  COST_LEDGER_TENANT_HASH_KEY_FILE=/dev/null "$RUN" --out "$TMP/none"
 expect "an output directory that exists is refused" 64 "exists: a run writes to a new directory" \
   "${STORE[@]}" COST_LEDGER_SERVER=/bin/true COST_LEDGER_CLI=/bin/true "$RUN" --out "$TMP"
 expect "a run id that is no tenant name is refused" 64 "COST_LEDGER_RUN_ID may hold" \

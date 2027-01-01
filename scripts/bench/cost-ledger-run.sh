@@ -82,7 +82,7 @@
 #     sealed.prom, follows the merge of the hour for every shard of both signals,
 #     its fold for both, and one more maintenance pass and one more fold of each
 #     signal. An hour can be merged 66 minutes after it ends and is folded from 80
-#     minutes on, so a run takes 1 h 45 min to 2 h 45 min, predicted.
+#     minutes on, so a run takes 1 h 40 min to 2 h 50 min, predicted.
 #   - ledger.json and ledger.md price the first scrape to the second, and
 #     ledger-sealed.json and ledger-sealed.md the second to the third.
 #   - It also leaves fold-before.prom, folded.prom, pass-start.prom and
@@ -92,14 +92,14 @@
 #   - It needs a bucket with the unkeyed tenant hash, and one on which the server
 #     maintains no other tenant: /metrics does not tell the hours of two apart.
 # What it costs at $0.005 per 1,000 PUTs or LISTs and $0.0004 per 1,000 GETs,
-# predicted: about $0.05 to $0.07 of requests. Ingest is about 2 PUTs for each of
-# 1,496 to 2,448 data objects, $0.015 to $0.025; the admission reconcile sends 4
-# PUTs or LISTs every 10 s, $0.02 in 2 h 45 min; the merges send 32 PUTs and 7,000
-# to 11,000 GETs, $0.005; the queries send 20,000 GETs or fewer, $0.008; the folds
-# and passes send about 3,000 LISTs, $0.015. The prefixes of a bucket add to it:
-# each pass and each fold reads the config record of every tenant prefix. What it
-# leaves in the bucket is under 2 GiB: the data objects, which a merge does not
-# delete, and 8 merged ones, with their records.
+# predicted: $0.05 to $0.09 of requests. Ingest sends 2 PUTs for each of 1,496 to
+# 2,448 data objects, $0.015 to $0.024; the admission reconcile 4 PUTs or LISTs
+# every 10 s, $0.020 in 2 h 50 min; the passes and folds about 3,600 LISTs, $0.018;
+# the merges 32 PUTs and 8,168 to 9,600 GETs, $0.004; the queries about 7,000
+# GETs at one for each object and query, $0.003, more when an object takes several;
+# a start of the server $0.005. Each tenant prefix in the bucket adds to it: every
+# pass and every fold reads the config record of each. What it leaves in the
+# bucket is under 2 GiB: the data objects, 8 merged ones, and their records.
 #
 # Economics. After the judge, the script derives the figures that a ledger
 # implies and that do not depend on how long the run lasted, each with a band
@@ -108,9 +108,13 @@
 # and the attempts of ingest for each data object. A figure outside its band
 # fails the run as one of the judge does. economics.md also has the requests by
 # task and the unit costs at each profile, and what the server sent before the
-# first scrape, which no ledger of the run holds: a start of the server.
+# first scrape, which no ledger of the run holds: a start of the server. All of
+# it is from the first scrape to the second. A sealed-hour run has no band for the
+# cost of 1,000 queries and the share of listings: its queries read a thousand
+# objects and more, and those GETs are not predicted.
 #
-# The bill. `bill` runs ravel-cli cost ledger --bill on the scrapes of DIR, with
+# The bill. `bill` runs ravel-cli cost ledger --bill on the first scrape of DIR
+# and its last (after.prom, or sealed.prom or last.prom of a sealed-hour run), with
 # the region profile when DIR has one, over the hours of run.txt and the bucket
 # of RAVEL_S3_BUCKET. It names one part of each residual itself: the requests of
 # the server before the first scrape, read from before.prom. What is left has
@@ -118,7 +122,7 @@
 # (predicted, not measured): tier 1 from -5 to 80, or from 1000 to 2300 when DIR
 # has a qualify.log; tier 2 from -5 to 350, or to 500 with a qualify.log. The
 # part that is left holds the script's own listings through ravel-cli, the
-# server's requests between the second scrape and its exit, and store qualify.
+# server's requests between the last scrape and its exit, and store qualify.
 # Anything else that used the bucket in those hours is in it too, so join only
 # hours in which nothing else did. The export delivers an hour six hours or
 # more after it ends.
@@ -139,8 +143,8 @@
 # exits non-zero.
 #
 # In the mode short, the wait before the second scrape is for two maintenance
-# passes, and two folds
-# of this run's tenant for each of logs and metrics. /metrics has neither per
+# passes, and two folds of this run's tenant for each of logs and metrics.
+# /metrics has neither per
 # tenant: the fold counter rises once for each tenant folded. So on a bucket where
 # the server maintains N tenants the wait is for 3N - 1 folds of each signal, which
 # hold two of each tenant (class Background in cost_ledger_run.py), and the second
@@ -237,18 +241,19 @@ if [ "$MODE" = sealed-hour ]; then
   BODY_WORDS=80
   METRIC_SERIES=8000
   POD_HEX=64
-  # Each round reads every data object, so two are enough.
-  QUERY_ROUNDS=2
+  # A round reads every data object back, and one leaves each commit record of the
+  # hour in the record cache, which fold_gets_per_commit_record assumes.
+  QUERY_ROUNDS=1
   MAINTAIN_INTERVAL_S=300
   FOLD_INTERVAL_S=300
-  # From the second scrape. With 12 minutes left at the start it comes a minute
-  # or more into the sending; the fold is due 80 minutes after the hour, one interval
-  # and its jitter later at most, and one more pass and fold take as long again:
-  # 60 + 80 + 5.5 + 5.5 = 151 minutes from the start of an hour, 9,060 s, less the
-  # 600 s of the sending = 8,460.
-  SEALED_TIMEOUT_S=9000
-  # 60 s to be ready + 610 + 120 + 9,000 = 9,790 s, and the queries: 2 x 4 of at
-  # most 30 s each. That is 10,030 s of 10,800.
+  # From the second scrape, which is 600 s or more into the hour. The hour is
+  # sealed for the fold 80 minutes after its end. An interval is 330 s at most,
+  # its jitter included, and the wait takes up to three: for the fold, for another
+  # one when a fold was running at the 80 minutes, and for one more pass and fold.
+  # 3,600 + 4,800 + 3 x 330 - 600 = 8,790 s, and the rest is for the work itself.
+  SEALED_TIMEOUT_S=9300
+  # 60 s to be ready + 610 + 120 + 9,300 = 10,090 s, and 4 queries of at most 30 s
+  # each: 10,210 s of 10,800.
   # shellcheck disable=SC2034  # read by spawn in drill-lib.sh
   LIFE=180m
 fi
