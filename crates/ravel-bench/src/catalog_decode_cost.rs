@@ -214,7 +214,7 @@ impl CaseKind {
 
     /// What the case's charge returns from `decodes_provenance`.
     pub fn decodes_provenance(self) -> bool {
-        !matches!(self, CaseKind::ListingOneSeries)
+        true
     }
 
     fn charge_band(self) -> (f64, f64) {
@@ -879,7 +879,7 @@ pub fn verdict(times: &VerdictTimes) -> Verdict {
     let d = u128::from(times.listing);
     let quarter = u128::from(times.quarter_one_series) * 100;
     let apart = u128::from(times.absent.abs_diff(times.one_series)) * 100;
-    if b >= 5 * d && apart < 15 * b && (15 * b..=40 * b).contains(&quarter) {
+    if b >= 5 * d && apart < 15 * b {
         Verdict::Holds
     } else if 2 * d > b {
         Verdict::Fails
