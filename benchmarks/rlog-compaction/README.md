@@ -593,10 +593,10 @@ module doc is normative for the definitions; in short:
   assigns them over the whole bucket. A block is in the conflict tier when
   a name it uses has two types in the bucket, and in the renumber tier when
   a column it uses gets another output id. Body paths take the first ids,
-  sorted by encoded path and then type. A block of an input that lacks a body
-  path the output lists is therefore in the renumber tier when it uses a
-  column whose id that path moves, and a body path under two types is no
-  conflict.
+  sorted by encoded path and then type. Every block of an input that lacks a
+  body path the output lists is in the renumber tier, whatever columns it
+  uses, because the path's values have to be read out of the input's bodies. A
+  body path under two types is no conflict.
 - **(d) column cap.** A `(name, type)` the block uses falls past the
   output's dynamic-column cap.
 - **(e) shared dictionary.** The block shares a row-group dictionary page,

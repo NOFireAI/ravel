@@ -73,6 +73,13 @@
 //! visited by one and counted by the other, rather than being invisible to
 //! both -- which is the false durable claim the floor must never make.
 
+mod body_paths;
+
+pub use body_paths::{
+    BODY_PATHS_RLOG_VERSION, BodyPathBackfill, BodyPathsAtCap, BodyPathsFailure, BodyPathsReport,
+    BodyPathsRequests, BodyPathsRewrite, BodyPathsSkip, BodyPathsSkipReason, backfill_body_paths,
+};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ravel_catalog::{
@@ -1768,6 +1775,8 @@ struct RawServed {
     records_read: usize,
     /// The compaction records read, by key, for the walk's force 2 question.
     compaction_records: Vec<(String, CompactionRecord)>,
+    /// The rewrite records read, by key.
+    rewrite_records: Vec<(String, RewriteRecord)>,
 }
 
 async fn raw_served_commit_keys(
@@ -1782,6 +1791,7 @@ async fn raw_served_commit_keys(
             keys: listing.commit_keys.clone(),
             records_read: 0,
             compaction_records: Vec::new(),
+            rewrite_records: Vec::new(),
         });
     }
     let mut records_read = 0usize;
@@ -1861,6 +1871,7 @@ async fn raw_served_commit_keys(
             .collect(),
         records_read,
         compaction_records,
+        rewrite_records,
     })
 }
 

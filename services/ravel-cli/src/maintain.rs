@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use ravel_commit::keys;
 use ravel_ingest::Clock as _;
-use ravel_maintain::migrate::{MigrateFailure, MigrateStop, check_migrate_target};
+use ravel_maintain::migrate::{MigrateFailure, check_migrate_target};
 use ravel_maintain::{
     BlockedBucket, BlockedReason, Bucket, ClaimParticipant, ClaimSkip, ClaimedCompaction,
     CompactionOutcome, CompactorConfig, FamilyMigrateReport, FixedClock, GcConfigValues,
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::compact_cost::CostMeter;
 pub use crate::load::DeclaredStatAggregates;
+use crate::migrate_body_paths::{self, BodyPathsSwitch, check_flags};
 use crate::reencode_index::{CountIndexSwitch, CountIndexSwitchError, ReencodeIndex};
 use crate::store::{DefaultedMemoryEmptyWalk, StoreSelection, require_tenant_data_present};
 
@@ -3112,10 +3113,7 @@ fn not_migrated_report(buckets: &[NotMigratedBucket], retry: NotMigratedRetry) -
     }
     let mut out = String::new();
     for bucket in buckets {
-        let path = match bucket.path {
-            MigrationPath::L0Migration => "l0_migration",
-            MigrationPath::Reencode => "reencode",
-        };
+        let path = migration_path_name(bucket.path);
         let reason = match &bucket.reason {
             NotMigratedReason::ClaimSkipped { reason } => {
                 format!("claim_skipped claim_reason={}", reason.name())
@@ -3342,6 +3340,11 @@ fn migrate_report_text(
 /// of the walk, the report of what was done before it is printed first, with a
 /// `compat_refused:` line naming the bucket and the reason.
 ///
+/// With [`MigrateSwitches::body_paths`] set the version walk does not run, and
+/// none of the above applies: [`crate::migrate_body_paths`] rewrites the logs
+/// buckets that serve an object without a declared body path, reads and writes
+/// no cursor, and raises no floor.
+///
 /// Each bucket's migration publishes a compaction record, so it takes the
 /// bucket's claim under `claims` exactly as `compact-bucket` does, and backs
 /// off a bucket whose claim another process holds; the floor then stays
@@ -3382,6 +3385,14 @@ pub async fn migrate(
     .await
 }
 
+/// A rewrite path's name in the report.
+pub(crate) fn migration_path_name(path: MigrationPath) -> &'static str {
+    match path {
+        MigrationPath::L0Migration => "l0_migration",
+        MigrationPath::Reencode => "reencode",
+    }
+}
+
 /// The operator switches of `maintain migrate`, all off by default.
 #[derive(Debug, Clone, Default)]
 pub struct MigrateSwitches {
@@ -3400,10 +3411,13 @@ pub struct MigrateSwitches {
     /// index of each logs output the run re-encodes. Refused without
     /// [`Self::reencode_compaction_parts`]. `None` reads no `sys/compat`.
     pub count_index_build: Option<CountIndexSwitch>,
+    /// `--body-paths`, with the keys it reads `sys/compat` with: run the body
+    /// path job ([`crate::migrate_body_paths`]) in place of the version walk.
+    pub body_paths: Option<BodyPathsSwitch>,
 }
 
-/// The compat policy `--count-index-build` installs refused a `maintain
-/// migrate` run, before its walk or at one bucket of it. `ravel-cli` exits
+/// The compat policy `--count-index-build` or `--body-paths` installs refused a
+/// `maintain migrate` run, before its walk or at one bucket of it. `ravel-cli` exits
 /// with [`crate::compat::EXIT_REFUSED`] on it.
 #[derive(Debug, thiserror::Error)]
 #[error("migrate {}: {error}", self.when())]
@@ -3419,12 +3433,12 @@ pub struct MigrateCompatRefused {
 
 impl MigrateCompatRefused {
     /// `error` as a compat refusal of the run, or back when it is not one.
-    fn new(error: MaintainError, stop: Option<&MigrateStop>) -> Result<Self, MaintainError> {
+    fn new(error: MaintainError, stopped_at: Option<(u32, u32)>) -> Result<Self, MaintainError> {
         let MaintainError::CompatRefused { refusal, .. } = &error else {
             return Err(error);
         };
         Ok(MigrateCompatRefused {
-            stopped_at: stop.map(|stop| (stop.shard, stop.ingest_hour)),
+            stopped_at,
             reason: refusal.reason(),
             error,
         })
@@ -3442,9 +3456,10 @@ impl MigrateCompatRefused {
     }
 }
 
-/// The error of a failed walk: [`MigrateCompatRefused`] for a compat refusal.
-fn migrate_error(error: MaintainError, stop: Option<&MigrateStop>) -> anyhow::Error {
-    match MigrateCompatRefused::new(error, stop) {
+/// The error of a walk that failed at `stopped_at`: [`MigrateCompatRefused`]
+/// for a compat refusal.
+pub(crate) fn migrate_error(error: MaintainError, stopped_at: Option<(u32, u32)>) -> anyhow::Error {
+    match MigrateCompatRefused::new(error, stopped_at) {
         Ok(refused) => refused.into(),
         Err(err) => anyhow::anyhow!("migrate failed: {err}"),
     }
@@ -3469,6 +3484,14 @@ pub async fn migrate_to(
     if switches.count_index_build.is_some() && !switches.reencode_compaction_parts {
         return Err(CountIndexSwitchError::WithoutReencode.into());
     }
+    if switches.body_paths.is_some() {
+        check_flags(
+            signal.to_signal(),
+            target_version,
+            family.as_deref(),
+            &switches,
+        )?;
+    }
     let tenant_hash = TenantId::new(tenant).hash();
     if let Some(warning) = unused_declared_stat_aggregates_warning(
         switches.declared_stat_aggregates,
@@ -3478,14 +3501,18 @@ pub async fn migrate_to(
         eprintln!("{warning}");
     }
     selection.print_header();
-    require_tenant_data_present(
-        selection,
-        store.as_ref(),
-        "maintain migrate",
-        tenant,
-        &tenant_hash,
-    )
-    .await?;
+    // The body path job lists nothing before it has checked `sys/compat`, which
+    // refuses an empty store too.
+    if switches.body_paths.is_none() {
+        require_tenant_data_present(
+            selection,
+            store.as_ref(),
+            "maintain migrate",
+            tenant,
+            &tenant_hash,
+        )
+        .await?;
+    }
     let sig = signal.to_signal();
     let target = match target_version {
         Some(v) => v,
@@ -3526,6 +3553,21 @@ pub async fn migrate_to(
     };
     if let Some(line) = declared_stat_aggregates_line(&config, signal) {
         writeln!(out, "{line}")?;
+    }
+    if let Some(switch) = &switches.body_paths {
+        return migrate_body_paths::run(
+            out,
+            store,
+            &clock,
+            config,
+            switch,
+            tenant,
+            tenant_hash,
+            shards,
+            budget_records,
+            switches.dry_run,
+        )
+        .await;
     }
     let indexing_config = count_index
         .as_ref()
@@ -3615,7 +3657,8 @@ fn failed_walk(
     if let Some((held, report)) = partial {
         write!(out, "{}{}", report_text(report), held_bucket_report(held))?;
     }
-    let err = migrate_error(failure.error, stop);
+    let stopped_at = stop.map(|stop| (stop.shard, stop.ingest_hour));
+    let err = migrate_error(failure.error, stopped_at);
     if let Some(MigrateCompatRefused {
         stopped_at: Some((shard, hour)),
         reason,
@@ -5353,11 +5396,12 @@ mod tests {
 
     /// A walk stopped on a target that is no longer the active version prints
     /// its report, the buckets it held and the refusal, and fails with the
-    /// typed refusal. RLOG has one writable version, so no `sys/compat` makes
-    /// a run of this build reach this reason after its walk began.
+    /// typed refusal. RLOG has two writable versions, 5 and 6, so an activation
+    /// of 6 that lands while a walk is under way is such a move.
     #[test]
     fn a_walk_stopped_on_a_moved_target_prints_its_report() {
         use ravel_maintain::compat_policy::CompatRunRefusal;
+        use ravel_maintain::migrate::MigrateStop;
 
         let failure = MigrateFailure {
             error: MaintainError::CompatRefused {

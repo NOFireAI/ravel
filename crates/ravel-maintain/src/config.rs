@@ -3051,6 +3051,12 @@ pub struct CompactorConfig {
     /// node and the release before the running one read version 2. Turning it
     /// off stops new superseding records and leaves existing ones in place.
     pub reencode_writer_enabled: bool,
+    /// The declared log body paths the rewrite in flight adds to its output
+    /// (ADR-5699 decision 7), set per bucket on a clone by
+    /// [`crate::migrate::backfill_body_paths`] and by nothing else: no other
+    /// module can build a non-empty one, so the output of a compaction stays a
+    /// function of its inputs. Callers leave it at its default.
+    pub body_path_backfill: crate::migrate::BodyPathBackfill,
     /// The `sys/compat` write policy (ADR-4233 decisions 3, 4 and 7). When
     /// set, compaction, migrate, the force 2 re-encode and the erasure rewrite
     /// take each family's version from it once at the run start, refuse a
@@ -3158,6 +3164,7 @@ impl Default for CompactorConfig {
             claim_participant: None,
             claim_guard: None,
             reencode_writer_enabled: false,
+            body_path_backfill: crate::migrate::BodyPathBackfill::default(),
             compat_policy: None,
             compat_run: None,
             emit_declared_stat_aggregates: true,

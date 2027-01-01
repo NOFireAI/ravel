@@ -13,7 +13,8 @@
 //! array, never as a dotted string: a key may contain a dot.
 //!
 //! The ingest log flush extracts a declared path only while `rlog` is active at
-//! version 6, and no query reads the column yet; the commands say so.
+//! version 6, `maintain migrate --body-paths` adds the column to stored objects,
+//! and no query reads it yet; the commands say so.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -202,7 +203,8 @@ fn when_it_applies(out: &mut dyn Write) -> anyhow::Result<()> {
         out,
         "note: ingest copies declared body paths into the log objects it writes only while \
          `rlog` is active at version 6 (see `ravel-cli compat status`), and about 60 seconds \
-         after a change. Stored objects are not changed, and no query reads the columns yet"
+         after a change. `ravel-cli maintain migrate --body-paths` adds the columns to objects \
+         already stored. No query reads the columns yet"
     )?;
     Ok(())
 }

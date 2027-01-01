@@ -1621,9 +1621,10 @@ body is parsed and the object is the one the flush writes without this feature
   fill its column for every row from the body text
   ([log-segment-format.md](log-segment-format.md#rewrites)). They do not read the
   declaration, so objects stored before it keep no column until a rewrite merges
-  them with one that has it.
-- **Not yet built.** No query reads these columns, and no job adds a declared
-  path to stored objects of which none lists it.
+  them with one that has it, or the operator runs `ravel-cli maintain migrate
+  --body-paths`, which does read it
+  ([maintenance guide](guides/operations/maintenance.md#adding-declared-body-paths-to-stored-logs)).
+- **Not yet built.** No query reads these columns.
 - **Personal data.** Declaring a body path that holds personal data makes a
   second copy of it. No attribute rule covers the copy: pseudonymization of
   attributes does not change it and an erasure predicate does not match on it.

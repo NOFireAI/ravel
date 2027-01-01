@@ -175,12 +175,14 @@ pub use memo_snapshot::{
     write_memo_snapshot,
 };
 pub use migrate::{
-    BACKGROUND_MIGRATE_RAISED_BY, BackgroundMigrateOutcome, BelowTargetReport, BlockedBucket,
-    BlockedReason, FamilyCensus, FamilyMigrateReport, MigrateBudget, MigrateHeldBucket,
+    BACKGROUND_MIGRATE_RAISED_BY, BODY_PATHS_RLOG_VERSION, BackgroundMigrateOutcome,
+    BelowTargetReport, BlockedBucket, BlockedReason, BodyPathBackfill, BodyPathsAtCap,
+    BodyPathsFailure, BodyPathsReport, BodyPathsRequests, BodyPathsRewrite, BodyPathsSkip,
+    BodyPathsSkipReason, FamilyCensus, FamilyMigrateReport, MigrateBudget, MigrateHeldBucket,
     MigrateHoldReason, MigrationPath, NotMigratedBucket, NotMigratedReason, ReencodeBlockedBucket,
     ReencodeBlockedReason, ReencodedCountIndex, ReencodedLogsOutput, UnwritableBucket,
-    Verification, background_migrate_unit, census_family, count_below_target, migrate_family,
-    migrate_family_with_reencode_config,
+    Verification, backfill_body_paths, background_migrate_unit, census_family, count_below_target,
+    migrate_family, migrate_family_with_reencode_config,
 };
 pub use provision_audit::{write_reshard_audit, write_reshard_audit_with_compat};
 pub use publish::{
