@@ -115,7 +115,8 @@ pub enum Reason {
     /// Ownership read from the bucket is computed for one tenant; pass
     /// `--tenant`.
     NeedsTenant,
-    /// Only the Admin storage role, which no server holds, can read the records.
+    /// Of the shipped storage roles only Admin can read the records, so no
+    /// server reads them.
     AdminRoleOnly,
 }
 

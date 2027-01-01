@@ -1165,7 +1165,7 @@ Every section carries `status`:
 | `not_read_yet` | No registry read, or no discovery cycle, has finished since the process started. |
 | `store_error` | The object store failed or refused the latest read. `error` holds the text. |
 | `cycle_panicked` | `ownership` only. The latest discovery cycle of the maintenance loop panicked. `error` is a fixed sentence that points to the process's stderr. |
-| `admin_role_only` | `gateways` only, in every answer of this route. Only the Admin storage role, which no server holds, can read the records. Use `ravel-cli cluster status`. |
+| `admin_role_only` | `gateways` only, in every answer of this route. Of the shipped storage roles only Admin can read the records, and no server reads them. Use `ravel-cli cluster status`. |
 
 An `ok` or `degraded` section also carries `read_unix_ns`, the time of the read
 its content comes from, and `age_ns`, the age of that read when the answer was
@@ -1254,11 +1254,11 @@ both sides maintain the same units.
 ### Gateway records
 
 `ravel-cli cluster status --json` prints an answer of this shape in which the
-`gateways` section has content. It has one row in `workers` for each process
-that serves ingest and runs no maintenance loop: `--mode gateway`, and
-`--mode all` with `--disable-maintenance`. The list is empty in a deployment
-where every process that serves ingest also runs the maintenance loop. No
-gateway process is in a live set, so none owns a unit.
+`gateways` section has content. `workers` has one row for each accepted record
+under `sys/gateway/workers/`. A process that serves ingest and runs no
+maintenance loop writes one: `--mode gateway`, and `--mode all` with
+`--disable-maintenance`. A process that runs the maintenance loop writes none.
+No gateway process is in a live set, so none owns a unit.
 
 | Field | Gateway process |
 | --- | --- |

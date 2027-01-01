@@ -1087,10 +1087,10 @@ drained on a planned stop.
 The records are verified with the bucket's deployment key, the file the servers
 take as `--tenant-hash-key-file`. It is a top-level flag of `ravel-cli`, so it
 comes before `cluster`. Without `--tenant` the command does not compare the key
-with the bucket: with the wrong key each fetched record that carries a checkable
-MAC is a `bad_mac` reject, and the exit code stays 0. On a bucket without a deployment key
-the records have no MAC. Run the command without the flag there; with a key each
-of them is a `missing_mac` reject.
+with the bucket. With a wrong key, a signed record that it reads and can check is
+then a `bad_mac` reject, and the exit code stays 0. On a bucket without a
+deployment key the gateways write no MAC. Run the command without the flag there;
+with a key, such a record is a `missing_mac` reject once it is read.
 
 An unverified gateway row is a claim and not a fact. Any holder of the gateway
 storage role can write one, on every bucket:
@@ -1101,7 +1101,8 @@ storage role can write one, on every bucket:
   another version can still be a row with `verified=false` and
   `info_rejected=true`, because the command has nothing to check its MAC against.
   The row can be `live`, `drained` or `stale`, and shows no version, mode or
-  address. A server of a later release can also write a block of another version.
+  address. Another version alone does not prove a forgery: a release with another
+  block version would look the same.
 
 A row with `last_modified` is unverified because the record was not read.
 

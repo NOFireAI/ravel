@@ -3172,6 +3172,31 @@ fn the_binary_reports_a_chosen_store_on_stdout() {
         stderr.contains("failed to read --maintain-key-file /nonexistent/key"),
         "{stderr}"
     );
+
+    // The deployment key is read without `--tenant` too: gateway records are
+    // verified with it.
+    for (flags, refusal) in [
+        (
+            &["--tenant-hash-key-file", "/nonexistent/key"][..],
+            "could not read --tenant-hash-key-file",
+        ),
+        (
+            &["--tenant-hash-key-file", "k", "--tenant-hash-unkeyed"][..],
+            "are mutually exclusive",
+        ),
+    ] {
+        let args: Vec<&str> = ["--store", "memory"]
+            .iter()
+            .chain(flags)
+            .chain(&["cluster", "status"])
+            .copied()
+            .collect();
+        let output = binary(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+    }
 }
 
 /// Bytes that are no protobuf message: field 0 with wire type 7.
