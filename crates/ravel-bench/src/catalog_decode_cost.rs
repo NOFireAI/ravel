@@ -878,10 +878,12 @@ impl Verdict {
 ///
 /// The rule was fixed for the decoder that built a record for every sample,
 /// and is kept as it was. The decoder that replaced it was expected to give
-/// fails or partly. Over 14,398,560 samples it gives holds, at 5.8 times d
-/// instead of 70: its time still grows with the samples of the part and not
-/// with what matches, since it reads every column to its end. The verdict is
-/// about that shape; the size of the cost is `median_ns`.
+/// fails or partly. Measured 2027-01-01 over 14,398,560 samples in 360 series,
+/// it gives partly with jemalloc, where b is 2.8 times d, and holds with the
+/// system allocator, where it is 5.8 times. Before, b was 34 and 70 times d. It
+/// can still hold because b still grows with the samples of the part and not
+/// with what matches: every column is read to its end. The verdict is about
+/// that shape; the size of the cost is `median_ns`.
 pub fn verdict(times: &VerdictTimes) -> Verdict {
     let b = u128::from(times.one_series);
     let d = u128::from(times.listing);
