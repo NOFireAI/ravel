@@ -90,7 +90,9 @@
 #   - an item inside `macro_rules!`, whose visibility is taken as public.
 # Not seen at all: a function called under a renamed import or with a turbofish
 # (`name::<T>(`), a literal spelled `Self {` or with an alias, a call in a
-# comment (doctests included), and an alias that a macro generates.
+# comment (doctests included), an alias that a macro generates, and the second
+# package of a file that a `#[path]` inside an inline module with a `#[path]`
+# of its own compiles there.
 #
 # <base> of the form <remote>/<branch>, where <remote> is a configured remote,
 # is fetched in this invocation with an explicit destination refspec, so a
