@@ -1202,10 +1202,10 @@ def cmd_dispatch(a):
     # so the tier and floor ride in the status value to reach that line.
     orch_rc, _, orch_err = run(["scripts/epic-orchestrator.sh", "record", str(a.epic), "task-dispatched",
                                 f"ticket={a.ticket}", f"task={task}", f"ref={ref_sha}",
-                                f"status=dispatched tier={tier} floor={floor}",
-                                f"tier={tier}", f"floor={floor}"])
+                                f"status=dispatched tier={tier} floor={floor} mem_floor={mem_floor}",
+                                f"tier={tier}", f"floor={floor}", f"mem_floor={mem_floor}"])
     o = Out(a.json)
-    o.data = {"task": task, "ref": ref_sha, "tier": tier, "floor": floor,
+    o.data = {"task": task, "ref": ref_sha, "tier": tier, "floor": floor, "mem_floor": mem_floor,
               "watch_file": watch_file, "nonce": nonce,
               "record_rc": rec_rc, "orchestrator_rc": orch_rc, "watch_error": watch_error}
     o.text(f"task={task} ref={ref_sha[:9]} watch={watch_file or '-'}")
@@ -1738,7 +1738,7 @@ def build_parser():
              "Refuses (exit 2) a spec without its own gate_tier: <executor|merge|script-only> and "
              "disk_floor_gb: <N> lines, then lints the spec, runs fleet-dispatch-intent.sh intent against a fresh origin/main, calls "
              "the fleet_dispatch MCP tool, then records the task in the intent comments and the epic "
-             "body, whose ledger line carries tier=<t> floor=<n>. The disk floor and the memory floor "
+             "body, whose ledger line carries tier=<t> floor=<n> mem_floor=<m>. The disk floor and the memory floor "
              "(an optional mem_floor_gb: <N> line; 12 for executor and merge, 0 for script-only) are "
              "passed as min_disk_gb and min_mem_gb, so the task waits in the queue until a host with "
              "that much free claims it. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
