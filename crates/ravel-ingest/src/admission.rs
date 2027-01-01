@@ -440,6 +440,12 @@ struct TenantState {
     /// Cumulative new-identity (series + streams) creation flow captured at the
     /// previous snapshot, for the same delta reason.
     snapshot_baseline_created: u64,
+    /// The time of the first cycle of the current unbroken run of quiet
+    /// reconciliation cycles, or `None` when the last cycle was not quiet
+    /// (ADR-0057, 2027-01-01 amendment). A cycle is quiet when the tenant has
+    /// no active series or stream, no unreported flow and a byte-rate share
+    /// above zero, and every snapshot PUT of the cycle succeeded.
+    quiet_since_ns: Option<i64>,
 }
 
 impl TenantState {
@@ -463,6 +469,7 @@ impl TenantState {
             fleet_max_active_streams: limits.max_active_streams,
             snapshot_baseline_bytes: 0,
             snapshot_baseline_created: 0,
+            quiet_since_ns: None,
         }
     }
 
@@ -840,8 +847,14 @@ impl AdmissionController {
     /// rolled into the next successful interval rather than silently dropped --
     /// a given delta is counted in exactly one interval's threshold
     /// computation, never dropped and never double-counted. Returns one entry
-    /// per tenant that has any recorded activity; the caller writes a per-signal
-    /// snapshot for each and reads the siblings.
+    /// per tenant that has any recorded activity and is not idle; the caller
+    /// writes a per-signal snapshot for each and reads the siblings.
+    ///
+    /// A tenant is idle once its run of quiet cycles began at least
+    /// [`ACTIVE_EPOCH_NS`] ago (ADR-0057, 2027-01-01 amendment). Its state stays
+    /// in the map with the baselines untouched, so the first cycle after an
+    /// admitted byte returns it again with exactly the flow since the last
+    /// committed cycle.
     pub(crate) fn snapshot_for_reconciliation(&self, now_ns: i64) -> Vec<TenantReconcileState> {
         let mut tenants = lock(&self.tenants);
         let mut out = Vec::with_capacity(tenants.len());
@@ -867,6 +880,31 @@ impl AdmissionController {
                 .saturating_add(state.streams.created_total);
             let byte_delta = bytes_total.saturating_sub(state.snapshot_baseline_bytes);
             let creation_delta = created_total.saturating_sub(state.snapshot_baseline_created);
+
+            let quiet = state.series.active_count == 0
+                && state.streams.active_count == 0
+                && byte_delta == 0
+                && creation_delta == 0
+                // A rate share of zero refills nothing, and only a cycle can
+                // raise it: a tenant left out with one would be rejected until
+                // the process restarts.
+                && state.byte_rate.is_none_or(|bucket| bucket.rate_per_sec > 0);
+            if quiet {
+                let since_ns = *state.quiet_since_ns.get_or_insert(now_ns);
+                // Signed, so a clock that stepped back behind the start of the
+                // run reads as not yet an hour.
+                if now_ns.saturating_sub(since_ns) >= ACTIVE_EPOCH_NS {
+                    // The last reconciled threshold is zero while the siblings
+                    // hold the tenant at its cap, and no later cycle would
+                    // raise it before the tenant's next series is rejected.
+                    state.fleet_max_active_series = state.limits.max_active_series;
+                    state.fleet_max_active_streams = state.limits.max_active_streams;
+                    continue;
+                }
+            } else {
+                state.quiet_since_ns = None;
+            }
+
             // Baselines are NOT advanced here: they commit in
             // `apply_reconciliation`, only after this tenant's sibling read
             // succeeds. The running totals ride along so that commit can pin the
@@ -932,6 +970,15 @@ impl AdmissionController {
             (update.creation_rate_per_sec, state.creation_rate.as_mut())
         {
             bucket.rate_per_sec = per_sec;
+        }
+    }
+
+    /// End a tenant's run of quiet cycles because a snapshot PUT of this cycle
+    /// failed: the siblings may still hold an older snapshot that is not zero,
+    /// so this cycle does not count towards the idle hour.
+    pub(crate) fn record_snapshot_write_failure(&self, tenant: &TenantId) {
+        if let Some(state) = lock(&self.tenants).get_mut(tenant) {
+            state.quiet_since_ns = None;
         }
     }
 
