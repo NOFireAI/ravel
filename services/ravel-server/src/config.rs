@@ -291,6 +291,27 @@ impl S3UploadIntegrity {
     }
 }
 
+/// The `--ingest-budget-refund` values (ADR-5567 decision 1). The CLI-facing
+/// mirror of [`ravel_ingest::IngestBudgetRefund`], which lives in a crate that
+/// does not depend on clap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum IngestBudgetRefundArg {
+    /// The whole charge comes back when the request's last shard flush ends.
+    Request,
+    /// Each shard's part comes back when that shard's flush ends.
+    Piece,
+}
+
+impl IngestBudgetRefundArg {
+    /// The library-level rule this flag value selects.
+    pub fn rule(self) -> ravel_ingest::IngestBudgetRefund {
+        match self {
+            IngestBudgetRefundArg::Request => ravel_ingest::IngestBudgetRefund::Request,
+            IngestBudgetRefundArg::Piece => ravel_ingest::IngestBudgetRefund::ShardPiece,
+        }
+    }
+}
+
 /// The `--maintain-scratch-punch` values (issue #5385). The CLI-facing mirror
 /// of [`ravel_maintain::ScratchPunch`], which lives in a crate that does not
 /// depend on clap.
@@ -4097,6 +4118,20 @@ pub struct IngestArgs {
     )]
     pub flush_put_retry_max_attempts: Option<u32>,
 
+    /// When an ingest request's charge on the byte budget of
+    /// `--max-ingest-buffer-bytes` comes back, for all three ingest pipelines.
+    /// `request` returns the whole charge when the request's last shard flush
+    /// ends; `piece` returns each shard's part when that shard's flush ends,
+    /// and is not a supported setting yet. Unset, every pipeline uses
+    /// `request`.
+    #[arg(
+        long = "ingest-budget-refund",
+        env = "RAVEL_INGEST_BUDGET_REFUND",
+        value_enum,
+        hide = true
+    )]
+    pub ingest_budget_refund: Option<IngestBudgetRefundArg>,
+
     /// Fast-tier flush age threshold, shared by all three ingest pipelines
     /// (ADR-0076 decision 4), as a humantime duration (e.g. `2s`). Applied
     /// to a tenant's buffer once it has a strict-mode waiter or already
@@ -6708,8 +6743,8 @@ impl Default for CpuGatePermits {
     }
 }
 
-/// The resolved ADR-3718 head hold settings and the flush retry count, from
-/// [`Cli::resolve_ingest_hold`]. `Default` has `max_wait: 0` (off), the
+/// The resolved ADR-3718 head hold settings, the flush retry count and the
+/// byte budget's refund rule, from [`Cli::resolve_ingest_hold`]. `Default` has `max_wait: 0` (off), the
 /// posture a test building a `ServerConfig` by hand gets, matching the stock
 /// no-shedding posture of every other admission ceiling's `Default` in this
 /// crate.
@@ -6728,6 +6763,12 @@ pub struct IngestHoldConfig {
     /// head hold setting: it sits here because `ServerConfig` has no `Default`
     /// and crates outside this one build it field by field.
     pub flush_put_retry_max_attempts: u32,
+    /// `--ingest-budget-refund`, for
+    /// [`ravel_ingest::IngestConfig::budget_refund`] on all three ingest
+    /// pipelines. `None`, the default, leaves the rule to the function that
+    /// builds the router configs. Not a head hold setting: it sits here for
+    /// the reason `flush_put_retry_max_attempts` does.
+    pub budget_refund: Option<ravel_ingest::IngestBudgetRefund>,
 }
 
 impl Default for IngestHoldConfig {
@@ -6737,6 +6778,7 @@ impl Default for IngestHoldConfig {
             max_wait: Duration::ZERO,
             flush_put_retry_max_attempts: ravel_ingest::IngestConfig::default()
                 .put_retry_max_attempts,
+            budget_refund: None,
         }
     }
 }
@@ -10369,8 +10411,9 @@ impl Cli {
     }
 
     /// Resolve the ADR-3718 head hold settings, both flags verbatim since
-    /// their value parsers already enforce the legal ranges, and the flush
-    /// retry count, which keeps its default when its flag is unset.
+    /// their value parsers already enforce the legal ranges, the flush retry
+    /// count, which keeps its default when its flag is unset, and the refund
+    /// rule, which stays `None` when its flag is unset.
     pub fn resolve_ingest_hold(&self) -> IngestHoldConfig {
         IngestHoldConfig {
             queued_flushes: self.gates.ingest_hold_queued_flushes,
@@ -10379,6 +10422,10 @@ impl Cli {
                 .ingest
                 .flush_put_retry_max_attempts
                 .unwrap_or(IngestHoldConfig::default().flush_put_retry_max_attempts),
+            budget_refund: self
+                .ingest
+                .ingest_budget_refund
+                .map(IngestBudgetRefundArg::rule),
         }
     }
 
@@ -30876,8 +30923,23 @@ mod tests {
                 queued_flushes: None,
                 max_wait: Duration::from_secs(1),
                 flush_put_retry_max_attempts: u32::MAX,
+                budget_refund: None,
             }
         );
+    }
+
+    #[test]
+    fn ingest_budget_refund_is_hidden_from_help() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        assert!(
+            cmd.get_arguments()
+                .any(|arg| arg.get_long() == Some("ingest-budget-refund")),
+            "the argument exists"
+        );
+        let help = cmd.render_long_help().to_string();
+        assert!(help.contains("--flush-put-retry-max-attempts"));
+        assert!(!help.contains("ingest-budget-refund"), "{help}");
     }
 
     #[test]
