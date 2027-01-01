@@ -6765,9 +6765,9 @@ pub struct IngestHoldConfig {
     pub flush_put_retry_max_attempts: u32,
     /// `--ingest-budget-refund`, for
     /// [`ravel_ingest::IngestConfig::budget_refund`] on all three ingest
-    /// pipelines. `None`, the default, leaves the rule to the function that
-    /// builds the router configs. Not a head hold setting: it sits here for
-    /// the reason `flush_put_retry_max_attempts` does.
+    /// pipelines. `None`, the default, is an unset flag: the rule is then
+    /// resolved where the router configs are built. Not a head hold setting:
+    /// it sits here for the reason `flush_put_retry_max_attempts` does.
     pub budget_refund: Option<ravel_ingest::IngestBudgetRefund>,
 }
 
