@@ -9,6 +9,8 @@ mod acked_rows;
 mod admission;
 mod attribution;
 mod budget;
+#[cfg(test)]
+mod budget_refund_tests;
 mod clock;
 mod compat;
 #[cfg(test)]
