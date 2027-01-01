@@ -182,6 +182,11 @@ that path.
 The `op` type field selects one of two operations: change point detection
 (`change_point`) and summary statistics (`summary`).
 
+Beside `data` and `stats`, the envelope has `partial` and `warnings` on every
+response, and `infos` only when it is not empty. `warnings` holds the PromQL
+evaluator's warnings, then those of the federated read, which name each skipped
+cluster, as on `/api/v1/query_range`.
+
 | Condition | Status |
 | --- | --- |
 | An unknown `op`, a missing field, or a malformed body | 400 |

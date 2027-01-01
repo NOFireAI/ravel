@@ -231,8 +231,10 @@ Ravel stores exemplars only from OTLP ingest. See
 
 Runs a range evaluation and applies one analytic to each series of the
 result: change point detection or summary statistics. It takes a JSON body,
-shares the query listener and needs no cargo feature. The schema, the
-operations, and the status table are in
+shares the query listener and needs no cargo feature. The response carries the
+`warnings` that `/api/v1/query_range` returns for the same query, and its
+`infos` when there are any. The schema, the operations, and the status table
+are in
 [analytics.md](../analytics.md#endpoint).
 
 ## PromQL support
@@ -312,8 +314,8 @@ that names it (up to 10 series; one more warning counts the rest). The gap is
 at most one range long. An alert rule evaluated in
 that gap is refused: its alerts keep their state and `lastError` names the
 series ([Alerting](alerting.md#a-series-that-switches-temporality)).
-`/api/v1/analytics` and the `ravel_analyze_timeseries` MCP tool leave the gap
-without the warning.
+`/api/v1/analytics` and the `ravel_analyze_timeseries` MCP tool analyze the
+values around the gap and return the same warning.
 `absent(rate(m[5m]))` returns 1 in the gap if no other series has a value;
 `absent_over_time(m[5m])` does not.
 

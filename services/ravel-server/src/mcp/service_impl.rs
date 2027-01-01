@@ -888,7 +888,8 @@ impl QueryBackend for ServiceBackend {
         };
         analytics_series_cap(matrix.len())?;
         envelope.data = analysis_data(args.op, matrix, tenant_hash)?;
-        let warnings = outcome.stats.warnings.clone();
+        let mut warnings = outcome.warnings;
+        warnings.extend(outcome.infos);
         Ok(self.uncapped_stats_envelope(envelope, &outcome.stats, outcome.partial, warnings))
     }
 

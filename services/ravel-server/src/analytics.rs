@@ -73,9 +73,12 @@
 //!
 //! `partial` and `warnings` are the ADR-0071 coverage surface: `partial` is
 //! always present and is `true` exactly when the evaluation skipped a federated
-//! remote (which requires `allow_partial: true`, see above), and `warnings`
-//! carries the fan-out's already-redacted per-cluster warnings, empty on a
-//! complete answer.
+//! remote (which requires `allow_partial: true`, see above).
+//!
+//! `warnings` is always present too. It holds the PromQL evaluator's warnings,
+//! then the fan-out's already-redacted per-cluster warnings, the order
+//! `/api/v1/query_range` uses. An evaluator warning does not set `partial`.
+//! `infos` holds the evaluator's infos and is present only when there is one.
 //!
 //! The op result is serialized through the server-local serde structs at the
 //! bottom of this module; `ravel-analytics` carries no serde derive (ADR-0028
@@ -341,28 +344,28 @@ async fn run(state: &AnalyticsState, req: Request<Body>) -> Result<Response, Ser
     }
 
     let result = apply_op(&body.op, matrix)?;
-    Ok((
-        StatusCode::OK,
-        axum::Json(json!({
-            "status": "success",
-            "data": {
-                "resultType": "analytics",
-                "result": result,
-            },
-            // Beside `data`, the "stats object beside data" shape
-            // `/api/v1/query_exemplars` uses (ADR-0044).
-            "stats": stats_json,
-            // The coverage of the answer, stated on the envelope where a naive
-            // consumer cannot miss it (ADR-0071 amendment, section 2): `partial`
-            // is always present, and `warnings` carries the federation
-            // fan-out's already-redacted per-cluster warnings (empty on a
-            // complete answer). Reaching here with `partial: true` means the
-            // request opted in through `allow_partial`.
-            "partial": outcome.partial,
-            "warnings": outcome.stats.warnings,
-        })),
-    )
-        .into_response())
+    let mut body = json!({
+        "status": "success",
+        "data": {
+            "resultType": "analytics",
+            "result": result,
+        },
+        // Beside `data`, the "stats object beside data" shape
+        // `/api/v1/query_exemplars` uses (ADR-0044).
+        "stats": stats_json,
+        // The coverage of the answer, stated on the envelope where a naive
+        // consumer cannot miss it (ADR-0071 amendment, section 2). Reaching
+        // here with `partial: true` means the request opted in through
+        // `allow_partial`.
+        "partial": outcome.partial,
+        "warnings": outcome.warnings,
+    });
+    if !outcome.infos.is_empty()
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("infos".to_string(), json!(outcome.infos));
+    }
+    Ok((StatusCode::OK, axum::Json(body)).into_response())
 }
 
 /// Apply the selected op to every series, converting each crate result into

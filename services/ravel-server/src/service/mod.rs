@@ -66,7 +66,7 @@ use ravel_maintain::receipt::WindowBasis;
 use ravel_maintain::receipt::{BudgetFigures, ReceiptOutcome, Refusal};
 use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus};
 use ravel_object_store::ObjectStoreBackend;
-use ravel_promql::Value;
+use ravel_promql::{Annotations, Value};
 use ravel_query::http::service as core;
 use ravel_query::http::{
     InstantOutcome, InstantRequest, LabelValuesOutcome, LabelsOutcome, LiveUsage, MetadataOutcome,
@@ -221,6 +221,13 @@ pub struct AnalyticsOutcome {
     pub value: Value,
     pub stats: QueryStats,
     pub partial: bool,
+    /// The evaluator's warnings, then the federation fan-out's, in the order
+    /// and with the deduplication of `/api/v1/query_range`.
+    /// `stats.warnings` keeps the federation ones alone: [`Coverage`] and the
+    /// audit record count skipped clusters from it.
+    pub warnings: Vec<String>,
+    /// The evaluator's infos.
+    pub infos: Vec<String>,
     /// Per-slice fragment observability for a distributed run (ADR-0071
     /// `stats.fragments[]`), empty for a run the cost gate did not fan out.
     pub fragments: Vec<crate::distrib::FragmentStatEntry>,
@@ -520,10 +527,10 @@ impl QueryService {
     /// `/api/v1/analytics`: the range evaluation an analytic is applied to,
     /// under the same seven steps as every other operation.
     ///
-    /// The evaluation itself is `range_with_stats`, the same call
-    /// `/api/v1/query_range` made before per-request budgets existed, because
-    /// this surface exposes no per-request budget knob: step 2 clamps the wall
-    /// deadline and the engine's configured ceilings alone govern the rest.
+    /// The evaluation itself is `range_with_stats_annotated`, without the
+    /// per-request budgets `/api/v1/query_range` can take, because this surface
+    /// exposes no per-request budget knob: step 2 clamps the wall deadline and
+    /// the engine's configured ceilings alone govern the rest.
     pub async fn analytics(
         &self,
         tenant_hash: TenantHash,
@@ -554,7 +561,7 @@ impl QueryService {
         let eval = crate::distrib::with_fragment_stats(
             fragment_sink.clone(),
             engine
-                .range_with_stats(
+                .range_with_stats_annotated(
                     tenant_hash,
                     &request.query,
                     request.start_ms,
@@ -569,9 +576,11 @@ impl QueryService {
         .await
         .map_err(ServiceError::from_query);
 
-        let status = finish_usage(guard, &eval, |(_, stats): &(Value, QueryStats)| {
-            (stats.accounting, stats.estimate)
-        });
+        let status = finish_usage(
+            guard,
+            &eval,
+            |(_, _, stats): &(Value, Annotations, QueryStats)| (stats.accounting, stats.estimate),
+        );
 
         let run = receipt::Run::over_request(
             self.controls.requested_budgets.as_ref(),
@@ -580,7 +589,7 @@ impl QueryService {
         // The gate is decided before the record, so the record says what the
         // caller received (ADR-5479 decision 7), and takes effect after it.
         let gated = match &eval {
-            Ok((_, stats)) => self
+            Ok((_, _, stats)) => self
                 .controls
                 .gate_partial(&Coverage::from_stats(stats), request.allow_partial),
             Err(_) => Ok(()),
@@ -595,10 +604,10 @@ impl QueryService {
                 err.receipt_outcome(),
                 Some(receipt::figures(&live.snapshot())),
             ),
-            (Ok((_, stats)), Ok(())) => {
+            (Ok((_, _, stats)), Ok(())) => {
                 run.evaluated(ReceiptOutcome::Ok, stats, &live.phase_snapshot())
             }
-            (Ok((_, stats)), Err(_)) => run.evaluated(
+            (Ok((_, _, stats)), Err(_)) => run.evaluated(
                 ReceiptOutcome::Refused(Some(Refusal::PartialCoverage)),
                 stats,
                 &live.phase_snapshot(),
@@ -617,10 +626,11 @@ impl QueryService {
                 &receipt,
             )
             .await?;
-        let (value, stats) = eval?;
+        let (value, annotations, stats) = eval?;
         gated?;
 
         let coverage = Coverage::from_stats(&stats);
+        let (warnings, infos) = merge_annotations(annotations, &stats);
         record_span_cost(&span, &stats.accounting);
         self.controls
             .record_cost(tenant_hash, &stats.accounting, &stats.estimate);
@@ -628,6 +638,8 @@ impl QueryService {
             value,
             partial: coverage.is_partial(),
             stats,
+            warnings,
+            infos,
             fragments: fragment_sink.take(),
         })
     }
@@ -1429,6 +1441,19 @@ fn finish_usage<T>(
             QueryStatus::Error
         }
     }
+}
+
+/// The evaluator's warnings, then each of `stats.warnings` not already there;
+/// and the evaluator's infos. `ravel-query` merges the two kinds for
+/// `/api/v1/query_range` the same way, in a function private to it.
+fn merge_annotations(annotations: Annotations, stats: &QueryStats) -> (Vec<String>, Vec<String>) {
+    let (mut warnings, infos) = annotations.into_parts();
+    for warning in &stats.warnings {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone());
+        }
+    }
+    (warnings, infos)
 }
 
 /// A request-level span carrying only bounded values (ADR-0044 section 5): the
