@@ -116,10 +116,15 @@ list every page by kind.
   ingest limits, their defaults, what a breach looks like to a client, and
   how to size them.
 - [guides/cost-model.md](guides/cost-model.md): predicting what a
-  deployment pays the object store for requests. The write-side formula and
-  the levers that move it, the read-side knob that trades round trips for
-  bytes, [one run on real S3 priced by task](guides/cost-model.md#a-measured-run-on-real-s3),
-  and the [measured real-S3 envelope](guides/cost-model.md#measured-envelope).
+  deployment pays the object store for requests. The write-side formula, the
+  levers that move it, and a
+  [worked example](guides/cost-model.md#worked-example) to scale.
+- [guides/cost-read-path.md](guides/cost-read-path.md): the read-side knob
+  that trades round trips for bytes, and the cost that each query reports.
+- [guides/cost-measured-run.md](guides/cost-measured-run.md):
+  [one run on real S3 priced by task](guides/cost-measured-run.md#a-measured-run-on-real-s3)
+  and compared with its bill, and the
+  [measured real-S3 envelope](guides/cost-measured-run.md#measured-envelope).
 - [guides/distributed-query.md](guides/distributed-query.md): fan-out of
   one read across processes and federation across clusters, both off by
   default. The cost gate, the fragment keys and their rotation, the remote

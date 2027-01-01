@@ -94,17 +94,17 @@ check "rejects_superseded_clickbench_pair_in_a_user_guide" "${d}" 1 \
   "docs/guides/cost-model.md:3: superseded-figure:" \
   "docs/guides/cost-model.md:4: superseded-figure:"
 
-# The same revert against the real page: the shipped cost-model.md with the two
-# deleted lines put back into the list item they were deleted from. This is the
-# regression the ticket is about, so it is checked against the page itself, not
-# a stand-in.
+# The same revert against the real page: the shipped cost-read-path.md with the
+# two deleted lines put back into the list item they were deleted from. This is
+# the regression the ticket is about, so it is checked against the page itself,
+# not a stand-in.
 d="$(new_repo revert_of_the_real_page)"
-cp "${REPO_ROOT}/docs/guides/cost-model.md" "${d}/docs/guides/cost-model.md"
+cp "${REPO_ROOT}/docs/guides/cost-read-path.md" "${d}/docs/guides/cost-read-path.md"
 DELETED_1='   measures slower and heavier, not faster: 486.0s and 463.79 GB transferred'
 DELETED_2='   against 285.8s and 150.28 GB for the ranged shape, on the same'
 export DELETED_1 DELETED_2
 anchor_at="$(awk '/Setting the flag at all replaces that rate/ { print NR; exit }' \
-  "${d}/docs/guides/cost-model.md")"
+  "${d}/docs/guides/cost-read-path.md")"
 awk '
   { print }
   /Setting the flag at all replaces that rate/ && !done {
@@ -112,15 +112,15 @@ awk '
     print ENVIRON["DELETED_2"]
     done = 1
   }
-' "${d}/docs/guides/cost-model.md" >"${TMP}/reverted.md"
-cp "${TMP}/reverted.md" "${d}/docs/guides/cost-model.md"
-name="the deleted pair put back into the real cost-model.md is refused"
+' "${d}/docs/guides/cost-read-path.md" >"${TMP}/reverted.md"
+cp "${TMP}/reverted.md" "${d}/docs/guides/cost-read-path.md"
+name="the deleted pair put back into the real cost-read-path.md is refused"
 if [[ -z "${anchor_at}" ]]; then
   fail "${name}" "the sentence the deletion left behind is gone from the page" ""
 else
   check "${name}" "${d}" 1 \
-    "docs/guides/cost-model.md:$((anchor_at + 1)): superseded-figure:" \
-    "docs/guides/cost-model.md:$((anchor_at + 2)): superseded-figure:"
+    "docs/guides/cost-read-path.md:$((anchor_at + 1)): superseded-figure:" \
+    "docs/guides/cost-read-path.md:$((anchor_at + 2)): superseded-figure:"
 fi
 
 # Each of the four retired figures is caught on its own.
