@@ -284,8 +284,9 @@ impl From<RollupNotBuilt> for Stop {
 ///   per series its labels
 /// + the larger of
 ///     one object's catalog decode: its catalog sections decompressed, its
-///       entries, 96 bytes for each sample with a provenance of its own, and
-///       128 more for each sample of the longest run that has one
+///       entries, 32 bytes for each sample with a provenance of its own (96
+///       in the frame being decoded when the catalog is chunked), and 128 more
+///       for each sample of the longest run that has one
 ///     one series, its pages decompressed: at most 80 bytes for each float
 ///       sample decoded, 128 with provenance; for a histogram series twice
 ///       the heap of its samples and five structs for each
