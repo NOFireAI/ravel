@@ -264,7 +264,7 @@ pub struct QueryWorker {
 }
 
 /// The registry of processes that serve ingest and run no maintenance loop
-/// (ADR-5812 decision 4). Such a process is in no live set.
+/// (ADR-5812 decision 4). The record puts no process in a live set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gateways {
     pub liveness_window_ns: i64,

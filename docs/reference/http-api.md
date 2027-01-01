@@ -1258,12 +1258,20 @@ both sides maintain the same units.
 under `sys/gateway/workers/`. A process that serves ingest and runs no
 maintenance loop writes one: `--mode gateway`, and `--mode all` with
 `--disable-maintenance`. A process that runs the maintenance loop writes none.
-No gateway process is in a live set, so none owns a unit.
+The record puts no process in a live set, and such a process owns no maintenance
+unit. An `all` process with `--disable-maintenance` and `--distributed-query` is
+also a query worker, and `query_workers` lists it under its query worker id.
+
+`state` comes from the time in the record, whether or not the record is
+verified: `live` inside the liveness window, `stale` outside it, `drained` after
+a planned stop. Without the deployment key every row has `verified: false`. A
+row with `last_modified_unix_ns` is `stale` and unverified because the key's
+modification time is outside the window and the record was not fetched.
 
 | Field | Gateway process |
 | --- | --- |
 | `id` | The process id, which is `responder.id` in the process's own answer. |
-| `state` | `live`, `drained` or `stale`, under the rules for worker records. |
+| `state` | `live`, `drained` or `stale`, as above. |
 | `verified` | Whether the record's MAC was checked with the deployment key and is good. |
 | `started_unix_ns` | The process start, from the information block. |
 | `heartbeat_unix_ns` | The time of the last heartbeat. Left out for a `drained` row and a record that was not fetched. |

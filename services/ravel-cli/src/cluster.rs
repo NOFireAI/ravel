@@ -902,6 +902,13 @@ fn render_gateways(out: &mut String, gateways: &Gateways, key_given: bool) {
                  does by default, writes none"
             ),
         );
+        line(
+            out,
+            format_args!(
+                "  a running gateway with no record is of an earlier release or cannot write it: \
+                 see its log"
+            ),
+        );
     }
     for gateway in &gateways.workers {
         line(

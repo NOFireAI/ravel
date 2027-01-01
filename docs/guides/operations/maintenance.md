@@ -132,7 +132,8 @@ owns a `(tenant, signal, shard)` unit:
 - **Processes of an earlier release.** A row has no `version`, `mode` or
   `advertised_address` when the process that wrote the record runs a release
   that does not report them. During a rolling upgrade, a `live` row with neither
-  `version` nor `info_rejected` is a process that is not upgraded yet.
+  `version` nor `info_rejected` is a process that is not upgraded yet. A gateway
+  of such a release has no record, so the command does not list it at all.
 - **The answering process.** A process does not read its own row from the
   bucket. It lists itself as live even while its heartbeat writes fail. To see
   whether its record reaches the bucket, ask another process that holds the
