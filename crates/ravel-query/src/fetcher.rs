@@ -10559,7 +10559,7 @@ mod tests {
         assert_eq!(ids_ord, ids_mat, "both paths select the identical series");
 
         // Materialization counts, exact: ordinal builds only the matched label
-        // sets, the materializing path builds one per candidate series.
+        // sets, the predicate path builds one per series of the segment.
         assert_eq!(
             fetcher_ord.label_sets_materialized(),
             MATCHED as u64,
@@ -10568,7 +10568,7 @@ mod tests {
         assert_eq!(
             fetcher_mat.label_sets_materialized(),
             N as u64,
-            "materializing path materializes every candidate series"
+            "predicate path materializes every series without an equality"
         );
 
         // Fetched bytes are identical: same catalog sections, same matched
@@ -10581,8 +10581,7 @@ mod tests {
     }
 
     /// An equality on a value no series carries (absent from the LABEL_DICT)
-    /// selects zero series on the ordinal path, matching the materializing
-    /// path, and materializes nothing.
+    /// selects zero series on the ordinal path, and materializes nothing.
     #[tokio::test]
     async fn ordinal_equality_on_absent_value_selects_zero() {
         let (bytes, tenant_hash, seg_ref) = write_ordinal_fixture(500, 4, 50);
@@ -10603,9 +10602,9 @@ mod tests {
 
     /// `__name__` is an ordinary dictionary label on the ordinal path (the
     /// writer stores it at ordinal 0), so an equality on it selects exactly the
-    /// one series carrying that metric name, the same series the materializing
+    /// one series carrying that metric name, the same series the predicate
     /// path selects for the anchored regex `__name__=~"m7"`, and materializes
-    /// exactly one label set where the materializing path builds all 500.
+    /// exactly one label set where the predicate path builds all 500.
     #[tokio::test]
     async fn ordinal_equality_on_metric_name_selects_one_series() {
         const N: usize = 500;
@@ -10631,7 +10630,7 @@ mod tests {
         assert_eq!(soa_mat.len(), 1, "the anchored regex selects the same one");
         assert_eq!(
             soa_ord[0].series_id, soa_mat[0].series_id,
-            "the ordinal path selects the series the materializing path selects"
+            "the ordinal path selects the series the predicate path selects"
         );
         assert_eq!(
             fetcher_ord.label_sets_materialized(),
@@ -10641,7 +10640,7 @@ mod tests {
         assert_eq!(
             fetcher_mat.label_sets_materialized(),
             N as u64,
-            "the materializing path materializes every candidate series"
+            "the predicate path materializes every series without an equality"
         );
     }
 
@@ -10669,7 +10668,7 @@ mod tests {
         assert_eq!(
             fetcher_ne.label_sets_materialized(),
             N as u64,
-            "negated equality materializes the whole catalog (fallback)"
+            "negated equality builds a label set for every series"
         );
 
         let (fetcher_eq, _m2) = metered_fetcher(&seg_ref.data_object_key, bytes).await;

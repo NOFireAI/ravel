@@ -2660,8 +2660,10 @@ pub fn decode_catalog_matching_v4_charged(
 /// not, as in [`decode_catalog_matching_v4`]. A label set that does not build
 /// fails the decode whichever of the series the pairs leave it belongs to, and
 /// it is reported where [`decode_catalog_v4`] reports it, after the errors of
-/// SERIES_META. What is not checked for a series left out is the sum of its
-/// runs' sample counts, which only its entry holds.
+/// SERIES_META. Two checks of [`decode_catalog_v4`] do not cover a series left
+/// out: the label set of one the pairs rule out is not built, so a label that
+/// is not UTF-8 goes unreported there, and the sum of its runs' sample counts,
+/// which only its entry holds, is not taken.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_filtered_v4_charged(
     footer: &Footer,
