@@ -532,7 +532,10 @@ than passing for "no pull request open".
   the `economics.json` of the run that the page names. It does not show that a
   formula is right; `services/ravel-server/tests/cost_example_scaling.rs`
   counts requests for that. To cite a new run, commit its `economics.json`
-  under the run's id and change the run id on the page. Exit 1 is a figure
+  under the run's id, and change the run id on the page and in `README.md`
+  and the run's own cost per billion rows in `docs/guides/cost-model.md`. It
+  evaluates the table of ranked savings in the same way, and checks its order.
+  Exit 1 is a figure
   that differs or is missing, 2 is a page, table, input or run file that is
   missing or has another shape, 64 is bad usage. There is no suppression
   marker. Cases: `scripts/guards/check-cost-figures.test.sh`.

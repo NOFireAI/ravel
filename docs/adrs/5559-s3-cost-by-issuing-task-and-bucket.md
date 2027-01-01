@@ -6,8 +6,8 @@ assert that `unattributed` is zero, which decision 1 asks of every bench and
 gate run, and its runs are not zero (#5689); the cost ledger run and the
 `MemoryStore` tests do assert it. One ledger run has been joined with its bill
 (2026-12-30, both tiers inside their bands). What is left of the residuals, 3
-and 19 requests, has no named sender, so the guide still lists savings without
-a rank, as decision 8 requires.
+and 19 requests, is accepted as explained (2027-01-01), so the guide ranks
+savings.
 Epic #5559. The number is the
 epic issue number. It changes no stored object and no wire schema: decision 4
 needs no LIST or HEAD count in `PhaseReport` (see the worker-reads correction
@@ -310,7 +310,8 @@ account, the ledger runs without the residual and says "no bill joined".
 
 `docs/guides/cost-model.md` drops the illustrative share and carries figures
 from one pre-registered run on real S3, with the command that reproduces
-them. Savings are ranked only after that run's residual is explained.
+them. Savings are ranked only after that run's residual is explained. (The
+residual-accepted correction at the end says when that was.)
 
 ## Rejected alternatives
 
@@ -672,3 +673,17 @@ a blocking thread, where the task-local is not set. It takes the handle with
 requests count under the fold
 (`every_request_of_a_pass_goes_through_the_fold_handle`). The test
 `the_catalog_spawns_no_task` allows that one spawn and fails on any other.
+
+## Correction (2027-01-01): the residual of the first joined run is accepted as explained
+
+<!-- amendment-applies: sections="8. The guide is rewritten from a ledger" pointer="residual-accepted correction" -->
+
+The join of run 52660548772 left 3 requests of tier 1 and 19 of tier 2. The
+measured-run guide fits them to requests the server sent after the second
+scrape and to the script's own listings. The bill has totals per operation, so
+this is a fit and not a trace. The owner accepted it as the explanation that
+decision 8 asks for (#5663).
+
+The guide now ranks savings. The rank is by modeled cost for the worked example
+and not by the run: the run's maintenance and fold loops ran every 10 seconds,
+so its shares are not those of a deployment.

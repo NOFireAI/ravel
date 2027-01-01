@@ -95,6 +95,14 @@ check "the run's cost per billion rows beside the table" 1 "the run's own \$2.44
 check "a run file that is not the page's" 1 "the row 'ingest'" \
   "${RUN}" '278600' '278601'
 
+# The ranked savings.
+check "the amount of a saving" 1 "on every resolve: the formula gives \$0.15" \
+  "${MEASURED}" '`Q x p` | $0.15' '`Q x p` | $0.51'
+check "a saving out of order" 1 "listed again by the sweep: costs more than the row above it" \
+  "${MEASURED}" '`8,640 x 2p` | $2.59' '`864 x 2p` | $0.26'
+check "an input changed and not the savings" 1 "on every resolve: the formula gives \$0.30" \
+  "${MODEL}" '| Queries per day | Q | 1,000 |' '| Queries per day | Q | 2,000 |'
+
 # Nothing that could not be checked passes.
 check "a page that names another run" 2 "52660548773.json: No such file" \
   "${MEASURED}" 'GitHub Actions run 52660548772' 'GitHub Actions run 52660548773'
@@ -105,6 +113,8 @@ check "a run file without the total" 2 "could not check: KeyError('all')" \
   "${RUN}" '"task": "all"' '"task": "sum"'
 check "a run file without the cost of a query" 2 "could not check: KeyError" \
   "${RUN}" '"per_thousand_queries"' '"per_query"'
+check "unit costs that are a list" 2 "could not check: AttributeError" \
+  "${RUN}" '"unit_costs": {' '"unit_costs": [], "unit": {'
 check "an input row without a value" 2 "could not check: IndexError" \
   "${MODEL}" '| Server processes | P | 1 |' '| Server processes | P |'
 check "no rows in an object" 2 "could not check: ZeroDivisionError" \
