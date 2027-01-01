@@ -2081,8 +2081,8 @@ impl Running {
             // is durable, or was abandoned after exhausting its retry budget, and
             // `flush_all` returns either way. The flag therefore records that the
             // flush RETURNED, not that every record reached the store. A later
-            // overrun of the outer budget can still cut off a background-task
-            // join, but not the flush; an overrun that fires before this point
+            // overrun of the outer budget can still cut off a later step, but
+            // not the flush; an overrun that fires before this point
             // leaves this false and the error says the records may not be durable.
             // In query/maintain mode all three routers are absent, so this marks
             // the completion of a no-op flush: vacuously true, and correct, since
@@ -2279,7 +2279,7 @@ impl Running {
 /// must exit non-zero and log at error level rather than report a clean
 /// shutdown. The overrun wording is conditional on `flush_completed`: the
 /// ingest flush is the FIRST step of the drain, so an overrun can land after it
-/// (the flush returned, some background join unfinished) or during it (an
+/// (the flush returned, a later step unfinished) or during it (an
 /// unreachable store whose per-shard flush deadline dwarfs the drain budget,
 /// the flush never returned). On the second path nothing is durable, so the
 /// message must not claim any flush happened, or an operator greps the line,
@@ -2296,12 +2296,13 @@ impl Running {
 ///
 /// Three failures can be live at once, so they are ranked rather than raced. An
 /// overrun outranks both others: the drain was cut off, so nothing after that
-/// point ran at all. Below it, a `drain_err` (today only the query-audit
-/// pipeline's own drain) outranks a captured
-/// listener error, because a listener error is deliberately parked and surfaced
-/// only after the drain has run, never in place of it.
+/// point ran at all. An audit error raised before it, while the metadata flush
+/// still ran, goes with the drain and is not in the returned error. Below the
+/// overrun, a `drain_err` (today only the query-audit pipeline's own drain)
+/// outranks a captured listener error, because a listener error is deliberately
+/// parked and surfaced only after the drain has run, never in place of it.
 ///
-/// The lower-ranked error is not dropped, and the ranking has to survive into
+/// The listener error is not dropped, and the ranking has to survive into
 /// the rendering an operator actually reads. anyhow's `Display` for a context
 /// error prints ONLY the context and demotes what it wraps to `source()`, and
 /// `main.rs` logs this with `%err`, which is `Display`. So the higher-ranked

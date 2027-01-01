@@ -628,7 +628,7 @@ async fn a_metadata_flush_held_until_the_shutdown_timeout_is_an_overrun() {
     let (stopping, gate) = stop_with_a_held_metadata_flush(&world).await;
     elapse(PAST_THE_JOINS).await;
     settle().await;
-    assert!(!stopping.is_finished(), "the deadline of the joins is none");
+    assert!(!stopping.is_finished(), "not under the joins' deadline");
     elapse(SHUTDOWN_TIMEOUT - PAST_THE_JOINS).await;
     let outcome = stopping.await.expect("the shutdown does not panic");
     let err = outcome.expect_err("an overrun").to_string();
