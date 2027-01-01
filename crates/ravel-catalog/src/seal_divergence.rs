@@ -329,9 +329,6 @@ pub async fn verify_seal_divergence(
             if parsed.ingest_hour_bucket > head.watermark_hour {
                 continue;
             }
-            if superseded.contains(&(parsed.writer_id.to_string(), parsed.epoch, parsed.seq)) {
-                continue;
-            }
             let got = store
                 .get(&object.key, GetRange::Full)
                 .await
@@ -1218,6 +1215,56 @@ mod tests {
             )
             .await
             .expect("corrupt the superseded record");
+
+        let counted = InstrumentedStore::new(store.clone());
+        let report = verify_seal_divergence(
+            &counted,
+            &test_catalog(),
+            &TenantId::new(tenant).hash(),
+            Signal::Metrics,
+        )
+        .await
+        .expect("a corrupt superseded record is not read")
+        .expect("HEAD present after fold");
+
+        assert_eq!(report.missing, vec![identity(&unfolded)]);
+        assert!(report.mismatched.is_empty());
+        assert!(report.orphaned.is_empty());
+        assert_eq!(report.sealed_record_count, 2);
+        assert_eq!(
+            counted.metrics().snapshot().op(StoreOp::Get).calls,
+            6,
+            "HEAD, one part, the compaction record, the rewrite record, and the two commit \
+             records nothing supersedes"
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_count_without_the_corrupt_record() {
+        use ravel_object_store::instrument::{InstrumentedStore, StoreOp};
+
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "superseded-gets";
+        let now = 600_000 * NS_PER_HOUR;
+        let created = now - SEALED_AGE_NS;
+        let hour = u32::try_from(created / NS_PER_HOUR).expect("fits u32");
+
+        let compacted_a = publish_segment(store.as_ref(), tenant, 1, created).await;
+        let compacted_b = publish_segment(store.as_ref(), tenant, 2, created).await;
+        let rewritten = publish_segment(store.as_ref(), tenant, 3, created).await;
+        publish_segment(store.as_ref(), tenant, 4, created).await;
+        publish_compaction(
+            store.as_ref(),
+            tenant,
+            hour,
+            &[&compacted_a, &compacted_b],
+            created,
+        )
+        .await;
+        publish_rewrite(store.as_ref(), tenant, hour, &[&rewritten], created).await;
+        fold(store.clone(), tenant, now).await;
+        let unfolded = publish_segment(store.as_ref(), tenant, 5, created).await;
+        publish_segment(store.as_ref(), tenant, 6, now).await;
 
         let counted = InstrumentedStore::new(store.clone());
         let report = verify_seal_divergence(
