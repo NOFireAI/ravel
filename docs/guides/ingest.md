@@ -1570,7 +1570,14 @@ To get objects of a given number of rows, set the target to that number
 times the estimated bytes per row, which the load prints as
 `est_bytes_per_row` in its JSON report. On ClickBench `hits.parquet` the
 estimate is 2,177 bytes, and a target of 980,000,000 wrote 224 objects of
-about 450,000 rows from 100 million rows.
+about 450,000 rows from 100 million rows, with `--shards 4`,
+`--batch-rows 100000` and `--pipeline-depth 56`.
+
+Raise `--pipeline-depth` with the target. The derived depth is sized for
+250,000-row objects, not for the target you give, so on its own it closes
+objects at about 312,500 rows. For larger objects set it to at least rows
+per object x `--shards` / `--batch-rows`, plus a margin, and raise
+`--load-memory-bytes` to hold those batches.
 
 **Set a logs target again if you tuned it on a release before 0.39.0.**
 Those releases charged a logs buffer more than three times as much per row
@@ -1578,8 +1585,9 @@ as the printed estimate, so a buffer reached its target with far fewer
 rows. The charge now matches the estimate, and the same value writes larger
 objects. With `--target-bytes 3700000000` on ClickBench, 0.37.0 wrote 222
 objects in 486 s, and 0.41.0 wrote 93 objects in 740 to 757 s and retried
-four uploads that timed out. A load without `--target-bytes` is sized in
-rows and needs no change.
+four uploads that timed out. A load without `--target-bytes` needs no new
+setting, but its logs objects can be larger than before too: the same charge
+closed them short of the documented 250,000 <!-- pin: const:load.object_rows --> rows when rows were wide.
 
 ### Pipeline depth and the depth flush: `--pipeline-depth`
 
