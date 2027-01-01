@@ -2055,13 +2055,14 @@ no flag changes it; the thresholds assume that value.
 These series count workers, units and claims, and name none of them. For the
 names, start the process with `--admin-listener <addr>` and request
 [`GET /api/v1/admin/cluster`](../reference/http-api.md#cluster-status-route)
-on that address. The answer is that one process's view, in five sections:
+on that address. The answer is that one process's view, in six sections:
 
 | Section | Answers |
 |---|---|
 | `responder` | Which process answered: its ids, mode, version, start time and `--advertise-address`. |
 | `maintain_workers` | Which maintain workers are live, drained or stale, the version, mode, address and start time each one reports, which records this process rejects, and why. |
 | `query_workers` | The same for query workers, with each fragment endpoint and without the address. Needs `--distributed-query`. |
+| `gateways` | Which gateway processes are live, drained or stale, with the version, mode, address and start time each one reports. No process can answer it: the section is `unavailable` with the reason `admin_role_only`, and `ravel-cli cluster status` fills it. |
 | `ownership` | How many units each live worker owns, and with `?tenant_hash=` who owns each unit of one tenant. |
 | `claims` | Which compaction claims this process holds now. |
 

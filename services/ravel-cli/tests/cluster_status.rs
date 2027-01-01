@@ -16,7 +16,7 @@ use bytes::Bytes;
 use prost::Message as _;
 use ravel_cli::cluster::{
     self, KEY_FILE_HINT, Report, SECTION_UNREAD_EXIT, StatusOptions, cluster_status, exit_code,
-    hash_tenant, render,
+    gateway_key, hash_tenant, render,
 };
 use ravel_commit::keys;
 use ravel_commit::publish::{self, RetryPolicy};
@@ -26,10 +26,12 @@ use ravel_fleet::claim::{
     compaction_claim_key, mark_completed, renew,
 };
 use ravel_fleet::cluster_status::{
-    ClaimRow, ClaimRowState, ClaimUnit, Claims, ClusterStatus, KeySource, MaintainWorker,
-    MaintainWorkerState, MaintainWorkers, Ownership, OwnershipMembers, QueryWorker,
-    QueryWorkerState, Reason, Section, TenantUnits, UnitRow, UnreadSignal, WorkerUnits,
+    ClaimRow, ClaimRowState, ClaimUnit, Claims, ClusterStatus, Gateway, GatewayState, Gateways,
+    KeySource, MaintainWorker, MaintainWorkerState, MaintainWorkers, Ownership, OwnershipMembers,
+    QueryWorker, QueryWorkerState, Reason, Responder, Section, TenantUnits, UnitRow, UnreadSignal,
+    WorkerUnits,
 };
+use ravel_fleet::gateway_workers::{GatewayRecordKey, GatewayWorker, gateway_worker_key};
 use ravel_fleet::query_workers::{QueryWorkers, RecordKeys, query_worker_key};
 use ravel_fleet::record_auth::{RecordReject, RejectedRecord};
 use ravel_fleet::worker_info::ProcessInfo;
@@ -45,7 +47,7 @@ use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, list_all,
 };
-use ravel_proto::sys::v1::WorkerHeartbeat;
+use ravel_proto::sys::v1::{GatewayHeartbeat, WorkerHeartbeat, WorkerInfo};
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
 use ravel_server::config::DistribSettings;
 use ravel_server::{Mode, Running, ServerConfig};
@@ -67,6 +69,7 @@ use clock::{SteppedClock, T0_NS};
 
 const MAINTAIN: &str = "sys/maintain/workers/";
 const QUERY: &str = "sys/query/workers/";
+const GATEWAY: &str = "sys/gateway/workers/";
 const CLAIMS: &str = "sys/maintain/claims/compaction/";
 
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -130,6 +133,57 @@ async fn query_beat(store: &MemoryStore, key_byte: u8, age: i64) -> QueryWorkers
         .expect("write a query heartbeat");
     set_clock(store, T0);
     worker
+}
+
+/// The writer of gateway process `n`'s record, which reports `address`, under
+/// the deployment key `key_byte` 32 times or under none.
+fn gateway(n: u128, key_byte: Option<u8>, address: &str) -> GatewayWorker {
+    GatewayWorker::new(
+        id(n),
+        ProcessInfo {
+            build_version: "0.42.0".to_string(),
+            mode: "gateway".to_string(),
+            advertised_address: address.to_string(),
+        },
+        T0 - 2 * NS_PER_HOUR,
+        key_byte.map(|byte| GatewayRecordKey::from_deployment_key(&[byte; 32])),
+    )
+    .expect("inside the caps")
+}
+
+/// Write gateway `n`'s record under key `key_byte`, stamped `stamp_age` before
+/// [`T0`] in an object last written `object_age` before it.
+async fn gateway_beat(
+    store: &MemoryStore,
+    n: u128,
+    key_byte: Option<u8>,
+    stamp_age: i64,
+    object_age: i64,
+) {
+    set_clock(store, T0 - object_age);
+    gateway(n, key_byte, "")
+        .write_heartbeat(store, T0 - stamp_age)
+        .await
+        .expect("write a gateway heartbeat");
+    set_clock(store, T0);
+}
+
+/// A file with the deployment key `byte` 32 times, as `--tenant-hash-key-file`
+/// takes it.
+fn deployment_key_file(byte: u8) -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(file.path(), hex::encode([byte; 32])).expect("write a deployment key");
+    file
+}
+
+/// The options of a run with `--tenant-hash-key-file` naming `file`.
+fn with_deployment_key(file: &tempfile::NamedTempFile) -> StatusOptions {
+    let configured = ravel_cli::tenancy::configured_scheme_from_flags(Some(file.path()), false)
+        .expect("a deployment key file");
+    StatusOptions {
+        gateway_key: gateway_key(&configured),
+        ..StatusOptions::default()
+    }
 }
 
 /// Take the claim on `unit` for process `n`, `age` before [`T0`].
@@ -691,7 +745,21 @@ async fn cluster_status_matches_two_running_servers() {
         assert_eq!(ownership.share, theirs.share);
         assert_eq!(ownership.members, theirs.members);
         assert_eq!(ownership.scope, theirs.scope);
+        assert_eq!(
+            from_server.gateways,
+            unavailable(Reason::AdminRoleOnly),
+            "the command alone reads this registry"
+        );
     }
+    assert_eq!(
+        *ok(&status.gateways),
+        Gateways {
+            liveness_window_ns: WINDOW_NS,
+            workers: vec![],
+            rejects: vec![],
+        },
+        "a maintaining process writes no gateway record"
+    );
 
     // With no server left to write, the bucket is the same before and after.
     a.shutdown().await.expect("clean shutdown");
@@ -807,6 +875,7 @@ async fn the_command_shows_what_running_processes_wrote_about_themselves() {
                 ("GET", heartbeat_key(&maintain_id), 1),
                 ("LIST", QUERY.to_string(), 1),
                 ("GET", query_worker_key(&query_id.to_string()), 1),
+                ("LIST", GATEWAY.to_string(), 1),
                 ("LIST", CLAIMS.to_string(), 1),
             ])
         );
@@ -831,6 +900,96 @@ async fn the_command_shows_what_running_processes_wrote_about_themselves() {
     for server in [asked, querying, maintaining] {
         server.shutdown().await.expect("clean shutdown");
     }
+}
+
+/// A started gateway on a keyed bucket is a row with the values its own route
+/// reports, as verified as the command's key makes it, and `drained` once it
+/// stopped.
+#[tokio::test]
+async fn cluster_status_lists_a_gateway_with_its_version_and_verification() {
+    let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
+    let mut config = clock.drive(server_config(Mode::Gateway, None));
+    config.maintain.advertised_address = Some("gateway-0.internal:4320".to_string());
+    config.deployment_key = Some(Box::new([9; 32]));
+    let running = start(config, &store).await;
+    // The second heartbeat comes a minute after the start, so that the start
+    // time and the heartbeat time differ.
+    let beaten = async |at: i64| {
+        for _ in 0..3_000 {
+            for meta in list_all(store.as_ref(), GATEWAY).await.expect("list") {
+                let got = store.get(&meta.key, GetRange::Full).await.expect("get");
+                let record = GatewayHeartbeat::decode(got.data).expect("decodes");
+                if record.heartbeat_unix_ns == at {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no gateway record stamped {at} in 3000 polls");
+    };
+    beaten(T0_NS).await;
+    clock.advance(&store, Duration::from_secs(60)).await;
+    beaten(T0_NS + NS_PER_MIN).await;
+
+    let nobody = TenantId::new("nobody").hash();
+    let answer = route(running.admin_addr.expect("bound"), &nobody).await;
+    assert_eq!(answer.gateways, unavailable(Reason::AdminRoleOnly));
+    let process: Responder = ok(&answer.responder).clone();
+    assert_eq!(process.mode, "gateway");
+    assert_eq!(process.version, ravel_server_version());
+    assert_eq!(process.started_unix_ns, T0_NS);
+    assert_eq!(
+        process.advertised_address.as_deref(),
+        Some("gateway-0.internal:4320")
+    );
+    let live = Gateway {
+        id: process.id,
+        state: GatewayState::Live,
+        verified: true,
+        started_unix_ns: Some(process.started_unix_ns),
+        heartbeat_unix_ns: Some(T0_NS + NS_PER_MIN),
+        last_modified_unix_ns: None,
+        age_ns: Some(5 * NS_PER_SEC),
+        version: Some(process.version),
+        mode: Some(process.mode),
+        advertised_address: process.advertised_address,
+        info_rejected: false,
+    };
+    let drained = Gateway {
+        state: GatewayState::Drained,
+        heartbeat_unix_ns: None,
+        age_ns: None,
+        ..live.clone()
+    };
+
+    let file = deployment_key_file(9);
+    let keyed = with_deployment_key(&file);
+    let now = FixedClock::new(T0_NS + NS_PER_MIN + 5 * NS_PER_SEC);
+    let shown = async |expected: &Gateway| {
+        for (options, verified) in [(&keyed, true), (&StatusOptions::default(), false)] {
+            let report = cluster_status(store.as_ref(), &now, options).await;
+            let row = Gateway {
+                verified,
+                ..expected.clone()
+            };
+            assert_eq!(
+                *ok(&report.status.gateways),
+                Gateways {
+                    liveness_window_ns: WINDOW_NS,
+                    workers: vec![row],
+                    rejects: vec![],
+                },
+                "verified={verified}"
+            );
+            assert_eq!(exit_code(&report.status), 0);
+            let note = "  no --tenant-hash-key-file was given: every record below is unverified\n";
+            assert_eq!(render(&report).contains(note), !verified);
+        }
+    };
+    shown(&live).await;
+    running.shutdown().await.expect("clean shutdown");
+    shown(&drained).await;
 }
 
 /// The version the servers of this test report: every crate of the workspace
@@ -1140,7 +1299,7 @@ async fn a_shorter_maintain_liveness_window_makes_an_older_heartbeat_stale() {
             .collect();
         assert_eq!(members, live, "a stale worker owns nothing");
         let text = render(&report);
-        let line = format!("\nliveness_window maintain={printed} query=3m\n");
+        let line = format!("\nliveness_window maintain={printed} query=3m gateway=3m\n");
         assert!(text.contains(&line), "{text}");
     }
 }
@@ -1264,6 +1423,252 @@ async fn the_information_block_and_the_drained_state_are_in_the_rows_and_the_tex
         ok(&report.status.maintain_workers).workers,
         [live, changed, drained].map(unverified)
     );
+}
+
+/// Put `record` as gateway `n`'s object, whatever it says.
+async fn put_gateway(store: &MemoryStore, n: u128, record: Vec<u8>) {
+    store
+        .put(
+            &gateway_worker_key(&id(n)),
+            record.into(),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put a gateway record");
+}
+
+/// The JSON text of the `gateways` section for every kind of record, with the
+/// bucket's key, without one and with another one.
+#[tokio::test]
+async fn gateway_records_have_the_pinned_json_text() {
+    let store = MemoryStore::new();
+    set_clock(&store, T0);
+    gateway(1, Some(9), "gateway-1:4320")
+        .write_heartbeat(&store, T0 - 5 * NS_PER_SEC)
+        .await
+        .expect("write a live record");
+    gateway(2, Some(9), "")
+        .mark_drained(&store)
+        .await
+        .expect("write a drained record");
+    gateway_beat(&store, 3, Some(9), NS_PER_HOUR, 0).await;
+    gateway_beat(&store, 4, Some(9), 4 * NS_PER_MIN, 4 * NS_PER_MIN).await;
+    // A block of a later version, whose MAC no key of this build can check.
+    let later = GatewayHeartbeat {
+        format_version: 1,
+        process_id: id(5).as_bytes().to_vec(),
+        heartbeat_unix_ns: T0,
+        info: Some(WorkerInfo {
+            info_version: 2,
+            build_version: "9.9.9".to_string(),
+            ..WorkerInfo::default()
+        }),
+        mac: vec![7; 32],
+    };
+    put_gateway(&store, 5, later.encode_to_vec()).await;
+
+    let (t0, started) = (T0, T0 - 2 * NS_PER_HOUR);
+    let beat = T0 - 5 * NS_PER_SEC;
+    let old = T0 - NS_PER_HOUR;
+    let modified = T0 - 4 * NS_PER_MIN;
+    let uuid = |n: u128| id(n).to_string();
+    let about = r#""version":"0.42.0","mode":"gateway""#;
+    let head = format!(
+        r#"{{"status":"ok","read_unix_ns":{t0},"age_ns":0,"liveness_window_ns":180000000000,"workers":["#
+    );
+    let unread = format!(
+        r#"{{"id":"{}","state":"stale","verified":false,"last_modified_unix_ns":{modified},"age_ns":240000000000}}"#,
+        uuid(4)
+    );
+    let rejected_block = format!(
+        r#"{{"id":"{}","state":"live","verified":false,"heartbeat_unix_ns":{t0},"age_ns":0,"info_rejected":true}}"#,
+        uuid(5)
+    );
+    let rows = |verified: bool| {
+        [
+            format!(
+                r#"{{"id":"{}","state":"live","verified":{verified},"started_unix_ns":{started},"heartbeat_unix_ns":{beat},"age_ns":5000000000,{about},"advertised_address":"gateway-1:4320"}}"#,
+                uuid(1)
+            ),
+            rejected_block.clone(),
+            format!(
+                r#"{{"id":"{}","state":"drained","verified":{verified},"started_unix_ns":{started},{about}}}"#,
+                uuid(2)
+            ),
+            format!(
+                r#"{{"id":"{}","state":"stale","verified":{verified},"started_unix_ns":{started},"heartbeat_unix_ns":{old},"age_ns":3600000000000,{about}}}"#,
+                uuid(3)
+            ),
+            unread.clone(),
+        ]
+        .join(",")
+    };
+    let bad_mac = [1, 2, 3]
+        .map(|n| format!(r#"{{"key":"{GATEWAY}{}","reason":"bad_mac"}}"#, uuid(n)))
+        .join(",");
+    let (right, wrong) = (deployment_key_file(9), deployment_key_file(8));
+    for (name, options, rows, rejects) in [
+        (
+            "the key",
+            with_deployment_key(&right),
+            rows(true),
+            String::new(),
+        ),
+        (
+            "no key",
+            StatusOptions::default(),
+            rows(false),
+            String::new(),
+        ),
+        (
+            "a wrong key",
+            with_deployment_key(&wrong),
+            format!("{rejected_block},{unread}"),
+            bad_mac,
+        ),
+    ] {
+        let report = run(&store, &options).await;
+        let text = serde_json::to_string(&report.status.gateways).expect("serialize");
+        assert_eq!(
+            text,
+            format!(r#"{head}{rows}],"rejects":[{rejects}]}}"#),
+            "{name}"
+        );
+        let whole = serde_json::to_string(&report.status).expect("serialize");
+        assert!(whole.contains(&format!(r#""gateways":{text}"#)), "{name}");
+        let back: ClusterStatus = serde_json::from_str(&whole).expect("parses back");
+        assert_eq!(back, report.status, "{name}");
+        assert_eq!(exit_code(&report.status), 0, "{name}");
+    }
+}
+
+/// On an unkeyed bucket the record has no MAC: a row without a key, and a
+/// `missing_mac` reject with one.
+#[tokio::test]
+async fn a_gateway_record_of_an_unkeyed_bucket_is_missing_mac_to_a_key() {
+    let store = MemoryStore::new();
+    gateway_beat(&store, 1, None, 0, 0).await;
+    let report = run(&store, &StatusOptions::default()).await;
+    let gateways = ok(&report.status.gateways);
+    assert_eq!(gateways.workers.len(), 1);
+    assert!(!gateways.workers[0].verified);
+    assert_eq!(gateways.workers[0].version.as_deref(), Some("0.42.0"));
+
+    let report = run(&store, &with_deployment_key(&deployment_key_file(9))).await;
+    let gateways = ok(&report.status.gateways);
+    assert_eq!(gateways.workers, []);
+    assert_eq!(
+        gateways.rejects,
+        [RejectedRecord {
+            key: gateway_worker_key(&id(1)),
+            reason: RecordReject::MissingMac,
+        }]
+    );
+    let text = render(&report);
+    let block = format!(
+        "\ngateways: ok\n  reject {} reason=missing_mac\n\n",
+        gateway_worker_key(&id(1))
+    );
+    assert!(text.contains(&block), "{text}");
+}
+
+/// The gateway window of the options judges the gateway records and no other.
+#[tokio::test]
+async fn a_shorter_gateway_liveness_window_makes_an_older_gateway_stale() {
+    let store = MemoryStore::new();
+    let age = 2 * NS_PER_MIN;
+    beat(&store, 1, 1, age, 0).await;
+    gateway_beat(&store, 1, Some(9), age, 0).await;
+    let default = StatusOptions::default();
+    assert_eq!(default.gateway_window_ns, WINDOW_NS);
+    let short = StatusOptions {
+        gateway_window_ns: NS_PER_MIN,
+        ..default.clone()
+    };
+    for (options, state, printed) in [
+        (default, GatewayState::Live, "3m"),
+        (short, GatewayState::Stale, "1m"),
+    ] {
+        let report = run(&store, &options).await;
+        let gateways = ok(&report.status.gateways);
+        assert_eq!(gateways.liveness_window_ns, options.gateway_window_ns);
+        assert_eq!(
+            (gateways.workers[0].state, gateways.workers[0].age_ns),
+            (state, Some(age))
+        );
+        assert_eq!(live_ids(ok(&report.status.maintain_workers)), [id(1)]);
+        let line = format!("\nliveness_window maintain=3m query=3m gateway={printed}\n");
+        let text = render(&report);
+        assert!(text.contains(&line), "{text}");
+    }
+}
+
+/// Text from a record that anyone with the gateway role's grant wrote reaches
+/// the terminal escaped, and a value over its cap not at all.
+#[tokio::test]
+async fn hostile_gateway_text_is_escaped_and_an_over_long_value_is_left_out() {
+    let store = MemoryStore::new();
+    set_clock(&store, T0);
+    let hostile = |n, build_version: &str, mode: &str, address: &str| {
+        GatewayHeartbeat {
+            format_version: 1,
+            process_id: id(n).as_bytes().to_vec(),
+            heartbeat_unix_ns: T0,
+            info: Some(WorkerInfo {
+                info_version: 1,
+                build_version: build_version.to_string(),
+                mode: mode.to_string(),
+                advertised_address: address.to_string(),
+                process_started_unix_ns: T0,
+            }),
+            mac: Vec::new(),
+        }
+        .encode_to_vec()
+    };
+    let forged = "1\r\n  gateway forged";
+    put_gateway(
+        &store,
+        1,
+        hostile(1, forged, "\u{1b}]0;x\u{7}", "\u{1b}[2J\u{9b}1m\u{202e}"),
+    )
+    .await;
+    put_gateway(&store, 2, hostile(2, &"v".repeat(65), "gateway", "a:1")).await;
+    // Past the record size bound, where the block is not decoded at all.
+    put_gateway(&store, 3, hostile(3, "v", "gateway", &"a".repeat(5_000))).await;
+    store
+        .put(
+            "sys/gateway/workers/not-a-process",
+            Bytes::from_static(b"x"),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put a key that names no process");
+
+    let report = run(&store, &StatusOptions::default()).await;
+    let text = render(&report);
+    let raw: Vec<char> = text
+        .chars()
+        .filter(|c| *c != '\n' && (c.is_control() || *c == '\u{202e}'))
+        .collect();
+    assert!(raw.is_empty(), "{raw:?} in {text:?}");
+    assert!(!text.contains("not-a-process"), "{text}");
+    let at = "2027-01-15T08:30:00.000Z";
+    let block = format!(
+        "\ngateways: ok\n  \
+         no --tenant-hash-key-file was given: every record below is unverified\n  \
+         on a bucket with a deployment key, pass it before the subcommand: ravel-cli \
+         --tenant-hash-key-file <PATH> cluster status\n  \
+         gateway {} state=live verified=false age=0s heartbeat={at} started={at} \
+         last_modified=- version=1\\r\\n  gateway forged mode=\\u{{1b}}]0;x\\u{{7}} \
+         advertised_address=\\u{{1b}}[2J\\u{{9b}}1m\\u{{202e}} info_rejected=-\n  \
+         gateway {} state=live verified=false age=0s heartbeat={at} started=- \
+         last_modified=- version=- mode=- advertised_address=- info_rejected=true\n  \
+         reject {} reason=oversize\n\n",
+        id(1),
+        id(2),
+        gateway_worker_key(&id(3)),
+    );
+    assert!(text.contains(&block), "{block}\nin\n{text}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1460,7 +1865,8 @@ async fn ownership_needs_a_tenant_and_marks_an_unknown_one() {
 // Requests
 // ---------------------------------------------------------------------------
 
-/// ADR-5647 decision 8, on pages of two keys.
+/// ADR-5647 decision 8 with the gateway registry of ADR-5812, on pages of two
+/// keys.
 #[tokio::test]
 async fn cluster_status_issues_the_pre_registered_requests() {
     let store = MemoryStore::with_page_size(2);
@@ -1476,6 +1882,13 @@ async fn cluster_status_issues_the_pre_registered_requests() {
     let fresh = query_beat(&store, 1, 0).await.process_id();
     query_beat(&store, 1, NS_PER_HOUR).await;
     query_beat(&store, 1, NS_PER_HOUR).await;
+    // Five gateway keys, two of them fresh.
+    for n in 1..=2 {
+        gateway_beat(&store, n, Some(9), 0, 0).await;
+    }
+    for n in 3..=5 {
+        gateway_beat(&store, n, Some(9), NS_PER_HOUR, NS_PER_HOUR).await;
+    }
     // Seven claims, one of them past the 24 h lease cap.
     let mut recent = BTreeSet::new();
     for shard in 0..6 {
@@ -1502,6 +1915,8 @@ async fn cluster_status_issues_the_pre_registered_requests() {
         rows.push(("LIST", QUERY.to_string(), 2));
         rows.extend((1..=3).map(|n| ("GET", heartbeat_key(&id(n)), 1)));
         rows.push(("GET", query_worker_key(&fresh.to_string()), 1));
+        rows.push(("LIST", GATEWAY.to_string(), 3));
+        rows.extend((1..=2).map(|n| ("GET", gateway_worker_key(&id(n)), 1)));
         rows
     };
 
@@ -1511,6 +1926,12 @@ async fn cluster_status_issues_the_pre_registered_requests() {
     rows.extend(recent.iter().map(|key| ("GET", key.clone(), 1)));
     // Equal as a whole: no PUT, no DELETE, no HEAD and no other key.
     assert_eq!(recorder.counts(), counts(&rows));
+    let total = |op: &str| -> usize {
+        let counts = recorder.counts();
+        let of_op = counts.iter().filter(|((seen, _), _)| *seen == op);
+        of_op.map(|(_, n)| n).sum()
+    };
+    assert_eq!((total("LIST"), total("GET")), (12, 12));
     let claims = ok(&report.status.claims);
     assert_eq!(claims.claims.len(), 6);
     assert_eq!(claims.claims.past_lease_cap, 1);
@@ -1810,10 +2231,11 @@ async fn each_claim_cap_is_marked_with_its_exact_count() {
 #[tokio::test]
 async fn a_failed_prefix_is_its_own_unavailable_section_and_a_non_zero_exit() {
     let tenant = TenantId::new("faulted").hash();
-    for prefix in [MAINTAIN, QUERY, CLAIMS] {
+    for prefix in [MAINTAIN, QUERY, GATEWAY, CLAIMS] {
         let store = MemoryStore::new();
         beat(&store, 1, 1, 0, 0).await;
         query_beat(&store, 1, 0).await;
+        gateway_beat(&store, 1, Some(9), 0, 0).await;
         claim(
             &store,
             WorkIdentity::new(tenant, Signal::Logs, 0, HOUR),
@@ -1840,6 +2262,7 @@ async fn a_failed_prefix_is_its_own_unavailable_section_and_a_non_zero_exit() {
         let ClusterStatus {
             maintain_workers,
             query_workers,
+            gateways,
             ownership,
             claims,
             ..
@@ -1871,6 +2294,12 @@ async fn a_failed_prefix_is_its_own_unavailable_section_and_a_non_zero_exit() {
         } else {
             assert_eq!(ok(query_workers).workers.len(), 1);
         }
+        if prefix == GATEWAY {
+            assert!(unread(gateways).contains("scripted outage"));
+            printed("gateways", unread(gateways));
+        } else {
+            assert_eq!(ok(gateways).workers.len(), 1);
+        }
         if prefix == CLAIMS {
             assert!(unread(claims).contains("scripted outage"));
             printed("claims", unread(claims));
@@ -1878,6 +2307,56 @@ async fn a_failed_prefix_is_its_own_unavailable_section_and_a_non_zero_exit() {
             assert_eq!(ok(claims).claims.len(), 1);
             assert!(!ok(claims).claims[0].unidentified);
         }
+    }
+}
+
+/// One failed LIST or one failed GET of the gateway records changes no other
+/// section, and is the only reason for the exit code.
+#[tokio::test]
+async fn a_failed_read_of_the_gateway_records_leaves_the_other_sections_as_they_were() {
+    let tenant = TenantId::new("faulted").hash();
+    let store = Arc::new(MemoryStore::new());
+    beat(&store, 1, 1, 0, 0).await;
+    query_beat(&store, 1, 0).await;
+    gateway_beat(&store, 1, Some(9), 0, 0).await;
+    gateway_beat(&store, 2, Some(9), 0, 0).await;
+    claim(
+        &store,
+        WorkIdentity::new(tenant, Signal::Logs, 0, HOUR),
+        1,
+        0,
+    )
+    .await;
+    provision(store.as_ref(), &tenant, Signal::Logs, 2).await;
+    let options = claims_for(tenant, 72);
+    let healthy = run(store.as_ref(), &options).await;
+    assert_eq!(ok(&healthy.status.gateways).workers.len(), 2);
+    assert_eq!(exit_code(&healthy.status), 0);
+
+    // The GET that fails is the second one: the record read before it is not
+    // reported as the whole registry.
+    for (op, key) in [
+        (Op::List, GATEWAY.to_string()),
+        (Op::Get, gateway_worker_key(&id(2))),
+    ] {
+        let outage = ScriptedFault::Transient("scripted outage".to_string());
+        let faulty = FaultStore::new(
+            store.clone(),
+            FaultPlan::empty().with_rule(Rule::new(op, outage).with_key_contains(&key)),
+        );
+        let report = run(&faulty, &options).await;
+        assert_eq!(faulty.fault_count(op, FaultKind::Transient), 1, "{op:?}");
+        let error = "transient error: scripted outage";
+        assert_eq!(unread(&report.status.gateways), error, "{op:?}");
+        assert_eq!(exit_code(&report.status), 3, "{op:?}");
+        let text = render(&report);
+        let block = format!("\ngateways: unavailable reason=store_error\n  error: {error}\n");
+        assert!(text.contains(&block), "{text}");
+        let others = ClusterStatus {
+            gateways: healthy.status.gateways.clone(),
+            ..report.status
+        };
+        assert_eq!(others, healthy.status, "{op:?}");
     }
 }
 
@@ -2458,6 +2937,12 @@ async fn the_text_report_says_what_the_json_does() {
     beat(&store, 3, 1, 4 * NS_PER_MIN, 4 * NS_PER_MIN).await;
     beat(&store, 4, 2, 0, 0).await;
     let query = query_beat(&store, 1, NS_PER_SEC).await.process_id();
+    gateway_beat(&store, 1, Some(9), 5 * NS_PER_SEC, 0).await;
+    gateway(2, Some(9), "gateway-2:4320")
+        .mark_drained(&store)
+        .await
+        .expect("drain");
+    gateway_beat(&store, 3, Some(9), 4 * NS_PER_MIN, 4 * NS_PER_MIN).await;
     provision(&store, &tenant, Signal::Logs, 1).await;
     let unit = WorkIdentity::new(tenant, Signal::Logs, 0, HOUR - 2);
     claim(&store, unit, 1, 10 * NS_PER_SEC).await;
@@ -2476,7 +2961,7 @@ async fn the_text_report_says_what_the_json_does() {
     let expected = format!(
         "\
 now=2027-01-15T08:30:00.000Z now_unix_ns=1800001800000000000 (this host's clock; liveness is judged against it)
-liveness_window maintain=3m query=3m
+liveness_window maintain=3m query=3m gateway=3m
 tenant_hash={tenant}
 
 responder: unavailable reason=no_server
@@ -2493,6 +2978,13 @@ maintain_workers: ok
 query_workers: ok
   no --fragment-key-file was given: every record below is unverified
   worker {query} state=live verified=false age=1s heartbeat=2027-01-15T08:29:59.000Z started=- last_modified=- fragment_endpoint=10.0.0.1:9443 protocol_version=3 version=- mode=- info_rejected=-
+
+gateways: ok
+  no --tenant-hash-key-file was given: every record below is unverified
+  on a bucket with a deployment key, pass it before the subcommand: ravel-cli --tenant-hash-key-file <PATH> cluster status
+  gateway 00000000-0000-0000-0000-000000000001 state=live verified=false age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z last_modified=- version=0.42.0 mode=gateway advertised_address=- info_rejected=-
+  gateway 00000000-0000-0000-0000-000000000002 state=drained verified=false age=- heartbeat=- started=2027-01-15T06:30:00.000Z last_modified=- version=0.42.0 mode=gateway advertised_address=gateway-2:4320 info_rejected=-
+  gateway 00000000-0000-0000-0000-000000000003 state=stale verified=false age=4m heartbeat=- started=- last_modified=2027-01-15T08:26:00.000Z version=- mode=- advertised_address=- info_rejected=-
 
 ownership: ok
   scope=(tenant, signal, shard) units of the discovery loop
@@ -2536,6 +3028,8 @@ claims: ok
             &json["query_workers"]["workers"][0]["verified"],
             false.into(),
         ),
+        (&json["gateways"]["status"], "ok".into()),
+        (&json["gateways"]["workers"][0]["mode"], "gateway".into()),
         (&json["ownership"]["members"], "verified".into()),
         (&json["ownership"]["complete"], false.into()),
         (
@@ -2637,6 +3131,7 @@ fn the_binary_reports_a_chosen_store_on_stdout() {
     assert_eq!(ok(&status.maintain_workers).key_source, KeySource::File);
     assert_eq!(ok(&status.maintain_workers).liveness_window_ns, WINDOW_NS);
     assert_eq!(ok(&status.query_workers).liveness_window_ns, WINDOW_NS);
+    assert_eq!(ok(&status.gateways).liveness_window_ns, WINDOW_NS);
     let ownership = ok(&status.ownership);
     assert_eq!(
         ownership.tenant,
@@ -2655,6 +3150,8 @@ fn the_binary_reports_a_chosen_store_on_stdout() {
     for section in [
         "\nmaintain_workers: ok\n  key_source=none\n",
         "\nquery_workers: ok\n",
+        "\ngateways: ok\n  no gateway records: a process that runs the maintenance loop, as \
+         --mode all does by default, writes none\n\n",
         "\nclaims: ok\n  no claims read\n",
         "  no worker records\n",
     ] {
@@ -2687,11 +3184,12 @@ const EMPTY_LIST: (u16, &str) = (
 );
 
 /// `cluster status` with `tail`, against an S3 endpoint that gives `answer` for
-/// each request line; the output and the request lines.
-fn against_s3(
+/// each request line; the output and the request lines. A 206 answer is the
+/// whole object, for a range that ends past it.
+fn against_s3<B: AsRef<[u8]>>(
     top: &[&str],
     tail: &[&str],
-    answer: impl Fn(&str) -> (u16, &'static str) + Send + Sync + 'static,
+    answer: impl Fn(&str) -> (u16, B) + Send + Sync + 'static,
 ) -> (Output, Vec<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let endpoint = format!("http://{}", listener.local_addr().expect("address"));
@@ -2713,13 +3211,25 @@ fn against_s3(
                 }
                 let (code, body) = answer(&request);
                 seen.lock().expect("lines").push(request);
+                let body = body.as_ref();
+                let range = if code == 206 {
+                    format!(
+                        "Content-Range: bytes 0-{}/{1}\r\n",
+                        body.len() - 1,
+                        body.len()
+                    )
+                } else {
+                    String::new()
+                };
+                let mut stream = reader.into_inner();
                 let _ = write!(
-                    reader.into_inner(),
+                    stream,
                     "HTTP/1.1 {code} Scripted\r\nContent-Type: application/xml\r\n\
                      ETag: \"scripted\"\r\nLast-Modified: Fri, 15 Jan 2027 08:00:00 GMT\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                     {range}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
+                let _ = stream.write_all(body);
             });
         }
     });
@@ -2761,7 +3271,7 @@ fn the_binary_exits_3_with_its_report_when_the_store_refuses() {
         let (output, _) = against_s3(&[], tail, |_| REFUSED);
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         let text = stdout(&output);
-        for section in ["maintain_workers", "query_workers", "claims"] {
+        for section in ["maintain_workers", "query_workers", "gateways", "claims"] {
             let block = format!("\n{section}: unavailable reason=store_error\n  error: ");
             assert!(text.contains(&block), "{section} in {text}");
         }
@@ -2785,6 +3295,7 @@ fn the_binary_reports_the_other_sections_when_sys_tenancy_is_refused() {
     let status: ClusterStatus = serde_json::from_str(&stdout(&output)).expect("a ClusterStatus");
     assert_eq!(ok(&status.maintain_workers).workers, []);
     assert_eq!(ok(&status.query_workers).workers, []);
+    assert_eq!(ok(&status.gateways).workers, []);
     assert_eq!(ok(&status.claims).claims.len(), 0);
     let error = unread(&status.ownership);
     assert!(
@@ -2798,8 +3309,7 @@ fn the_binary_reports_the_other_sections_when_sys_tenancy_is_refused() {
     assert_eq!(gets, ["GET /scripted/sys/tenancy HTTP/1.1\r\n"]);
 
     // A refusal of the flags is not a store failure.
-    let key = key_file(1);
-    std::fs::write(key.path(), hex::encode([1u8; 32])).expect("a deployment key");
+    let key = deployment_key_file(1);
     let path = key.path().display().to_string();
     let (output, _) = against_s3(
         &["--tenant-hash-key-file", &path],
@@ -2813,6 +3323,89 @@ fn the_binary_reports_the_other_sections_when_sys_tenancy_is_refused() {
         stderr.contains("refusing to hash tenants under a key"),
         "{stderr}"
     );
+}
+
+/// The top-level `--tenant-hash-key-file` reaches the gateway records, also
+/// without `--tenant`, and costs no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_binary_verifies_gateway_records_with_the_tenant_hash_key_file() {
+    // The binary judges liveness by the wall clock.
+    let now = ravel_cli::now_ns().expect("clock");
+    let store = MemoryStore::new();
+    gateway(1, Some(9), "gateway-1:4320")
+        .write_heartbeat(&store, now)
+        .await
+        .expect("write a heartbeat");
+    let key = gateway_worker_key(&id(1));
+    let got = store.get(&key, GetRange::Full).await.expect("read it back");
+    let record = got.data.to_vec();
+    let modified = humantime::format_rfc3339_millis(
+        std::time::UNIX_EPOCH + Duration::from_nanos(u64::try_from(now).expect("after 1970")),
+    );
+    let listing = format!(
+        "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>\
+         <Key>{key}</Key><LastModified>{modified}</LastModified><ETag>\"scripted\"</ETag>\
+         <Size>{}</Size></Contents></ListBucketResult>",
+        record.len()
+    );
+    let (right, wrong) = (deployment_key_file(9), deployment_key_file(8));
+    let path = |file: &tempfile::NamedTempFile| file.path().display().to_string();
+    for (top, verified) in [
+        (vec![], Some(false)),
+        (
+            vec!["--tenant-hash-key-file".to_string(), path(&right)],
+            Some(true),
+        ),
+        (
+            vec!["--tenant-hash-key-file".to_string(), path(&wrong)],
+            None,
+        ),
+    ] {
+        let (listing, record) = (listing.clone(), record.clone());
+        let top: Vec<&str> = top.iter().map(String::as_str).collect();
+        let (output, requests) = against_s3(&top, &["--json"], move |request| {
+            if request.contains("prefix=sys%2Fgateway%2Fworkers%2F") {
+                (200, listing.clone().into_bytes())
+            } else if request.contains("list-type=2") {
+                (EMPTY_LIST.0, EMPTY_LIST.1.as_bytes().to_vec())
+            } else {
+                (206, record.clone())
+            }
+        });
+        assert_eq!(output.status.code(), Some(0), "{top:?}: {output:?}");
+        let status: ClusterStatus =
+            serde_json::from_str(&stdout(&output)).expect("a ClusterStatus");
+        let gateways = ok(&status.gateways);
+        let rows: Vec<_> = gateways
+            .workers
+            .iter()
+            .map(|row| (row.id, row.state, row.verified, row.version.as_deref()))
+            .collect();
+        match verified {
+            Some(verified) => {
+                assert_eq!(
+                    rows,
+                    [(id(1), GatewayState::Live, verified, Some("0.42.0"))]
+                );
+                assert_eq!(gateways.rejects, []);
+            }
+            None => {
+                assert_eq!(rows, []);
+                assert_eq!(
+                    gateways.rejects,
+                    [RejectedRecord {
+                        key: key.clone(),
+                        reason: RecordReject::BadMac,
+                    }]
+                );
+            }
+        }
+        let gets: Vec<&String> = requests
+            .iter()
+            .filter(|request| !request.contains("list-type=2"))
+            .collect();
+        assert_eq!(gets, [&format!("GET /scripted/{key} HTTP/1.1\r\n")]);
+    }
 }
 
 #[test]
@@ -2856,7 +3449,7 @@ fn the_binary_exits_3_when_one_shard_count_is_refused() {
                  counts: object store error on provisioning record ";
     assert!(text.contains(block), "{text}");
     assert!(text.contains("access denied: "), "{text}");
-    for section in ["maintain_workers", "query_workers", "claims"] {
+    for section in ["maintain_workers", "query_workers", "gateways", "claims"] {
         assert!(text.contains(&format!("\n{section}: ok\n")), "{text}");
     }
     assert!(
@@ -2897,6 +3490,9 @@ fn help_names_every_flag_its_default_and_the_exit_codes() {
          printed and at least one section is `unavailable` with `store_error` or `ownership` lists \
          `unread_signals`, 1 for any other error, 2 for a usage error",
         "Refuses to run without `--store`",
+        "Gateway process records are verified with the deployment key of the top-level \
+         `--tenant-hash-key-file`, given before the subcommand. Without it those records are \
+         shown as unverified.",
     ] {
         assert!(words.contains(said), "{said:?} in {words}");
     }

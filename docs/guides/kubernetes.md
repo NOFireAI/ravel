@@ -1832,7 +1832,9 @@ curl http://127.0.0.1:4320/api/v1/admin/cluster
 One answer is the view of one pod, and `responder.id` says which process that
 was. Ask a maintain pod for maintain workers, ownership and claims, and a query
 pod of a cluster with `spec.query.distributedQuery` enabled for query workers.
-A gateway pod answers the `responder` section only.
+A gateway pod answers the `responder` section only, and no pod lists the gateway
+pods: the `gateways` section of each answer is `unavailable` with the reason
+`admin_role_only`. `ravel-cli cluster status` lists them.
 
 Turn it on in this order:
 
@@ -1856,9 +1858,11 @@ The cluster then reports `Degraded=True` with reason
 Until you change the port the operator applies nothing for that cluster, and
 its running Deployments stay as they are.
 
-`ravel-cli cluster status` needs no listener: it reads the worker records and
-claims from the bucket. It runs under the Admin storage role, which the operator
-does not provision. See
+`ravel-cli cluster status` needs no listener: it reads the worker records, the
+gateway process records and the claims from the bucket. It runs under the Admin
+storage role, which the operator does not provision. On a cluster with
+`spec.deploymentKeySecretRef`, pass the same key with the top-level
+`--tenant-hash-key-file` to have the gateway records verified. See
 [who maintains a bucket](operations/maintenance.md#who-maintains-a-bucket).
 
 If you write the server Deployment yourself, you can bind loopback and use
