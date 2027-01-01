@@ -21,13 +21,26 @@
 //! guard refunds the exact charged amount on `Drop`, once, no matter how the
 //! bytes stop being held: a normal flush completion, an abandoned or failed
 //! flush, a series-id-collision rejection, a stale-provisioning early return,
-//! or a panic on the flush task. The router clones the guard (`Arc`) into every
-//! shard message the request fans out to, and each shard buffer holds its
-//! clones until the buffer flushes; the refund fires when the last clone drops,
-//! i.e. when the last buffer holding any of this request's bytes has flushed.
-//! Because the refund is exactly the charge, the gauge returns to its baseline
-//! precisely once every in-flight flush has drained -- no drift, no leak on any
-//! early return.
+//! or a panic on the flush task. Because every refund is exactly what its guard
+//! holds, the gauge returns to its baseline once every in-flight flush has
+//! drained, under both rules below.
+//!
+//! [`crate::IngestBudgetRefund`] chooses which guard a request's shard messages
+//! carry. Both rules check and charge the request once, whole, and a shard
+//! buffer holds the guards it was sent until its flush ends:
+//!
+//! - `Request`, the default: every message carries a clone of one guard
+//!   (`Arc`). The refund fires when the last clone drops, i.e. when the last
+//!   flush holding any of the request's bytes has ended.
+//! - `ShardPiece` (ADR-5567 decision 1): the guard is divided into one guard
+//!   for each message, in proportion to the bytes each shard is sent
+//!   (`IngestByteCharge::split`). Each part is refunded when the flush holding
+//!   that shard's bytes ends, whatever the request's other shards do.
+//!
+//! `ShardCharges` makes that choice for all three routers. A router that
+//! returns early drops what it has not sent: its own clone, or the unsent
+//! parts. Rows handed back to another shard set carry a clone of every guard of
+//! their buffer, so there a part is refunded when the last target has flushed.
 //!
 //! Deliberately process-local, like [`crate::AdmissionController`]'s per-process
 //! caps and unlike the fleet-reconciled query admission (ADR-0061): it holds no
@@ -54,6 +67,8 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+use crate::config::IngestBudgetRefund;
 
 /// Upper bound on one condvar wait in [`IngestByteBudget::wait_for_room`]. The
 /// wake-up protocol does not lose notifications; the bound only keeps a waiter
@@ -386,9 +401,9 @@ impl BufferBudgetCeiling {
 }
 
 /// A held charge against an [`IngestByteBudget`]. Refunds its exact bytes on
-/// `Drop`, exactly once. Cloneable via `Arc` at the router so one request's
-/// charge can be held jointly by every shard buffer its points fanned out to;
-/// the refund fires when the last clone drops (the last holding buffer flushes).
+/// `Drop`, exactly once. A router shares it between a request's shard messages
+/// via `Arc`, or splits it into one guard for each (the module header has both
+/// rules).
 ///
 /// This is why no ingest path needs an explicit refund call: the guard's `Drop`
 /// covers every exit -- flush success, flush abandonment, a fail-loud
@@ -424,11 +439,73 @@ impl IngestByteCharge {
         }
         self.bytes = bytes;
     }
+
+    /// Divides this charge into one guard for each weight, without touching the
+    /// gauge. Every part but the last is `bytes * weight / total`, rounded down
+    /// (0 when the weights sum to 0); the last is the rest, so the parts add up
+    /// to the charge. With no weights the charge is refunded.
+    pub(crate) fn split(mut self, weights: &[u64]) -> Vec<IngestByteCharge> {
+        let Some((_, all_but_last)) = weights.split_last() else {
+            return Vec::new();
+        };
+        let bytes = std::mem::take(&mut self.bytes);
+        let total: u128 = weights.iter().map(|&weight| u128::from(weight)).sum();
+        let part = |bytes| IngestByteCharge {
+            budget: Arc::clone(&self.budget),
+            bytes,
+        };
+        let mut rest = bytes;
+        let mut parts = Vec::with_capacity(weights.len());
+        for &weight in all_but_last {
+            let share = (u128::from(bytes) * u128::from(weight))
+                .checked_div(total)
+                .unwrap_or(0) as u64;
+            rest -= share;
+            parts.push(part(share));
+        }
+        parts.push(part(rest));
+        parts
+    }
 }
 
 impl Drop for IngestByteCharge {
     fn drop(&mut self) {
         self.budget.refund(self.bytes);
+    }
+}
+
+/// The guards for one request's shard messages, in the order a router sends
+/// them. Parts not taken are refunded when this drops.
+#[derive(Debug)]
+pub(crate) enum ShardCharges {
+    /// [`IngestBudgetRefund::Request`]: every message gets a clone.
+    Shared(Arc<IngestByteCharge>),
+    /// [`IngestBudgetRefund::ShardPiece`]: each message takes its own part.
+    Split(std::vec::IntoIter<IngestByteCharge>),
+}
+
+impl ShardCharges {
+    /// Divides `charge` by `rule`. `weights` gives one weight for each message,
+    /// in send order, and is called only when the charge is split.
+    pub(crate) fn new(
+        rule: IngestBudgetRefund,
+        charge: IngestByteCharge,
+        weights: impl FnOnce() -> Vec<u64>,
+    ) -> Self {
+        match rule {
+            IngestBudgetRefund::Request => ShardCharges::Shared(Arc::new(charge)),
+            IngestBudgetRefund::ShardPiece => {
+                ShardCharges::Split(charge.split(&weights()).into_iter())
+            }
+        }
+    }
+
+    /// The guard for the next message; `None` only past the last weight.
+    pub(crate) fn take_next(&mut self) -> Option<Arc<IngestByteCharge>> {
+        match self {
+            ShardCharges::Shared(charge) => Some(Arc::clone(charge)),
+            ShardCharges::Split(parts) => parts.next().map(Arc::new),
+        }
     }
 }
 
@@ -513,6 +590,44 @@ mod tests {
         assert_eq!(budget.in_flight_bytes(), 300, "held while a clone survives");
         drop(clone_b);
         assert_eq!(budget.in_flight_bytes(), 0, "refunded on last clone drop");
+    }
+
+    /// Splitting moves neither the gauge nor the peak, and each part refunds
+    /// its own bytes once, in whatever order the parts drop.
+    #[test]
+    fn split_parts_sum_to_the_charge_and_refund_once() {
+        let cases: [(&[u64], &[u64]); 5] = [
+            (&[250, 250, 250, 250], &[250, 250, 250, 250]),
+            (&[1, 1, 1], &[333, 333, 334]),
+            (&[0, 0, 0], &[0, 0, 1_000]),
+            (&[u64::MAX, u64::MAX], &[500, 500]),
+            (&[], &[]),
+        ];
+        // Each picks the index of the next part to drop, of `n` left.
+        let orders: [fn(usize) -> usize; 3] = [|_| 0, |n| n - 1, |n| n / 2];
+        for (weights, want) in cases {
+            for (i, next) in orders.into_iter().enumerate() {
+                let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(2_000));
+                let other = budget.try_charge(7).expect("under ceiling");
+                let charge = budget.try_charge(1_000).expect("under ceiling");
+                let mut parts = charge.split(weights);
+                let bytes: Vec<u64> = parts.iter().map(IngestByteCharge::bytes).collect();
+                assert_eq!(bytes, want, "parts by {weights:?}");
+
+                let mut gauge = 7 + want.iter().sum::<u64>();
+                assert_eq!(budget.in_flight_bytes(), gauge, "split by {weights:?}");
+                while !parts.is_empty() {
+                    let part = parts.swap_remove(next(parts.len()));
+                    gauge -= part.bytes();
+                    drop(part);
+                    assert_eq!(budget.in_flight_bytes(), gauge, "{weights:?}, order {i}");
+                }
+                assert_eq!(budget.in_flight_bytes(), 7, "only the other charge is left");
+                assert_eq!(budget.peak_bytes(), 1_007);
+                drop(other);
+                assert_eq!(budget.in_flight_bytes(), 0);
+            }
+        }
     }
 
     /// Spins until `n` threads are parked in the budget's wait, which is the

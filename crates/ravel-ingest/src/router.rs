@@ -12,7 +12,7 @@ use ravel_otlp::NormalizedPoint;
 use ravel_types::{CommitToken, Signal, TenantHash, TenantId, shard_for};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::budget::{BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit};
+use crate::budget::{BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit, ShardCharges};
 use crate::clock::Clock;
 use crate::compat::{CompatSlot, IngestCompatPolicy, PublishLifetimeAboveCompat};
 use crate::config::IngestConfig;
@@ -408,6 +408,13 @@ impl LiveSender<ShardMsg> for ShardHandle {
         let inner = self.lock();
         (!inner.condemned && !inner.tx.is_closed()).then(|| inner.tx.clone())
     }
+}
+
+/// The byte budget's charge for `points` and `exemplars` together.
+fn est_request_bytes(points: &[IngestPoint], exemplars: &[IngestExemplar]) -> u64 {
+    let points = points.iter().map(IngestPoint::est_charge_bytes);
+    let exemplars = exemplars.iter().map(|e| e.est_bytes() as u64);
+    points.chain(exemplars).fold(0u64, u64::saturating_add)
 }
 
 /// Routes writes to generation-versioned shard-actor sets (ADR-0052).
@@ -1002,6 +1009,19 @@ impl IngestRouter {
         &self.pending_ack_budget
     }
 
+    /// Fills `shard`'s mailbox with a shutdown at its head, so a write that is
+    /// sending to the shard waits for room and then meets a closed mailbox.
+    #[cfg(test)]
+    pub(crate) fn queue_shutdown(&self, shard: usize) {
+        let (tx, _) = self.switch.all_sets()[0][shard].send_target();
+        let (done, _) = oneshot::channel();
+        let mut msg = ShardMsg::Shutdown { done };
+        while tx.try_send(msg).is_ok() {
+            let (done, _) = oneshot::channel();
+            msg = ShardMsg::FlushNow { done };
+        }
+    }
+
     async fn submit_points(
         &self,
         tenant: TenantId,
@@ -1040,30 +1060,18 @@ impl IngestRouter {
         // buffered bytes here -- after decode/normalize/admission (the caller
         // hands us the admitted points), before any shard buffer is touched --
         // and shed at the ceiling before routing so a shed request touches no
-        // shard and mints no commit token. The charge is refunded when the
-        // flush(es) holding these bytes complete or fail: the guard is cloned
-        // into every shard message below, each shard buffer holds its clone
-        // until it flushes, and `IngestByteCharge::drop` refunds the exact
-        // amount once the last clone is dropped. On any early return from here
-        // on (a stale provisioning view, a dead shard) the clones not yet
-        // handed to a live shard drop with this frame, so nothing leaks.
+        // shard and mints no commit token. `ShardCharges` gives every shard
+        // message below its guard by the router's refund rule, and each shard
+        // buffer holds its guard until its flush ends. On any early return from
+        // here on (a stale provisioning view, a dead shard) what was not handed
+        // to a live shard drops with this frame, so nothing leaks.
         #[cfg(feature = "stage-timing")]
         let admit_start = std::time::Instant::now();
-        let estimate: u64 = points
-            .iter()
-            .map(IngestPoint::est_charge_bytes)
-            .fold(0u64, u64::saturating_add)
-            .saturating_add(
-                exemplars
-                    .iter()
-                    .map(|e| e.est_bytes() as u64)
-                    .fold(0u64, u64::saturating_add),
-            );
-        let charge = Arc::new(
-            self.budget
-                .try_charge(estimate)
-                .map_err(|_| WriteError::BufferBudgetExceeded)?,
-        );
+        let estimate = est_request_bytes(&points, &exemplars);
+        let charge = self
+            .budget
+            .try_charge(estimate)
+            .map_err(|_| WriteError::BufferBudgetExceeded)?;
         #[cfg(feature = "stage-timing")]
         self.stage_timings
             .record(MetricStage::Admit, admit_start.elapsed());
@@ -1140,6 +1148,17 @@ impl IngestRouter {
                 .note_refusal(self.signal, capped);
             return Err(WriteError::DeferralCapReached);
         }
+        let mut charges = ShardCharges::new(self.config.budget_refund, charge, || {
+            shard_ids
+                .iter()
+                .map(|shard| {
+                    est_request_bytes(
+                        by_shard.get(shard).map_or(&[], Vec::as_slice),
+                        exemplars_by_shard.get(shard).map_or(&[], Vec::as_slice),
+                    )
+                })
+                .collect()
+        });
 
         // Parallel to `ack_rxs`: the (shard, incarnation) each receiver belongs
         // to, so a closed ack channel is attributed to the right shard and to
@@ -1181,7 +1200,7 @@ impl IngestRouter {
                 points,
                 exemplars: exemplars_by_shard.remove(&shard).unwrap_or_default(),
                 ack,
-                charge: Some(Arc::clone(&charge)),
+                charge: charges.take_next(),
                 arrival,
             };
             if shard_tx.send(msg).await.is_err() {
