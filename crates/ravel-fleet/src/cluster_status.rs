@@ -1,8 +1,8 @@
 //! The cluster status answer (ADR-5647 decision 2): the JSON shape of both
 //! `GET /api/v1/admin/cluster` in `ravel-server` and `ravel-cli cluster status
-//! --json`, the rows a registry read gives its two worker sections, and the
-//! ownership share calculation for its `ownership` section. Nothing here touches
-//! a store.
+//! --json`, the rows a registry read gives its `maintain_workers`,
+//! `query_workers` and `gateways` sections, and the ownership share calculation
+//! for its `ownership` section. Nothing here touches a store.
 //!
 //! In the JSON, ids are hyphenated UUID strings, tenant hashes and work ids are
 //! lowercase hex, signals are their lowercase names, and times and durations
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::claim::WorkId;
+use crate::gateway_workers::{GatewayRegistryRead, GatewayWorkerRecord};
 use crate::query_workers::{QueryRegistryRead, QueryWorkerEntry};
 use crate::record_auth::{RejectedRecord, UnfetchedRecord};
 use crate::worker_info::InfoBlock;
@@ -55,6 +56,7 @@ pub struct ClusterStatus {
     pub responder: Section<Responder>,
     pub maintain_workers: Section<MaintainWorkers>,
     pub query_workers: Section<QueryWorkersStatus>,
+    pub gateways: Section<Gateways>,
     pub ownership: Section<Ownership>,
     pub claims: Section<Claims>,
 }
@@ -113,6 +115,9 @@ pub enum Reason {
     /// Ownership read from the bucket is computed for one tenant; pass
     /// `--tenant`.
     NeedsTenant,
+    /// Of the shipped storage roles only Admin can read the records, so no
+    /// server reads them.
+    AdminRoleOnly,
 }
 
 /// The process that answered.
@@ -252,6 +257,63 @@ pub struct QueryWorker {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// The record carries an information block the reader rejected. Omitted from
+    /// the JSON when `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub info_rejected: bool,
+}
+
+/// The registry of processes that serve ingest and run no maintenance loop
+/// (ADR-5812 decision 4). Such a process is in no live set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gateways {
+    pub liveness_window_ns: i64,
+    pub workers: Vec<Gateway>,
+    pub rejects: Vec<RejectedRecord>,
+}
+
+/// Whether a gateway process beats, stopped on purpose, or went quiet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayState {
+    Live,
+    Drained,
+    Stale,
+}
+
+/// One gateway process. `started_unix_ns`, `version`, `mode` and
+/// `advertised_address` come from the record's information block, under the
+/// rules of [`MaintainWorker`].
+///
+/// A row that is not `verified` may be forged by any holder of the gateway
+/// role's PUT grant, also when the reader has the key: see
+/// [`gateway_workers`](crate::gateway_workers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gateway {
+    #[serde(with = "text")]
+    pub id: Uuid,
+    pub state: GatewayState,
+    /// Whether the record's MAC verified.
+    pub verified: bool,
+    /// When the process started, from the information block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ns: Option<i64>,
+    /// Absent for a drained record and for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_unix_ns: Option<i64>,
+    /// The key's modification time, for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_unix_ns: Option<i64>,
+    /// Age of the heartbeat, or of the modification time of a key that was not
+    /// fetched. Absent for a drained record, which carries no heartbeat time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_address: Option<String>,
     /// The record carries an information block the reader rejected. Omitted from
     /// the JSON when `false`.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -600,6 +662,52 @@ pub fn query_rows(read: &QueryRegistryRead, now_ns: i64) -> Vec<QueryWorker> {
     .collect()
 }
 
+/// The rows of a gateway registry read, in the order of [`maintain_rows`].
+pub fn gateway_rows(read: &GatewayRegistryRead, now_ns: i64) -> Vec<Gateway> {
+    let fetched = |record: &GatewayWorkerRecord, state: GatewayState| {
+        let heartbeat = (state != GatewayState::Drained).then_some(record.heartbeat_unix_ns);
+        let info = ShownInfo::of(&record.info);
+        Gateway {
+            id: record.process_id,
+            state,
+            verified: record.verified,
+            started_unix_ns: info.process_started_unix_ns,
+            heartbeat_unix_ns: heartbeat,
+            last_modified_unix_ns: None,
+            age_ns: heartbeat.map(|at| now_ns.saturating_sub(at)),
+            version: info.version,
+            mode: info.mode,
+            advertised_address: info.advertised_address,
+            info_rejected: info.rejected,
+        }
+    };
+    let unfetched = read.unfetched.iter().map(|record| {
+        let modified = last_modified_unix_ns(record);
+        Gateway {
+            id: record.process_id,
+            state: GatewayState::Stale,
+            verified: false,
+            started_unix_ns: None,
+            heartbeat_unix_ns: None,
+            last_modified_unix_ns: Some(modified),
+            age_ns: Some(now_ns.saturating_sub(modified)),
+            version: None,
+            mode: None,
+            advertised_address: None,
+            info_rejected: false,
+        }
+    });
+    [
+        (&read.live, GatewayState::Live),
+        (&read.drained, GatewayState::Drained),
+        (&read.stale, GatewayState::Stale),
+    ]
+    .into_iter()
+    .flat_map(|(records, state)| records.iter().map(move |record| fetched(record, state)))
+    .chain(unfetched)
+    .collect()
+}
+
 fn last_modified_unix_ns(record: &UnfetchedRecord) -> i64 {
     record.last_modified_unix_ms.saturating_mul(1_000_000)
 }
@@ -864,6 +972,41 @@ mod tests {
                 ],
                 rejects: vec![],
             }),
+            gateways: ok(Gateways {
+                liveness_window_ns: 180_000_000_000,
+                workers: vec![
+                    Gateway {
+                        id: A,
+                        state: GatewayState::Live,
+                        verified: true,
+                        started_unix_ns: Some(400),
+                        heartbeat_unix_ns: Some(995),
+                        last_modified_unix_ns: None,
+                        age_ns: Some(5),
+                        version: Some("0.40.0".into()),
+                        mode: Some("gateway".into()),
+                        advertised_address: Some("10.0.0.3:4320".into()),
+                        info_rejected: false,
+                    },
+                    Gateway {
+                        id: B,
+                        state: GatewayState::Stale,
+                        verified: false,
+                        started_unix_ns: None,
+                        heartbeat_unix_ns: None,
+                        last_modified_unix_ns: Some(900),
+                        age_ns: Some(100),
+                        version: None,
+                        mode: None,
+                        advertised_address: None,
+                        info_rejected: true,
+                    },
+                ],
+                rejects: vec![RejectedRecord {
+                    key: "sys/gateway/workers/x".into(),
+                    reason: RecordReject::MissingMac,
+                }],
+            }),
             ownership: ok(Ownership {
                 scope: DISCOVERY_LOOP_SCOPE.into(),
                 members: OwnershipMembers::SelfOnly,
@@ -980,6 +1123,7 @@ mod tests {
                 error: Some("access denied".into()),
             },
             query_workers: unavailable(Reason::NotDistributedQuery),
+            gateways: unavailable(Reason::AdminRoleOnly),
             ownership: Section::Degraded {
                 read_unix_ns: 800,
                 age_ns: 200,
@@ -1020,6 +1164,7 @@ mod tests {
                     r#""error":"access denied"}},"#,
                     r#""query_workers":{{"status":"unavailable","#,
                     r#""reason":"not_distributed_query"}},"#,
+                    r#""gateways":{{"status":"unavailable","reason":"admin_role_only"}},"#,
                     r#""ownership":{{"status":"degraded","read_unix_ns":800,"age_ns":200,"#,
                     r#""reason":"store_error","error":"listing failed","scope":"units","#,
                     r#""members":"verified","cycle":2,"complete":true,"tenants_left_out":0,"#,
@@ -1267,6 +1412,84 @@ mod tests {
         );
     }
 
+    /// As above for a gateway process, whose start time comes from the block
+    /// alone. An unfetched key has neither a heartbeat nor a start time and is
+    /// not verified.
+    #[test]
+    fn gateway_rows_have_the_pinned_json_text() {
+        let record = |id, heartbeat_unix_ns, verified, info| GatewayWorkerRecord {
+            process_id: id,
+            heartbeat_unix_ns,
+            verified,
+            info,
+        };
+        let read = GatewayRegistryRead {
+            live: vec![
+                record(
+                    A,
+                    900,
+                    true,
+                    InfoBlock::Verified(reported("[fd00::1]:4320")),
+                ),
+                record(A, 900, true, InfoBlock::Verified(reported(""))),
+                record(A, 900, true, InfoBlock::Absent),
+                record(A, 900, false, InfoBlock::Rejected),
+                record(A, 900, false, InfoBlock::Unverified(reported("host"))),
+            ],
+            drained: vec![
+                record(
+                    B,
+                    DRAINED_STAMP_NS,
+                    true,
+                    InfoBlock::Verified(reported("host")),
+                ),
+                record(B, DRAINED_STAMP_NS, false, InfoBlock::Rejected),
+            ],
+            stale: vec![record(C, 1, true, InfoBlock::Verified(reported("")))],
+            unfetched: vec![unfetched(C)],
+            rejects: vec![],
+        };
+        let row = |id: &str, state: &str, verified: bool, rest: &str| {
+            format!(
+                r#"{{"id":"00000000-0000-0000-0000-00000000000{id}","state":"{state}","verified":{verified}{rest}}}"#
+            )
+        };
+        let beat = r#","heartbeat_unix_ns":900,"age_ns":100"#;
+        let start = r#","started_unix_ns":300"#;
+        let block = r#","version":"0.42.0","mode":"maintain""#;
+        let at = |address: &str| format!(r#"{block},"advertised_address":"{address}""#);
+        let rejected = r#","info_rejected":true"#;
+        assert_eq!(
+            row_texts(&gateway_rows(&read, 1_000)),
+            [
+                row(
+                    "a",
+                    "live",
+                    true,
+                    &format!("{start}{beat}{}", at("[fd00::1]:4320"))
+                ),
+                row("a", "live", true, &format!("{start}{beat}{block}")),
+                row("a", "live", true, beat),
+                row("a", "live", false, &format!("{beat}{rejected}")),
+                row("a", "live", false, &format!("{start}{beat}{}", at("host"))),
+                row("b", "drained", true, &format!("{start}{}", at("host"))),
+                row("b", "drained", false, rejected),
+                row(
+                    "c",
+                    "stale",
+                    true,
+                    &format!(r#"{start},"heartbeat_unix_ns":1,"age_ns":999{block}"#)
+                ),
+                row(
+                    "c",
+                    "stale",
+                    false,
+                    r#","last_modified_unix_ns":0,"age_ns":1000"#
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn the_responder_has_the_pinned_json_text() {
         let mut responder = Responder {
@@ -1302,6 +1525,7 @@ mod tests {
             (Reason::CyclePanicked, "cycle_panicked"),
             (Reason::NoServer, "no_server"),
             (Reason::NeedsTenant, "needs_tenant"),
+            (Reason::AdminRoleOnly, "admin_role_only"),
         ] {
             let gone: Section<MaintainWorkers> = unavailable(reason);
             assert_eq!(

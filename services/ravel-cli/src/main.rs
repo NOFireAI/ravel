@@ -94,6 +94,7 @@ struct Cli {
 struct TenancyArgs {
     /// Path to the bucket's 32-byte deployment key (64 hex characters or 32 raw
     /// bytes), needed to address a v2-keyed bucket's tenant prefixes.
+    /// `cluster status` also verifies gateway process records with it.
     #[arg(long, value_name = "PATH")]
     tenant_hash_key_file: Option<std::path::PathBuf>,
 
@@ -2774,11 +2775,16 @@ enum CompatCommand {
 
 #[derive(Debug, Subcommand)]
 enum ClusterCommand {
-    /// Report the maintain and query workers, who owns which unit, and the
-    /// compaction claims, read from the bucket with no server running.
+    /// Report the maintain and query workers, the gateway processes, who owns
+    /// which unit, and the compaction claims, read from the bucket with no
+    /// server running.
     ///
     /// Issues LIST and GET requests only. Refuses to run without `--store`.
     /// Liveness is judged against this host's clock.
+    ///
+    /// Gateway process records are verified with the deployment key of the
+    /// top-level `--tenant-hash-key-file`, given before the subcommand. Without
+    /// it those records are shown as unverified.
     ///
     /// Exit codes: 0 when every section that was attempted was read, 3 when
     /// the report was printed and at least one section is `unavailable` with
@@ -4032,14 +4038,13 @@ async fn run_cluster(
         max_claim_gets,
     } = command;
     let store = store::build_store(store_args)?.control();
+    let configured = tenancy::configured_scheme_from_flags(
+        tenancy.tenant_hash_key_file.as_deref(),
+        tenancy.tenant_hash_unkeyed,
+    )?;
+    let gateway_key = cluster::gateway_key(&configured);
     let tenant = match tenant {
-        Some(tenant) => {
-            let configured = tenancy::configured_scheme_from_flags(
-                tenancy.tenant_hash_key_file.as_deref(),
-                tenancy.tenant_hash_unkeyed,
-            )?;
-            Some(cluster::hash_tenant(store.as_ref(), configured, &tenant).await?)
-        }
+        Some(tenant) => Some(cluster::hash_tenant(store.as_ref(), configured, &tenant).await?),
         None => None,
     };
     let options = cluster::StatusOptions {
@@ -4051,6 +4056,7 @@ async fn run_cluster(
         },
         maintain_keys: cluster::load_maintain_keys(maintain_key_file.as_deref())?,
         query_keys: cluster::load_query_keys(fragment_key_file.as_deref())?,
+        gateway_key,
         ..cluster::StatusOptions::default()
     };
     let clock = ravel_maintain::FixedClock::new(now_ns()?);

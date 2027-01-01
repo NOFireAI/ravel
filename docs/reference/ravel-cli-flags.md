@@ -52,7 +52,7 @@ RAVEL_UPDATE_CLI_REFERENCE=1 cargo test -p ravel-cli
 | `--s3-session-token` | `RAVEL_S3_SESSION_TOKEN` | none | Temporary AWS session token paired with `--s3-access-key` / `--s3-secret-key` for STS-issued credentials (ADR-0072 decision 1). Ignored when `--s3-credentials-file` is set: the file wins. Only meaningful under `--s3-auth static` |
 | `--s3-upload-integrity` | `RAVEL_S3_UPLOAD_INTEGRITY` | `crc64nvme` | Server-verified checksum every `--store s3` PUT carries. `crc64nvme` (the default) attaches `x-amz-checksum-crc64nvme` and `sha256` attaches `x-amz-checksum-sha256`: the endpoint verifies the body against it, rejects a PUT whose bytes do not match, and stores the checksum with the object. `off` attaches none. An endpoint that does not support the header fails the first write; `off` is the remedy there, at the cost of unverified commit records. Same flag, values, default, and env var as ravel-server's |
 | `--store` |  | `memory` (resolved at startup) | Which object store to run against. Unset means `memory`, the empty in-process store: a walk-shaped command over tenant data then reports `store: memory (default)` in its header, and refuses a walk that reaches no data at all rather than reporting zero counters at exit 0. An explicit `--store memory` keeps that zero-count report |
-| `--tenant-hash-key-file` |  | none | Path to the bucket's 32-byte deployment key (64 hex characters or 32 raw bytes), needed to address a v2-keyed bucket's tenant prefixes |
+| `--tenant-hash-key-file` |  | none | Path to the bucket's 32-byte deployment key (64 hex characters or 32 raw bytes), needed to address a v2-keyed bucket's tenant prefixes. `cluster status` also verifies gateway process records with it |
 | `--tenant-hash-unkeyed` |  | off | Assert the bucket is v1-unkeyed. An unkeyed or absent marker resolves to v1 without this, but it makes the expectation explicit; mutually exclusive with --tenant-hash-key-file |
 
 ## segment
@@ -465,7 +465,7 @@ _No flags._
 
 ### cluster status
 
-Report the maintain and query workers, who owns which unit, and the compaction claims, read from the bucket with no server running
+Report the maintain and query workers, the gateway processes, who owns which unit, and the compaction claims, read from the bucket with no server running
 
 | Flag | Environment variable | Default | Help |
 | --- | --- | --- | --- |

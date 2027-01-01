@@ -34,6 +34,7 @@ use ravel_fleet::cluster_status::{
     MaintainWorkers, Ownership, OwnershipMembers, QueryWorker, QueryWorkerState, Reason, Section,
     TenantUnits, UnitRow, WorkerUnits,
 };
+use ravel_fleet::gateway_workers::{GATEWAY_WORKERS_PREFIX, GatewayWorker};
 use ravel_fleet::record_auth::{RecordReject, RejectedRecord};
 use ravel_fleet::worker_info::ProcessInfo;
 use ravel_logseg::writer::ObjectIdentity;
@@ -978,6 +979,70 @@ async fn the_route_issues_no_store_request() {
     drop(running);
 }
 
+/// With a gateway record in the bucket, no process reads it: each answers that
+/// only the Admin role can, and the calls send the store nothing.
+#[tokio::test]
+async fn every_mode_says_that_only_the_admin_role_reads_the_gateway_records() {
+    for (mode, maintains) in [
+        (Mode::Gateway, false),
+        (Mode::Maintain, true),
+        (Mode::Query, false),
+        (Mode::All, true),
+        (Mode::All, false),
+    ] {
+        let name = format!("{mode:?} maintains={maintains}");
+        let memory = Arc::new(MemoryStore::new());
+        let clock = SteppedClock::new(&memory);
+        GatewayWorker::new(Uuid::from_u128(1), info("gateway-1:4320"), T0_NS, None)
+            .expect("inside the caps")
+            .write_heartbeat(memory.as_ref(), T0_NS)
+            .await
+            .expect("seed a gateway record");
+        let probe = Probe::new(memory.clone());
+        let mut config = clocked(&clock, mode, key(1));
+        config.maintain.enabled = maintains;
+        config.store_probe_interval = Duration::from_secs(3_600);
+        if mode == Mode::Query {
+            config.distrib = Some(distrib_settings());
+        }
+        let running = start(config, &probe).await;
+        if maintains {
+            registry_current(&clock, &[&running]).await;
+        }
+
+        // A loop on a wall clock timer can put a request between two of the
+        // calls. One that the calls themselves sent would be in every round.
+        let mut quiet = false;
+        for _ in 0..50 {
+            let before = probe.requests().len();
+            for _ in 0..25 {
+                let addr = running.admin_addr.expect("bound");
+                let body: serde_json::Value = get(addr, ROUTE).await.json().await.expect("json");
+                assert_eq!(
+                    body["gateways"],
+                    serde_json::json!({"status": "unavailable", "reason": "admin_role_only"}),
+                    "{name}"
+                );
+            }
+            quiet = probe.requests().len() == before;
+            if quiet {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(quiet, "{name}: {:?}", probe.requests());
+        let status = cluster(&running, "").await;
+        assert_eq!(status.gateways, unavailable(Reason::AdminRoleOnly));
+        let reads: Vec<_> = probe
+            .requests()
+            .into_iter()
+            .filter(|(op, key)| *op != Op::Put && key.starts_with(GATEWAY_WORKERS_PREFIX))
+            .collect();
+        assert_eq!(reads, [], "{name}");
+        stop(running).await;
+    }
+}
+
 #[tokio::test]
 async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable() {
     let store = Arc::new(MemoryStore::new());
@@ -1004,6 +1069,7 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
             "schema": body["schema"],
             "maintain_workers": body["maintain_workers"],
             "query_workers": body["query_workers"],
+            "gateways": body["gateways"],
             "ownership": body["ownership"],
             "claims": body["claims"],
         }),
@@ -1011,11 +1077,12 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
             "schema": 2,
             "maintain_workers": {"status": "unavailable", "reason": "not_maintaining"},
             "query_workers": {"status": "unavailable", "reason": "not_distributed_query"},
+            "gateways": {"status": "unavailable", "reason": "admin_role_only"},
             "ownership": {"status": "unavailable", "reason": "not_maintaining"},
             "claims": {"status": "unavailable", "reason": "not_maintaining"},
         })
     );
-    assert_eq!(body.as_object().expect("object").len(), 6);
+    assert_eq!(body.as_object().expect("object").len(), 7);
     stop(gateway).await;
 
     let mut config = clocked(&clock, Mode::Query, None);

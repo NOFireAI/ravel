@@ -14,7 +14,8 @@
 //! copied under either.
 //!
 //! `ravel-server` writes it and, in the maintaining process that owns the unit
-//! named by the prefix, reaps it. No process reads it yet.
+//! named by the prefix, reaps it. `ravel-cli cluster status` reads it, and no
+//! server does.
 //!
 //! # Record authentication
 //!

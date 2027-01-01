@@ -18,10 +18,11 @@ use ravel_fleet::claim::{
 };
 use ravel_fleet::cluster_status::{
     ClaimRow, ClaimRowState, ClaimRows, ClaimUnit, Claims, ClusterStatus, DISCOVERY_LOOP_SCOPE,
-    KeySource, MaintainWorkers, Ownership, OwnershipMembers, OwnershipShare, QueryWorkersStatus,
-    Reason, Schema, Section, TenantUnits, UnitRow, UnreadSignal, maintain_rows, ownership_share,
-    query_rows,
+    Gateways, KeySource, MaintainWorkers, Ownership, OwnershipMembers, OwnershipShare,
+    QueryWorkersStatus, Reason, Schema, Section, TenantUnits, UnitRow, UnreadSignal, gateway_rows,
+    maintain_rows, ownership_share, query_rows,
 };
+use ravel_fleet::gateway_workers::{GatewayRecordKey, GatewayRegistryRead, read_gateway_registry};
 use ravel_fleet::query_workers::{
     QueryRegistryRead, RecordKeys, default_liveness_window_ns, read_query_registry,
 };
@@ -92,8 +93,11 @@ pub struct StatusOptions {
     pub maintain_keys: Option<MaintainRecordKeys>,
     /// `--fragment-key-file`.
     pub query_keys: Option<RecordKeys>,
+    /// Derived from `--tenant-hash-key-file` ([`gateway_key`]).
+    pub gateway_key: Option<GatewayRecordKey>,
     pub maintain_window_ns: i64,
     pub query_window_ns: i64,
+    pub gateway_window_ns: i64,
 }
 
 impl Default for StatusOptions {
@@ -110,8 +114,10 @@ impl Default for StatusOptions {
             },
             maintain_keys: None,
             query_keys: None,
+            gateway_key: None,
             maintain_window_ns: i64::try_from(window.as_nanos()).unwrap_or(i64::MAX),
             query_window_ns: default_liveness_window_ns(),
+            gateway_window_ns: default_liveness_window_ns(),
         }
     }
 }
@@ -124,6 +130,7 @@ pub struct Report {
     pub now_ns: i64,
     pub maintain_window_ns: i64,
     pub query_window_ns: i64,
+    pub gateway_window_ns: i64,
     /// [`StatusOptions::tenant`].
     pub tenant: Option<Result<TenantHash, String>>,
     /// The tenant's signals whose shard count the store failed to give. Kept
@@ -132,6 +139,8 @@ pub struct Report {
     pub claim_hours: u32,
     /// Whether query worker records were checked against a key.
     pub query_keys_given: bool,
+    /// Whether gateway records were checked against a key.
+    pub gateway_key_given: bool,
 }
 
 /// Read the keys of `--maintain-key-file`.
@@ -146,6 +155,15 @@ pub fn load_query_keys(path: Option<&Path>) -> anyhow::Result<Option<RecordKeys>
     load_keys("--fragment-key-file", path, |keys| {
         RecordKeys::from_file_keys(keys)
     })
+}
+
+/// The key gateway records are verified with, derived from the deployment key
+/// that `--tenant-hash-key-file` gave, or `None` without that flag.
+pub fn gateway_key(configured: &ConfiguredScheme) -> Option<GatewayRecordKey> {
+    match configured {
+        ConfiguredScheme::Keyed(key) => Some(GatewayRecordKey::from_deployment_key(key)),
+        ConfiguredScheme::Unkeyed | ConfiguredScheme::Unspecified => None,
+    }
 }
 
 fn load_keys<K, E>(
@@ -209,6 +227,13 @@ pub async fn cluster_status(
         options.query_window_ns,
     )
     .await;
+    let gateways = read_gateway_registry(
+        store,
+        options.gateway_key.as_ref(),
+        now_ns,
+        options.gateway_window_ns,
+    )
+    .await;
     let units = match &options.tenant {
         Some(Ok(tenant)) => Some(Ok(TenantShards::read(store, *tenant).await)),
         Some(Err(error)) => Some(Err(error.as_str())),
@@ -239,6 +264,9 @@ pub async fn cluster_status(
         query_workers: section(now_ns, query, |read| {
             query_workers(read, options.query_window_ns, now_ns)
         }),
+        gateways: section(now_ns, gateways, |read| {
+            gateway_section(read, options.gateway_window_ns, now_ns)
+        }),
         claims: section(now_ns, claims, |listing| {
             let named = match &units {
                 Some(Ok(units)) => {
@@ -255,6 +283,7 @@ pub async fn cluster_status(
         now_ns,
         maintain_window_ns: options.maintain_window_ns,
         query_window_ns: options.query_window_ns,
+        gateway_window_ns: options.gateway_window_ns,
         tenant: options.tenant.clone(),
         unread_signals: match &units {
             Some(Ok(units)) => units.unread_signals(),
@@ -262,6 +291,7 @@ pub async fn cluster_status(
         },
         claim_hours: options.claim_hours,
         query_keys_given: options.query_keys.is_some(),
+        gateway_key_given: options.gateway_key.is_some(),
     }
 }
 
@@ -289,12 +319,14 @@ pub fn exit_code(status: &ClusterStatus) -> i32 {
         responder,
         maintain_workers,
         query_workers,
+        gateways,
         ownership,
         claims,
     } = status;
     if unread(responder)
         || unread(maintain_workers)
         || unread(query_workers)
+        || unread(gateways)
         || unread(ownership)
         || unread_signal(ownership)
         || unread(claims)
@@ -362,6 +394,14 @@ fn query_workers(
     QueryWorkersStatus {
         liveness_window_ns,
         workers: query_rows(&read, now_ns),
+        rejects: read.rejects,
+    }
+}
+
+fn gateway_section(read: GatewayRegistryRead, liveness_window_ns: i64, now_ns: i64) -> Gateways {
+    Gateways {
+        liveness_window_ns,
+        workers: gateway_rows(&read, now_ns),
         rejects: read.rejects,
     }
 }
@@ -685,9 +725,10 @@ pub fn render(report: &Report) -> String {
     line(
         &mut out,
         format_args!(
-            "liveness_window maintain={} query={}",
+            "liveness_window maintain={} query={} gateway={}",
             span(report.maintain_window_ns),
-            span(report.query_window_ns)
+            span(report.query_window_ns),
+            span(report.gateway_window_ns)
         ),
     );
     if let Some(Ok(tenant)) = &report.tenant {
@@ -713,6 +754,9 @@ pub fn render(report: &Report) -> String {
         &status.query_workers,
         |out, workers| render_query(out, workers, report.query_keys_given),
     );
+    render_section(&mut out, "gateways", &status.gateways, |out, gateways| {
+        render_gateways(out, gateways, report.gateway_key_given)
+    });
     render_section(&mut out, "ownership", &status.ownership, render_ownership);
     render_section(&mut out, "claims", &status.claims, |out, claims| {
         render_claims(out, claims, report);
@@ -837,6 +881,49 @@ fn render_query(out: &mut String, workers: &QueryWorkersStatus, keys_given: bool
         );
     }
     render_rejects(out, &workers.rejects);
+}
+
+fn render_gateways(out: &mut String, gateways: &Gateways, key_given: bool) {
+    if !key_given && !gateways.workers.is_empty() {
+        unverified_note(out, "--tenant-hash-key-file");
+        line(
+            out,
+            format_args!(
+                "  on a bucket with a deployment key, pass it before the subcommand: ravel-cli \
+                 --tenant-hash-key-file <PATH> cluster status"
+            ),
+        );
+    }
+    if gateways.workers.is_empty() && gateways.rejects.is_empty() {
+        line(
+            out,
+            format_args!(
+                "  no gateway records: a process that runs the maintenance loop, as --mode all \
+                 does by default, writes none"
+            ),
+        );
+    }
+    for gateway in &gateways.workers {
+        line(
+            out,
+            format_args!(
+                "  gateway {} state={} verified={} age={} heartbeat={} started={} \
+                 last_modified={} version={} mode={} advertised_address={} info_rejected={}",
+                gateway.id,
+                word(&gateway.state),
+                gateway.verified,
+                or_dash(gateway.age_ns.map(span)),
+                or_dash(gateway.heartbeat_unix_ns.map(time)),
+                or_dash(gateway.started_unix_ns.map(time)),
+                or_dash(gateway.last_modified_unix_ns.map(time)),
+                reported(&gateway.version),
+                reported(&gateway.mode),
+                reported(&gateway.advertised_address),
+                or_dash(gateway.info_rejected.then_some(true)),
+            ),
+        );
+    }
+    render_rejects(out, &gateways.rejects);
 }
 
 fn unverified_note(out: &mut String, flag: &str) {

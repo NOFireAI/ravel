@@ -1100,7 +1100,7 @@ listeners the path is a 404, with or without a tenant credential.
 
 | Method | Path | Request | Response | Status codes | Credential | Modes | Feature |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/v1/admin/cluster` | Query parameter: optional `tenant_hash` | JSON: `schema` and five sections | 200, 400, 405, 500 | No | all modes, only with `--admin-listener` and only on that listener | none |
+| GET | `/api/v1/admin/cluster` | Query parameter: optional `tenant_hash` | JSON: `schema` and six sections | 200, 400, 405, 500 | No | all modes, only with `--admin-listener` and only on that listener | none |
 
 The route reports which maintain and query workers this process sees, which
 worker owns which maintenance unit, and the compaction claims this process
@@ -1132,9 +1132,11 @@ that this process failed to assemble the answer.
   loop. The first cycle starts about one `--maintain-interval-secs` after the
   process does. Its owners are computed over the live workers of the
   `maintain_workers` section.
-- A gateway answers `responder` only. The record it writes under
-  `sys/gateway/workers/` is in no section, so it does not appear in the answer
-  of any other process.
+- A gateway answers `responder` only, and no answer of this route lists the
+  gateways. The `gateways` section is `unavailable` with the reason
+  `admin_role_only` in every mode, because of the shipped storage roles only
+  Admin can read the records under `sys/gateway/workers/`.
+  `ravel-cli cluster status` runs under that role and fills the section.
 - A worker that stopped is `stale` once it has not beaten for the liveness
   window (3 minutes), and only until a maintaining process deletes its
   registry key. A key becomes eligible once it is older than 6 minutes: the
@@ -1163,6 +1165,7 @@ Every section carries `status`:
 | `not_read_yet` | No registry read, or no discovery cycle, has finished since the process started. |
 | `store_error` | The object store failed or refused the latest read. `error` holds the text. |
 | `cycle_panicked` | `ownership` only. The latest discovery cycle of the maintenance loop panicked. `error` is a fixed sentence that points to the process's stderr. |
+| `admin_role_only` | `gateways` only, in every answer of this route. Of the shipped storage roles only Admin can read the records, and no server reads them. Use `ravel-cli cluster status`. |
 
 An `ok` or `degraded` section also carries `read_unix_ns`, the time of the read
 its content comes from, and `age_ns`, the age of that read when the answer was
@@ -1172,21 +1175,24 @@ optional field that has no value is left out.
 
 `schema` is 2. Schema 1 had no `version`, `mode`, `advertised_address` or
 `info_rejected` in a worker row, no `started_unix_ns` in a query worker's row,
-no `advertised_address` in `responder`, no `drained` maintain worker and no
-reason `cycle_panicked`.
+no `advertised_address` in `responder`, no `drained` maintain worker, no
+`gateways` section and neither of the reasons `cycle_panicked` and
+`admin_role_only`.
 
 | Section | Answered by | Content |
 | --- | --- | --- |
 | `responder` | every process | `id` (the maintain worker id, which every process has), `query_worker_id` with `--distributed-query`, `mode`, `version`, `advertised_address` with `--advertise-address`, `started_unix_ns`, `uptime_ns` |
 | `maintain_workers` | a process that runs the maintenance loop | `key_source`, `hint`, `liveness_window_ns`, `workers`, `rejects` |
 | `query_workers` | a process with `--distributed-query` | `liveness_window_ns`, `workers`, `rejects` |
+| `gateways` | no process; `ravel-cli cluster status` only | `liveness_window_ns`, `workers`, `rejects` |
 | `ownership` | a process that runs the maintenance loop | `scope`, `members`, `cycle`, `complete`, `tenants_left_out`, `pairs_left_out`, `workers`, `largest_over_mean`, `tenant` |
 | `claims` | a process that runs the maintenance loop | `claims`, `truncated`, `not_fetched`, `list_incomplete` |
 
 ### Worker records
 
-Each row of `workers` in the two registry sections has an `id`, a `state` and
-`verified`, which says whether the record's MAC was checked and is good:
+Each row of `workers` in `maintain_workers` and `query_workers` has an `id`, a
+`state` and `verified`, which says whether the record's MAC was checked and is
+good:
 
 - `live`: verified, and the heartbeat is inside the liveness window. The
   answering process is always in its own list, and its own row is not read
@@ -1244,6 +1250,39 @@ says what that means for this key source. With `ephemeral`, this process signs
 with a key made at start, admits no other process, and compacts every unit
 itself. With `file`, the other process has a different key file or none, and
 both sides maintain the same units.
+
+### Gateway records
+
+`ravel-cli cluster status --json` prints an answer of this shape in which the
+`gateways` section has content. `workers` has one row for each accepted record
+under `sys/gateway/workers/`. A process that serves ingest and runs no
+maintenance loop writes one: `--mode gateway`, and `--mode all` with
+`--disable-maintenance`. A process that runs the maintenance loop writes none.
+No gateway process is in a live set, so none owns a unit.
+
+| Field | Gateway process |
+| --- | --- |
+| `id` | The process id, which is `responder.id` in the process's own answer. |
+| `state` | `live`, `drained` or `stale`, under the rules for worker records. |
+| `verified` | Whether the record's MAC was checked with the deployment key and is good. |
+| `started_unix_ns` | The process start, from the information block. |
+| `heartbeat_unix_ns` | The time of the last heartbeat. Left out for a `drained` row and a record that was not fetched. |
+| `last_modified_unix_ns` | The key's modification time, for a record that was not fetched. |
+| `age_ns` | The age of the heartbeat, or of the modification time. Left out for a `drained` row. |
+| `version` | The release the process runs, from the information block. |
+| `mode` | `gateway` or `all`, from the information block. |
+| `advertised_address` | The process's `--advertise-address`, from the information block. Left out when the flag is not set. |
+| `info_rejected` | `true` when the record has an information block that the reader rejected: it does not decode, it has another `info_version`, or a value is over its size limit. Left out in every other case. |
+
+The information block has no MAC of its own here: the record's MAC covers it.
+When the block does not decode or has another `info_version`, the reader may be
+unable to check that MAC, and the row is then unverified even with the right
+key. Any holder of the gateway storage role can write such a record, so read an
+unverified row as a claim.
+
+`rejects` lists the records that gave no row, as for the workers. With the
+deployment key, a record whose MAC is wrong is `bad_mac` and one without a MAC
+is `missing_mac`.
 
 ### Ownership and tenant rows
 
@@ -1351,6 +1390,10 @@ server still runs an earlier release, whose record has no information block:
   "query_workers": {
     "status": "unavailable",
     "reason": "not_distributed_query"
+  },
+  "gateways": {
+    "status": "unavailable",
+    "reason": "admin_role_only"
   },
   "ownership": {
     "status": "ok",

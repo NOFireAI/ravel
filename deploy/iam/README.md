@@ -718,7 +718,8 @@ A process that serves ingest and runs no maintenance loop (`--mode gateway`, and
 `sys/gateway/workers/<process_id>` (ADR-5812 decision 4): at start, every 60 s,
 and once more with a drained stamp on a planned stop. The maintaining process
 that owns the unit named by the prefix deletes a record once its last write is
-more than 6 minutes old. No process reads the record yet.
+more than 6 minutes old. `ravel-cli cluster status` reads the records under the
+Admin role and lists them in its `gateways` section. No server reads them.
 
 The templates carry the grants. An operator with hand-written policies adds these
 three before the gateways are upgraded to a release that writes the record:

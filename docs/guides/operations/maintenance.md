@@ -85,18 +85,20 @@ owns a `(tenant, signal, shard)` unit:
   fields, and [the admin listener](deployment.md#the-admin-listener) says
   where to bind the address.
 - **Read the bucket.** `ravel-cli cluster status` needs no running server. It
-  reads the maintain worker records, the query worker records and the
-  compaction claims, and it writes and deletes nothing. It needs LIST and GET
-  on `sys/maintain/workers/`, `sys/query/workers/` and
-  `sys/maintain/claims/compaction/`. With `--tenant <id>` it also reads
-  `sys/tenancy` and that tenant's provisioning records, and lists the tenant's
-  prefix when it finds no record. The Admin storage role allows all of these.
+  reads the maintain worker records, the query worker records, the gateway
+  process records and the compaction claims, and it writes and deletes nothing.
+  It needs LIST and GET on `sys/maintain/workers/`, `sys/query/workers/`,
+  `sys/gateway/workers/` and `sys/maintain/claims/compaction/`. With
+  `--tenant <id>` it also reads `sys/tenancy` and that tenant's provisioning
+  records, and lists the tenant's prefix when it finds no record. The Admin
+  storage role allows all of these.
   With `--tenant <id>` it prints the tenant's hash and the owner of each unit
   of a signal whose shard count the bucket records; a signal without a
   recorded shard count is reported as not enumerated. Without `--tenant` it
   reports no ownership. A record is verified only when you pass the key file
-  that verifies it, `--maintain-key-file` for maintain workers and
-  `--fragment-key-file` for query workers, and the record is fresh enough to
+  that verifies it, `--maintain-key-file` for maintain workers,
+  `--fragment-key-file` for query workers and the top-level
+  `--tenant-hash-key-file` for gateways, and the record is fresh enough to
   be fetched: a key whose modification time is outside the liveness window is
   not read, so its row stays unverified. It judges liveness against the clock
   of the host it runs on. The owners it prints are computed from the bucket
@@ -113,12 +115,13 @@ owns a `(tenant, signal, shard)` unit:
   maintenance loop. `age_ns` in each `ok` or `degraded` section gives the age;
   an `unavailable` section has none.
 - **Processes that are not listed.** A `gateway` process answers the
-  `responder` section only. It writes its own record under
-  `sys/gateway/workers/`, as an `all` process with `--disable-maintenance` does,
-  but no process and no command shows that record yet. So a `gateway` process
-  appears in no other process's answer and not in the command's output. A
-  `query` process without `--distributed-query` writes no record and is not
-  listed either.
+  `responder` section only, and it appears in no other process's answer. It
+  writes its own record under `sys/gateway/workers/`, as an `all` process with
+  `--disable-maintenance` does, and of the shipped storage roles only Admin can
+  read that. So the `gateways` section of the route is `unavailable` with the
+  reason `admin_role_only` in every mode, and `ravel-cli cluster status` lists
+  these processes. A `query` process without `--distributed-query` writes no
+  record, so neither the route of another process nor the command lists it.
 - **Stopped processes.** A stopped worker is `stale` once its record is older
   than the 3 minute liveness window, and it is listed only until a maintaining
   process deletes its key. A key can be deleted once it is older than 6
@@ -6107,7 +6110,7 @@ list is in [the generated CLI reference](../../reference/ravel-cli-flags.md).
 
 | Command | Does |
 |---|---|
-| `cluster status [--tenant <t>] [--json]` | Reads the maintain worker, query worker and compaction claim records from the bucket and reports them, and with `--tenant` the owner of each of that tenant's units whose shard count the bucket records. Needs no running server. Read-only. See [who maintains a bucket](#who-maintains-a-bucket). |
+| `cluster status [--tenant <t>] [--json]` | Reads the maintain worker, query worker, gateway process and compaction claim records from the bucket and reports them, and with `--tenant` the owner of each of that tenant's units whose shard count the bucket records. Needs no running server. Read-only. See [who maintains a bucket](#who-maintains-a-bucket). |
 | `maintain compact-bucket` | One compaction pass over a single sealed bucket, printing the outcome. `--dry-run` computes the same plan and writes nothing. |
 | `maintain compact-tenant` | Compacts every sealed bucket of one tenant and signal across shards. See [compaction](#compaction). |
 | `maintain sweep --tenant <t> --signal <s> --shard <n> [--dry-run]` | One sweep pass (orphan collection, superseded inputs, unreferenced L1) over a shard. It prints the orphans quarantined, the orphan copies to quarantine that were refused, the quarantined objects reaped, the superseded records and data deleted, the superseded deletes refused, the superseded objects held because HEAD names them or cannot be read, the chain groups a legal hold kept, the unreferenced parts deleted, whether the pass covered the whole shard, and a line when the orphan breaker tripped or was overridden. It also prints the superseded objects held on the pinned-query window, the unnamed-since markers written, reset and retired, and what the orphan-marker reap did. It sweeps on the protection horizon, grace and maximum flush lifetime stored in `sys/gc`, holds a candidate HEAD no longer names until its unnamed-since marker is older than the stored maximum query duration plus HEAD cache TTL plus four times its clock-skew allowance, and refuses when the stored horizon does not cover its clock-skew allowance or is below its maximum compaction lifetime plus four times that allowance. `--dry-run` reports the eligible set and deletes nothing, and writes no marker. |
