@@ -184,3 +184,16 @@ surface.
   OTLP's contiguous shape are lossless by construction in the storage
   direction and zero-padded only at the protocol-output boundary if a
   future OTLP-shaped read surface ever needs them.
+
+## Amendment (2027-01-01): the stored bucket index is the Prometheus index (issue #5961)
+
+<!-- amendment-applies: none reason="the Context compares the OTLP and Prometheus shapes and names no index convention; this adds the missing one and retires no earlier text" -->
+
+The Context compares the shapes of the two protocols and not their indexes,
+which differ by one. OTLP bucket `i` covers `(base^i, base^(i+1)]`, and
+Prometheus bucket `i` covers `(base^(i-1), base^i]`. Ravel stores the Prometheus
+index, so OTLP ingest adds 1 to each offset. docs/segment-format.md has the
+definition.
+
+Releases up to v0.42.0 stored the OTLP offset unchanged. Those points are not
+corrected: a segment does not record which protocol a point came from.

@@ -1503,16 +1503,20 @@ pub fn zero_threshold_is_admissible(zero_threshold: f64) -> bool {
 /// OTLP bucket `i` covers `(base^i, base^(i+1)]`. A stored bucket `i` covers
 /// `(base^(i-1), base^i]`, the Prometheus index that Remote Write also sends
 /// (docs/segment-format.md), so the OTLP offset is one below the stored one on
-/// both sides.
+/// both sides. A run whose last stored index does not fit an `i32` is rejected,
+/// because a reader would fold its last buckets into one.
 fn buckets_to_spans(buckets: Option<&Buckets>) -> Result<Vec<HistogramSpan>, Rejection> {
     match buckets {
-        Some(b) if !b.bucket_counts.is_empty() => Ok(vec![HistogramSpan {
-            offset: b
-                .offset
-                .checked_add(1)
-                .ok_or(Rejection::NativeHistogramOffsetOverflow { offset: b.offset })?,
-            length: b.bucket_counts.len() as u32,
-        }]),
+        Some(b) if !b.bucket_counts.is_empty() => {
+            let last = i64::from(b.offset) + b.bucket_counts.len() as i64;
+            if last > i64::from(i32::MAX) {
+                return Err(Rejection::NativeHistogramOffsetOverflow { offset: b.offset });
+            }
+            Ok(vec![HistogramSpan {
+                offset: b.offset + 1,
+                length: b.bucket_counts.len() as u32,
+            }])
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -4365,8 +4369,9 @@ mod tests {
         );
     }
 
-    /// The stored offset is one above the OTLP one, so `i32::MAX` has none. An
-    /// offset on a side without buckets names nothing and is not read.
+    /// The stored index is one above the OTLP one, and the last bucket of a run
+    /// needs one that fits an `i32`. An offset on a side without buckets names
+    /// nothing and is not read.
     #[test]
     fn exponential_histogram_offset_without_a_stored_index_rejected() {
         let side = |offset, bucket_counts: &[u64]| {
@@ -4396,15 +4401,17 @@ mod tests {
                 1_000,
             )
         };
-        for out in [
-            run(side(i32::MAX, &[1]), None),
-            run(None, side(i32::MAX, &[1])),
-        ] {
-            assert!(out.histogram_points.is_empty());
-            assert_eq!(
-                out.rejected,
-                vec![Rejection::NativeHistogramOffsetOverflow { offset: i32::MAX }]
-            );
+        for (offset, counts) in [(i32::MAX, &[1][..]), (i32::MAX - 1, &[1, 0][..])] {
+            for out in [
+                run(side(offset, counts), None),
+                run(None, side(offset, counts)),
+            ] {
+                assert!(out.histogram_points.is_empty());
+                assert_eq!(
+                    out.rejected,
+                    vec![Rejection::NativeHistogramOffsetOverflow { offset }]
+                );
+            }
         }
 
         let out = run(side(i32::MAX - 1, &[1]), side(i32::MAX, &[]));
