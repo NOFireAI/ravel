@@ -2402,7 +2402,7 @@ jobs:
         # scripts/gates.sh's run_feature_lanes: the binaries its mcp lane
         # lists, whole, and the lib tests whole.
       - name: Test ravel-server --features mcp (feature-gated binaries)
-        run: cargo test --locked --profile ci -p ravel-server --features mcp --test mcp_e2e --test trace_by_id --test mcp_conformance --test mcp_escape_routes --test mcp_audit --test mcp_adversarial_isolation --test mcp_adversarial_replay --test mcp_adversarial_hostile --test mcp_adversarial_precision --test mcp_adversarial_paging
+        run: cargo test --locked --profile ci -p ravel-server --features mcp --test mcp_e2e --test trace_by_id --test analytics_annotations --test mcp_conformance --test mcp_escape_routes --test mcp_audit --test mcp_adversarial_isolation --test mcp_adversarial_replay --test mcp_adversarial_hostile --test mcp_adversarial_precision --test mcp_adversarial_paging
       - name: Test ravel-server --features mcp (lib tests)
         run: cargo test --locked --profile ci -p ravel-server --features mcp --lib
         # The Ravel Agents MCP tools compile only with both features.
