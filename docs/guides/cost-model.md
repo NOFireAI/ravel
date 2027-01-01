@@ -228,6 +228,7 @@ them; storage is your compressed GiB x $0.023 a month at the same profile.
 | Tenants that send data and are maintained | M | 1 |
 | Tenant prefixes in the bucket, served or not | T | 1 |
 | Signals each tenant sends | G | 2 |
+| LISTs for one recent hour of one shard: 3 for metrics, 3 for spans, 4 for logs, added up over the signals sent | L | 7 |
 | Shards per tenant and signal | S | 4 |
 | Server processes | P | 1 |
 | Flush interval, seconds: the idle clock | F | 40 |
@@ -242,10 +243,10 @@ the worker record every 60 seconds.
 | Work | Per day | 30 days | What the count rests on |
 |---|---|---:|---|
 | Ingest | `2 x M x G x S x P x 86,400 / F x p` | $5.18 | two PUTs per object measured; objects per day modeled |
-| Admission reconcile | `8,640 x M x G x P x 2p` | $5.18 | one cycle measured |
-| Worker record | `1,440 x P x 2p` | $0.43 | one cycle measured |
+| Admission reconcile | `8,640 x M x G x P x (2p + (P - 1) x g)` | $5.18 | one cycle measured at P = 1 |
+| Worker record | `1,440 x P x (2p + (P - 1) x g)` | $0.43 | one cycle measured at P = 1 |
 | Maintenance, fixed part | `288 x ((1 + M x (3S + 2)) x p + (T + M x (3S + 10)) x g)` | $0.73 | one pass measured at M = 1, S = 4 |
-| Maintenance, listings of recent hours | `288 x (1 + M x (26 + 21S)) x p`, and up to 24 LISTs more a pass | $4.80 to $5.83 | read from the code |
+| Maintenance, listings of recent hours | `288 x (1 + M x (26 + 3 x S x L)) x p` for three recent hours, and up to `3 x M x G x S` LISTs more a pass | $4.80 to $5.83 | read from the code |
 | Fold with nothing to fold | `288 x (3 x (p + (T + 4M) x g) + M x p)` | $0.22 | one tick measured at M = 1 |
 | Store probe and compatibility refresh | `4,320 x P x g` | $0.05 | read from the code |
 | Queries, before they read data | `Q x ((S + 1) x p + 2.375 x g)` | $0.78 | measured at S = 4 |
@@ -256,8 +257,11 @@ How to read it:
 - **It is an upper estimate of these rows.** Each loop waits a little longer
   than its interval, so it runs up to about 5 percent less often. The listings
   row predicts 2 to 8 percent more than the measured runs counted.
-- **Only M = 1 and S = 4 were measured.** How a background row grows with
-  tenants and shards is read from the code. No run has counted another shape.
+- **Only M = 1, S = 4 and P = 1 were measured**, with logs and metrics. How a
+  background row grows with tenants, signals, shards and processes is read
+  from the code. No run has counted another shape. The maintenance and fold
+  rows are for one process, and what more processes add to them is not in the
+  table.
 - **It is not a total.** Work that grows with the data is left out because no
   run on real S3 has measured it: compaction, folds of sealed hours, deletes,
   scrubbing and the bytes that queries read. Two parts of it, modeled from the
@@ -276,6 +280,9 @@ To scale it, change one input at a time:
   seconds, flushes on the 2 s <!-- pin: server:--max-flush-delay --> clock: F = 2 makes ingest 20 times as much. A
   buffer that reaches `target_bytes` sooner follows its byte rate instead
   ([The size trigger](#the-size-trigger)).
+- **One more signal**, spans, makes G = 3 and L = 10. Ingest and admission
+  reconcile go from $5.18 to $7.78 each, and the listings of recent hours from
+  $4.80 to $6.35 before their upper end.
 - **More tenants** multiply the rows that have M. T counts each prefix in the
   bucket, so a deleted tenant whose prefix remains still costs GETs.
 
