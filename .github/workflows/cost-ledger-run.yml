@@ -10,6 +10,14 @@ name: cost-ledger-run
 # job skips it, green, when they are absent. A pull request that touches the
 # script runs `local` and is given no secret.
 #
+# A dispatch also chooses the mode. `short` ends within minutes. `sealed-hour`
+# waits until the hour it wrote is merged and folded: the script then takes 1 h 40
+# min to 2 h 50 min, predicted, holds a runner for that time, and on `s3` sends
+# requests for $0.05 to $0.09 and leaves under 2 GiB in the bucket. The merges and
+# the queries read the objects back, and a hosted runner pays the internet rate for
+# that, which no ledger prices: it can cost more than the requests.
+# A pull request runs `short` only.
+#
 # An `s3` run is priced twice: with the reference profile, and with the file of
 # scripts/bench/cost-profiles/ that has the name of the bucket's region, when
 # there is one.
@@ -31,6 +39,11 @@ on:
         type: choice
         options: [local, s3]
         default: local
+      mode:
+        description: "short, or sealed-hour: wait for the merge and the fold of the hour (up to 3 hours)"
+        type: choice
+        options: [short, sealed-hour]
+        default: short
       bill_of_run:
         description: "Do no run: join the bill of this earlier s3 run (its Actions run id)"
         type: string
@@ -56,17 +69,21 @@ permissions:
 
 jobs:
   run:
-    name: run (${{ inputs.store || 'local' }})
+    name: run (${{ inputs.store || 'local' }}, ${{ inputs.mode || 'short' }})
     if: ${{ !inputs.bill_of_run }}
     runs-on: ubuntu-latest
     # Predicted, not measured in CI: a cold release build of ravel-server and
     # ravel-cli is nearly all of it. Outside CI, on 8 CPUs, the script took 54 s
     # with debug binaries against a local RustFS that was already qualified. Set a
-    # real p90 from the first green runs.
+    # real p90 from the first green runs. A sealed-hour run adds up to 170 minutes
+    # to the 40.
     # budget: p90 40 min on 2026-12-29
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.mode == 'sealed-hour' && 240 || 60 }}
     env:
       STORE: ${{ inputs.store || 'local' }}
+      COST_LEDGER_MODE: ${{ inputs.mode || 'short' }}
+      # Each mode has an artifact name of its own; the bill job knows both.
+      ARTIFACT: ${{ inputs.mode == 'sealed-hour' && 'cost-ledger-sealed-hour' || 'cost-ledger-run' }}-${{ inputs.store || 'local' }}
       OUT: ${{ github.workspace }}/cost-ledger-run
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -166,7 +183,7 @@ jobs:
       - name: Show the judged table, the economics and the ledger
         if: ${{ always() && steps.store.outputs.run == 'true' }}
         run: |
-          for file in judged.md economics.md ledger.md; do
+          for file in judged.md economics.md ledger.md ledger-sealed.md; do
             if [ -f "$OUT/$file" ]; then cat "$OUT/$file" >> "$GITHUB_STEP_SUMMARY"; fi
           done
       - name: Stop RustFS
@@ -177,7 +194,7 @@ jobs:
         if: ${{ always() && steps.store.outputs.run == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cost-ledger-run-${{ env.STORE }}
+          name: ${{ env.ARTIFACT }}
           path: cost-ledger-run/
           if-no-files-found: warn
           retention-days: 90
@@ -231,7 +248,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "$OF_RUN" --repo "$GITHUB_REPOSITORY" --name cost-ledger-run-s3 --dir "$OUT"
+          # A run has the artifact of its own mode only.
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$OF_RUN/artifacts" --paginate --jq '.artifacts[].name')
+          name=cost-ledger-run-s3
+          if grep -qxF cost-ledger-sealed-hour-s3 <<< "$names"; then name=cost-ledger-sealed-hour-s3; fi
+          gh run download "$OF_RUN" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$OUT"
           cat "$OUT/run.txt"
       - name: Download the billing export
         env:
