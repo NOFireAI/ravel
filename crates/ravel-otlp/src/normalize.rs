@@ -1438,8 +1438,8 @@ fn build_histogram_value(
         });
     }
 
-    let positive_spans = buckets_to_spans(dp.positive.as_ref());
-    let negative_spans = buckets_to_spans(dp.negative.as_ref());
+    let positive_spans = buckets_to_spans(dp.positive.as_ref())?;
+    let negative_spans = buckets_to_spans(dp.negative.as_ref())?;
     let positive = dp
         .positive
         .as_ref()
@@ -1499,13 +1499,21 @@ pub fn zero_threshold_is_admissible(zero_threshold: f64) -> bool {
 /// absent or empty `Buckets` message means no populated buckets on that
 /// side, encoded as zero spans (never a zero-length span, which the segment
 /// writer rejects).
-fn buckets_to_spans(buckets: Option<&Buckets>) -> Vec<HistogramSpan> {
+///
+/// OTLP bucket `i` covers `(base^i, base^(i+1)]`. A stored bucket `i` covers
+/// `(base^(i-1), base^i]`, the Prometheus index that Remote Write also sends
+/// (docs/segment-format.md), so the OTLP offset is one below the stored one on
+/// both sides.
+fn buckets_to_spans(buckets: Option<&Buckets>) -> Result<Vec<HistogramSpan>, Rejection> {
     match buckets {
-        Some(b) if !b.bucket_counts.is_empty() => vec![HistogramSpan {
-            offset: b.offset,
+        Some(b) if !b.bucket_counts.is_empty() => Ok(vec![HistogramSpan {
+            offset: b
+                .offset
+                .checked_add(1)
+                .ok_or(Rejection::NativeHistogramOffsetOverflow { offset: b.offset })?,
             length: b.bucket_counts.len() as u32,
-        }],
-        _ => Vec::new(),
+        }]),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -4175,14 +4183,14 @@ mod tests {
         assert_eq!(
             sample.value.positive_spans,
             vec![HistogramSpan {
-                offset: 2,
+                offset: 3,
                 length: 3
             }]
         );
         assert_eq!(
             sample.value.negative_spans,
             vec![HistogramSpan {
-                offset: -1,
+                offset: 0,
                 length: 1
             }]
         );
@@ -4355,6 +4363,61 @@ mod tests {
             out.rejected,
             vec![Rejection::NativeHistogramScaleUnsupported { scale: -54 }]
         );
+    }
+
+    /// The stored offset is one above the OTLP one, so `i32::MAX` has none. An
+    /// offset on a side without buckets names nothing and is not read.
+    #[test]
+    fn exponential_histogram_offset_without_a_stored_index_rejected() {
+        let side = |offset, bucket_counts: &[u64]| {
+            Some(Buckets {
+                offset,
+                bucket_counts: bucket_counts.to_vec(),
+            })
+        };
+        let run = |positive, negative| {
+            let dp = ExponentialHistogramDataPoint {
+                time_unix_nano: 1_000,
+                count: 1,
+                positive,
+                negative,
+                ..Default::default()
+            };
+            let metric = exponential_histogram_metric(
+                "latency_exp",
+                vec![dp],
+                AggregationTemporality::Cumulative,
+            );
+            normalize_metrics(
+                &tenant(),
+                request(vec![resource_metrics(vec![], vec![metric])]),
+                &IngestLimits::default(),
+                &TenantRules::none(),
+                1_000,
+            )
+        };
+        for out in [
+            run(side(i32::MAX, &[1]), None),
+            run(None, side(i32::MAX, &[1])),
+        ] {
+            assert!(out.histogram_points.is_empty());
+            assert_eq!(
+                out.rejected,
+                vec![Rejection::NativeHistogramOffsetOverflow { offset: i32::MAX }]
+            );
+        }
+
+        let out = run(side(i32::MAX - 1, &[1]), side(i32::MAX, &[]));
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        let value = &out.histogram_points[0].sample.value;
+        assert_eq!(
+            value.positive_spans,
+            vec![HistogramSpan {
+                offset: i32::MAX,
+                length: 1
+            }]
+        );
+        assert!(value.negative_spans.is_empty());
     }
 
     #[test]
@@ -7614,7 +7677,7 @@ mod tests {
                 sum: Some(7.5),
                 custom_values: None,
                 positive_spans: vec![HistogramSpan {
-                    offset: 3,
+                    offset: 4,
                     length: 2,
                 }],
                 negative_spans: vec![],
