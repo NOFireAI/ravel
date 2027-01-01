@@ -244,8 +244,8 @@ directory:
     <the output of `nproc`>
 
 `bin/agent-cli task` classifies that report as `below-floor`, which the
-orchestrator redispatches to a larger host instead of reading it as a
-failure. The reason for the floor: a cold merge-tier gate (`scripts/gates.sh
+orchestrator redispatches as-is instead of reading it as a failure: the
+host had the room when it claimed the task. The reason for the floor: a cold merge-tier gate (`scripts/gates.sh
 -p`, the executor's gate before ADR-4034) writes 54 to 70 GB of target
 when its closure runs no feature lane, and from about 93 GB to more than
 188 GB when it reaches the sql, flight-sql, esql and ravel-bench lanes

@@ -171,7 +171,7 @@ the first ledger entry.
    Both records matter, which is why the command runs both. The intent
    script writes COMMENTS, which close out the dangling-intent check;
    `epic-orchestrator.sh record` writes the `- #<ticket> task=<uuid>
-   dispatched tier=<t> floor=<n>` line into the issue BODY and reads it back to prove it
+   dispatched tier=<t> floor=<n> mem_floor=<m>` line into the issue BODY and reads it back to prove it
    arrived (exit 70 if not: `gh` exits 0 on an edit another session
    overwrote), and indexes it locally. `bin/agent-cli epic <epic>` reads
    the body and nothing else, so a task recorded only in comments is
