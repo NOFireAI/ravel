@@ -2567,23 +2567,26 @@ object written before keeps its own field list, and
 ### Declared log body paths
 
 A tenant can declare a field inside a JSON log body, with a type and a SQL
-column name. The ingest log flush then copies the field into a typed column of
-each log object it writes. **No query reads the column yet**, so today a
-declaration costs ingest work and storage and speeds up nothing.
+column name. The `logs` table then has a column of that name and type, in SQL,
+ES|QL, Flight SQL and the MCP tools, and a query reads the field without a
+regular expression over the body.
 
-Two switches must both be on:
+There are two steps:
 
-1. Declare the path, with the command below.
+1. Declare the path, with the command below. A query can name the column
+   within about 60 seconds.
 2. Activate `rlog` at version 6
-   ([rolling a format bump](maintenance.md#rolling-a-format-bump)). Until then a
-   declaration is stored and nothing is extracted. Read what the activation
-   means for a rollback first: an earlier release cannot read an RLOG 6 object.
+   ([rolling a format bump](maintenance.md#rolling-a-format-bump)). The ingest
+   log flush then copies the field into a typed column of each log object it
+   writes, which makes the query cheaper. Until then nothing is extracted, and
+   a query reads the field from the body text. Read what the activation means for
+   a rollback first: an earlier release cannot read an RLOG 6 object.
 
 ```sh
 ravel-cli body-path declare --tenant <tenant> --key user --key id \
   --type i64 --name user_id --readers-rolled-out
 ravel-cli body-path declare --tenant <tenant> --path-json '["http.route"]' \
-  --type str --name route --readers-rolled-out
+  --type str --name http.route --readers-rolled-out
 ravel-cli body-path list --tenant <tenant>
 ravel-cli body-path remove --tenant <tenant> --name user_id
 ```
@@ -2595,8 +2598,17 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
   bytes token.
 - `--name` is the SQL column name. It is refused when it is empty, a fixed logs
   column, the name of another body path or of a typed attribute column in the
-  tenant's record, or starts with `__ravel_`. The command cannot see attribute
-  columns declared with server flags, so check those yourself.
+  tenant's record, or starts with `__ravel_`.
+- **Do not use the name `message` or `@timestamp` if you query with ES|QL.** The
+  command accepts both, and SQL has the column. In ES|QL, `message` is always the
+  whole log body and `@timestamp` the record's time. For a body key `message`,
+  choose another name, such as `body_message`.
+- **The command cannot see attribute columns declared with server flags.** When
+  a `--typed-attr-column` or `--typed-attr-column-tenant` flag declares an
+  attribute under the name of a body path, the body path has the name and the
+  attribute has no column for that tenant. `attrs['<name>']` still reads the
+  attribute. Each server process logs a warning with both, once per tenant and
+  name.
 - One path has one type. To change it, remove the path and declare it again.
 - A tenant declares at most 64 paths. A path has at most 32 keys, and its keys
   are limited in total: each key counts its bytes, plus a colon and the digits
@@ -2632,7 +2644,8 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
   the parts it re-encodes, and only when the run prints `count_index_build: on`;
   the uncompacted objects that the same run migrates are written at version 5. Do
   not run the others over objects whose columns you want to keep.
-- To index a `str` path for equality, add its reserved name to the tenant's
+- To index a `str` path, so that an equality on it drops the blocks without the
+  value, add its reserved name to the tenant's
   [indexed fields](#indexed-fields): `__ravel_body:` followed by each key's
   length in bytes, a colon and the key, so `["http.route"]` is
   `__ravel_body:10:http.route`. A flag value replaces the shipped default list,
@@ -2640,11 +2653,62 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
   splits its value on commas, so a path key that contains a comma can be listed
   only with `--indexed-field`. A log attribute stored under that same name
   gets an index of its own.
+
+**Querying a body path.** The column comes after the typed attribute columns, in
+declaration order. [The query guide](../query.md#log-body-path-columns) has an
+example.
+
+- Write a name with a dot or an upper case letter in double quotes:
+  `"http.route"`.
+- A row reads `NULL` when its body is not one JSON object, when the path is not
+  in it, or when the value has another JSON type than the declaration. Nothing
+  is cast.
+- **The answer does not depend on when the path was declared.** An object
+  written before the declaration has no column for it, so the query reads the
+  value from the body text of each row. That is the same answer at a higher
+  cost: the scan reads and parses the bodies.
+- **See that cost** in `stats.pruning` of the SQL response.
+  `bodyPathFallbackObjects`, `bodyPathFallbackRows` and
+  `bodyPathFallbackBodyBytes` count the objects, the rows and the body bytes
+  read that way. All three are 0 when each object the query scanned has the
+  columns. `maintain migrate --body-paths` gives stored objects the columns.
+- **A predicate on the column drops blocks only in an object that has the
+  column.** There, a comparison, `BETWEEN` or `IN` on an `i64` column uses the
+  skip index, and an equality on a `str` column uses the index of an indexed
+  path. An equality on a `bool` column drops nothing. An object without the column
+  keeps every block, and no object is dropped as a whole, so keep a time range on
+  the query.
+- **`SELECT *` with `ORDER BY ... LIMIT` reads all its columns in one pass** for a
+  tenant with a declared path, because it selects the body columns. Name the
+  columns you need on a wide statement.
+- A server reads the declaration as it reads the
+  [typed attribute columns](#typed-attribute-columns), in the same request and
+  with the same staleness. A change takes effect within 60 seconds, and until
+  then a SQL query on a new column can fail with an unknown-column error, and an
+  ES|QL query reads the attribute of that name, which is usually null. When the
+  record cannot be read, or its stored list is not valid, the server uses the
+  last declaration it resolved, or its own flags when it has resolved none, and
+  counts `ravel_typed_attr_columns_stale_fallback_total`.
 - `ravel_ingest_body_json_parse_failures_total` counts the log records whose
   body starts with `{` and is not one valid JSON object, or nests more than 128
   deep. Their columns are null.
 - Each declared path uses one of an object's 1,000 dynamic columns, before any
   attribute does.
+
+**Upgrading when a path is already declared.** Release 0.42.0 accepted the
+declaration and had no column for it. An upgrade turns the columns on, with no
+other step:
+
+- `SELECT *` and `ravel_search_logs` return the new columns.
+- A statement that used a flag-declared attribute of the same name reads the body
+  path, which can have another type. An ES|QL field of that name reads the body
+  path and not the attribute.
+- An open MCP logs cursor expires. Start the search again.
+- While replicas of both releases serve queries, a query on a body column works
+  only on an upgraded one. A Flight SQL statement of such a tenant can fail with
+  `invalid_argument` ("malformed flight ticket") when an earlier replica redeems
+  the ticket of an upgraded one, whether or not it reads `logs`. Run it again when
+  every replica is upgraded.
 
 `declare` and `remove` swap the record with a compare-and-set against the
 version they read. A refused declaration, or a record another command changed in

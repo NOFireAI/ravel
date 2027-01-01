@@ -14,13 +14,14 @@ use ravel_catalog::{
 };
 use ravel_cli::body_path::{declare_to, list_to, remove_to};
 use ravel_cli::typed_attr_column::{self, KeyIndexSpec};
+use ravel_logseg::body_path::BodyPathType;
 use ravel_object_store::gcs::fake::FakeGcs;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_proto::sys::v1::TenantConfigRecord;
 use ravel_server::declared_columns::TenantConfigDeclaredColumns;
 use ravel_server::typed_attr_config::TypedAttrColumnConfig;
-use ravel_sql::DeclaredColumnSource;
+use ravel_sql::{DeclaredColumn, DeclaredColumnSource, DeclaredType};
 use ravel_types::TenantId;
 
 const TENANT: &str = "acme";
@@ -153,9 +154,14 @@ async fn body_path_declaration_round_trips_through_the_cli() {
     let served = server
         .declared_columns(TenantId::new(TENANT).hash(), 1)
         .await;
+    let path = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        served.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),
-        ["svc"]
+        served,
+        [
+            DeclaredColumn::new("svc", DeclaredType::Str),
+            DeclaredColumn::from_body_path("user_id", path(&["user", "id"]), BodyPathType::I64),
+            DeclaredColumn::from_body_path("dotted", path(&["user.id"]), BodyPathType::Str),
+        ]
     );
 
     let listed = run_ok(&fake, &["body-path", "list", "--tenant", TENANT]).await;

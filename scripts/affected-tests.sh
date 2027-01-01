@@ -148,7 +148,7 @@ case "$affected" in
     run_tests -p ravel-server --features agents --lib || agents_lib_rc=$?
     [ "$agents_rc" -ne 0 ] || agents_rc=$agents_lib_rc
     run_tests -p ravel-catalog --test sys_proto_format_version_classification || classification_rc=$?
-    run_tests -p ravel-server --features mcp --test mcp_e2e --test trace_by_id --test analytics_annotations --test mcp_conformance --test mcp_escape_routes --test mcp_audit --test mcp_adversarial_isolation --test mcp_adversarial_replay --test mcp_adversarial_hostile --test mcp_adversarial_precision --test mcp_adversarial_paging || mcp_rc=$?
+    run_tests -p ravel-server --features mcp --test mcp_e2e --test trace_by_id --test analytics_annotations --test mcp_conformance --test mcp_escape_routes --test mcp_audit --test mcp_adversarial_isolation --test mcp_adversarial_replay --test mcp_adversarial_hostile --test mcp_adversarial_precision --test mcp_adversarial_paging --test body_path_columns_e2e || mcp_rc=$?
     mcp_lib_rc=0
     run_tests -p ravel-server --features mcp --lib || mcp_lib_rc=$?
     [ "$mcp_rc" -ne 0 ] || mcp_rc=$mcp_lib_rc

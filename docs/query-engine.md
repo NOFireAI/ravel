@@ -8178,7 +8178,9 @@ change it. The declaration itself comes from two places: the process flags
 `TenantConfig.typed_attr_columns` override (written by `ravel-cli
 typed-attr-column set`), which replaces the flag-derived list for that tenant
 when present -- including when present and empty, which means "declares
-nothing". A query process reads that override cache-aside on a 60s staleness
+nothing". The record's log body paths add columns after either list (see
+[declared body columns](#declared-body-columns-adr-5699)). A query process
+reads that record cache-aside on a 60s staleness
 horizon and never fails a query on an unreadable config object; it serves the
 last resolved declaration instead and counts
 `ravel_typed_attr_columns_stale_fallback_total`. See
@@ -8209,10 +8211,21 @@ comparisons and aggregates, which the map cannot express at all.
 
 A column of the declared list can read a path inside the JSON body instead of an
 attribute. `DeclaredColumn::from_body_path` takes the SQL name, the path and
-the type (`str`, `i64` or `bool`) as three separate facts. The server does not
-build such a column yet: the list it resolves for a tenant holds the tenant's
-attribute declarations only, so this section describes the library and not a
-statement a client can send.
+the type (`str`, `i64` or `bool`) as three separate facts.
+
+**Where the list comes from.** A server builds it from the tenant's config
+record with `ravel_server::declared_columns::tenant_columns`: the attribute
+columns in their order, then the record's body paths in declaration order. The
+body paths apply whether the record has an attribute list of its own, an empty
+one or none. In the last case the attribute columns are the flag-derived ones,
+and one of them with the SQL name of a body path is left out for that tenant
+and logged. Both halves come from one read and one cache entry, under the
+staleness and fallback rules above, and a stored list that the declaration rules
+refuse is handled as an unreadable record. `ravel-cli sql explain` and the SQL
+latency bench call the same function without flag columns, and stop on a refused
+list. Every surface that plans on the server's executor has the columns: SQL,
+ES|QL, Flight SQL and the MCP tools
+(`services/ravel-server/tests/body_path_columns_e2e.rs`).
 
 **One route per object.** A scan decides for each object, by the full
 `(path, type)` pair in its FIELD_DIR:

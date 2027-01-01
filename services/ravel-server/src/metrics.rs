@@ -5733,12 +5733,13 @@ fn render_query_postings_family(out: &mut String, mode: Mode, blocks: (u64, u64,
 /// keeps climbing means the config object is unreadable and the operations
 /// guide pages on it. Process-global atomic read from
 /// [`crate::typed_attr_metrics`], single source, and `signal` is always `logs`:
-/// declared typed attribute columns exist only on the `logs` table.
+/// declared columns, of attributes and of body paths, exist only on the `logs`
+/// table.
 fn render_typed_attr_columns_family(out: &mut String, mode: Mode, stale_fallbacks: u64) {
     write_header(
         out,
         "ravel_typed_attr_columns_stale_fallback_total",
-        "Declared typed attribute column resolutions served from a stale cache entry or a failed TenantConfig read, cumulative (ADR-0090 decision 2).",
+        "Declared logs column resolutions (typed attributes and log body paths) served from a stale cache entry or a failed TenantConfig read, cumulative (ADR-0090 decision 2).",
         "counter",
     );
     write_sample(

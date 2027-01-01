@@ -32,6 +32,8 @@ tracing = { workspace = true }
 # Only the cursor tests name this: a `CommitToken`'s `writer_id` is a `Uuid`,
 # and they build tokens with every field non-default.
 uuid = { workspace = true }
+# Test only, too: the type a declared body column is built with.
+ravel-logseg = { workspace = true }
 proptest = { workspace = true }
 # The redaction test captures the warn event `redacted_internal` logs.
 tracing-subscriber = { workspace = true }

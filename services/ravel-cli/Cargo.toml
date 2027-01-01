@@ -26,7 +26,9 @@ profiling = ["dep:pprof", "tikv-jemallocator/profiling"]
 # physical plan, and with `--analyze` runs it and prints every operator's
 # metrics. Off by default because it runs SQL outside the query-audit trail;
 # a default build carries no SQL engine in the binary and no way to reach it.
-sql-explain = ["dep:ravel-sql", "dep:ravel-server"]
+# ravel-server's `sql` feature holds the mapping from a tenant's config record to
+# its declared `logs` columns, so the plan here has the server's columns.
+sql-explain = ["dep:ravel-sql", "dep:ravel-server", "ravel-server/sql"]
 
 # Test builds only: when RAVEL_GCS_TEST_SKIP_SIGNATURE is set, `--store gcs`
 # sends unsigned requests and looks up no credentials, so this crate's tests
@@ -69,7 +71,8 @@ pprof = { version = "0.15", optional = true, features = ["flamegraph"] }
 # `[workspace.dependencies]`, so named by path exactly as the dev-dependency
 # entry below names it; no new external crate.
 ravel-sql = { path = "../../crates/ravel-sql", version = "0.42.0", optional = true }
-# Use the server's host detection and SQL memory budget resolver for explain.
+# Use the server's host detection, SQL memory budget resolver and declared-column
+# mapping for explain.
 ravel-server = { path = "../ravel-server", version = "0.42.0", optional = true }
 ravel-types = { workspace = true }
 # `ravel-cli agents`: reads go straight to the agent store objects, writes go

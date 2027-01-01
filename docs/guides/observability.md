@@ -1209,11 +1209,13 @@ states the rules behind each figure.
 ### Typed attribute columns (`ravel_typed_attr_columns_stale_fallback_total`)
 
 Labels: `mode`, `signal` (`signal="logs"` only, since typed attribute columns
-exist only on the `logs` table).
+exist only on the `logs` table). The tenant's
+[log body path columns](operations/configuration.md#declared-log-body-paths)
+come from the same record and the same read, so the counter covers them too.
 
 | Metric | Meaning |
 |---|---|
-| `ravel_typed_attr_columns_stale_fallback_total` | Query-time typed attribute column resolutions served from a stale cache entry, a backoff-suppressed read, a failed tenant config read, or a malformed durable declaration, cumulative. |
+| `ravel_typed_attr_columns_stale_fallback_total` | Query-time typed attribute column resolutions served from a stale cache entry, a backoff-suppressed read, a failed tenant config read, or a malformed durable declaration (attribute columns or body paths), cumulative. |
 
 ### Tenancy adoption (`ravel_tenancy_v1_unkeyed_adoptions_total`)
 

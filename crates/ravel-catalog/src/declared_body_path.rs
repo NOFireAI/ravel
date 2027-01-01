@@ -3,8 +3,9 @@
 //! the RLOG FIELD_DIR.
 //!
 //! The log flush of `ravel-ingest` reads the declaration, and looks for the
-//! reserved name in the tenant's indexed-field list. No fold or query reads
-//! either yet.
+//! reserved name in the tenant's indexed-field list. The query path of
+//! `ravel-server` reads the declaration for the columns of `logs`. No fold reads
+//! either.
 
 use std::collections::{HashMap, HashSet};
 

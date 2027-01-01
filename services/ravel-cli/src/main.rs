@@ -553,7 +553,9 @@ enum Command {
     /// 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest
     /// log flush copies them into typed columns of the objects it writes once
     /// `rlog` is active at version 6. Objects already stored get the columns
-    /// from `maintain migrate --body-paths`. No query reads the columns yet.
+    /// from `maintain migrate --body-paths`. Each path is a column of the `logs`
+    /// table under its SQL name; for an object without the column a query reads
+    /// the body text.
     BodyPath {
         #[command(subcommand)]
         command: BodyPathCommand,

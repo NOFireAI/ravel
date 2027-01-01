@@ -1091,6 +1091,7 @@ impl QueryBackend for ServiceBackend {
             name: column.name,
             data_type: column.data_type,
             nullable: column.nullable,
+            body_path: column.body_path,
         };
         Ok(DescribeOutcome {
             table: data.table.to_string(),

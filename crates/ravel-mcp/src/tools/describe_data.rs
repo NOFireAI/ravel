@@ -10,7 +10,9 @@
 //! one only. Its `committed_rows` is summed from commit records, before
 //! duplicate collapse and before pending erasure, so page one reports
 //! `accuracy.exact: false` with [`COMMITTED_ROWS_APPROXIMATION`]; a later
-//! page carries no `table` row and reports `exact: true`.
+//! page carries no `table` row and reports `exact: true`. The `column` row of a
+//! declared log body path has a `body_path` member, the path as an array of
+//! object keys; no other row has it.
 //!
 //! The rows page with a D5 keyset cursor under `order_by: ["kind", "name"]`.
 //! The position is the last served row's kind, as one tag byte, followed by
@@ -457,15 +459,15 @@ fn column_rows(outcome: &DescribeOutcome, after: Option<&str>) -> Vec<Row> {
     columns
         .into_iter()
         .map(|(column, declared)| {
-            row(
-                RowKind::Column.name(),
-                &column.name,
-                json!({
-                    "type": column.data_type,
-                    "nullable": column.nullable,
-                    "declared": declared,
-                }),
-            )
+            let mut value = json!({
+                "type": column.data_type,
+                "nullable": column.nullable,
+                "declared": declared,
+            });
+            if let Some(path) = &column.body_path {
+                value["body_path"] = json!(path);
+            }
+            row(RowKind::Column.name(), &column.name, value)
         })
         .collect()
 }
@@ -588,6 +590,7 @@ mod tests {
                 name: "metric_name".to_string(),
                 data_type: "Utf8".to_string(),
                 nullable: false,
+                body_path: None,
             }],
             declared_columns: Vec::new(),
             declared_column_set: Vec::new(),
@@ -675,12 +678,54 @@ mod tests {
                 name: wide("attr", index),
                 data_type: "Utf8".to_string(),
                 nullable: true,
+                body_path: None,
             })
             .collect();
         logs.indexed_keys = (0..keys).rev().map(|index| wide("key", index)).collect();
         logs.indexed_keys_source = "tenant_key_index".to_string();
         logs.declared_column_set = declared;
         logs
+    }
+
+    /// The `column` row of a body path carries the path, and the row of a fixed
+    /// or an attribute column has the three members it had before body paths.
+    ///
+    /// FLIP: a `body_path` written for every row, null when there is none, adds
+    /// a member to the other two.
+    #[test]
+    fn only_a_body_column_row_carries_a_body_path() {
+        let mut logs = outcome(&[], false, 0);
+        let column = |name: &str, body_path: Option<Vec<String>>| DescribedColumn {
+            name: name.to_string(),
+            data_type: "Int64".to_string(),
+            nullable: true,
+            body_path,
+        };
+        logs.declared_columns = vec![
+            column("status", None),
+            column(
+                "user_id",
+                Some(vec!["user.a".to_string(), "id".to_string()]),
+            ),
+        ];
+        let member = |row: &Row| match &row[2] {
+            Cell::Map(map) => Value::Object(map.clone()),
+            other => panic!("a column row's value is a map, not {other:?}"),
+        };
+        assert_eq!(
+            column_rows(&logs, None)
+                .iter()
+                .map(member)
+                .collect::<Vec<_>>(),
+            [
+                json!({"type": "Utf8", "nullable": false, "declared": false}),
+                json!({"type": "Int64", "nullable": true, "declared": true}),
+                json!({
+                    "type": "Int64", "nullable": true, "declared": true,
+                    "body_path": ["user.a", "id"],
+                }),
+            ]
+        );
     }
 
     /// Every page of the sequence that starts with `one`, page one included,

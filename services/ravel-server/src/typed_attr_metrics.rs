@@ -1,5 +1,6 @@
-//! Process-global stale-fallback counter for declared typed attribute columns
-//! (ADR-0090 decision 2).
+//! Process-global stale-fallback counter for a tenant's declared `logs` columns,
+//! its typed attribute columns (ADR-0090 decision 2) and its body path columns
+//! (ADR-5699), which one read resolves.
 //!
 //! [`crate::declared_columns::TenantConfigDeclaredColumns`] resolves each
 //! tenant's declared `logs` columns cache-aside and never fails a query on an

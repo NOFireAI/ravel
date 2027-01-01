@@ -4028,7 +4028,7 @@ state = "absent"
 [[divergence]]
 id = "attribute-fallback"
 name = "an unmapped field reads an attribute key"
-description = "A field name that is not a native column or a typed attribute column resolves to the log record's attribute of that key, read as a keyword, and reads null where a record lacks it (ADR-2887 D10 rule 4). The release reports an unknown column."
+description = "A field name that is not a native column, a typed attribute column or a log body path column resolves to the log record's attribute of that key, read as a keyword, and reads null where a record lacks it (ADR-2887 D10 rule 4). The release reports an unknown column."
 evidence = "crates/ravel-sql/tests/esql/binder.rs::an_attribute_reads_null_when_absent"
 no_entry = "The release refuses a statement that names an unmapped field, so an example showing the divergence has no release answer to compare Ravel's with."
 

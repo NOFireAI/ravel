@@ -1627,7 +1627,11 @@ body is parsed and the object is the one the flush writes without this feature
   them with one that has it, or the operator runs `ravel-cli maintain migrate
   --body-paths`, which does read it
   ([maintenance guide](guides/operations/maintenance.md#adding-declared-body-paths-to-stored-logs)).
-- **Not yet built.** No query reads these columns.
+- **Who reads the columns.** A `logs` statement that names the declared SQL
+  name ([query-engine.md](query-engine.md#declared-body-columns-adr-5699)). It
+  reads the body text of an object without the column, so the answer does not
+  depend on what the flush extracted. A predicate on the column prunes the blocks
+  of an object that has it, by the skip index and by POSTINGS.
 - **Personal data.** Declaring a body path that holds personal data makes a
   second copy of it. No attribute rule covers the copy: pseudonymization of
   attributes does not change it and an erasure predicate does not match on it.

@@ -127,7 +127,8 @@ server offers over MCP, `ravel_agent_send`, belongs to the
   dialects, and which signals (metrics, logs, traces) the tenant has. Reads
   no data.
 - `ravel_describe_data`: for one signal, the effective schema (fixed and
-  typed attribute columns), which keys are indexed, the metric families with
+  typed attribute columns, and log body path columns with their path), which
+  keys are indexed, the metric families with
   their type and unit, the freshness watermark, the coverage window, and
   the committed row count. That count is summed from commit records, so it
   counts rows before duplicate collapse and before any pending erasure: an
@@ -236,12 +237,13 @@ server offers over MCP, `ravel_agent_send`, belongs to the
 ### Search logs
 
 - `ravel_search_logs`: a typed log search compiled to one SQL `SELECT`
-  over `logs`. It takes predicates on typed attribute columns and the `trace_id`
-  key (`eq`, `ne`, `in`, `exists`), a `has_word` body search, a minimum
+  over `logs`. It takes predicates on typed attribute columns, log body path
+  columns and the `trace_id` key (`eq`, `ne`, `in`, `exists`), a `has_word` body
+  search, a minimum
   severity, and a trace id, and requires `time_range`. A predicate key must
-  be a typed attribute column of the tenant's `logs` table, or `trace_id`
+  be one of those columns in the tenant's `logs` table, or `trace_id`
   when it is an indexed key. Any other key is refused before the search
-  runs, including an indexed key that is not a typed attribute column, with
+  runs, including an indexed key that is not such a column, with
   a next step naming `ravel_describe_data`. Call it with signal `logs`: a
   key the search accepts is a `column` row marked `declared: true`, or
   `trace_id` when it has an `indexed_key` row.
@@ -543,7 +545,7 @@ ceiling applies in this build. You can lower `deadline_ms`, `max_rows`,
 `max_response_bytes`. You cannot raise any of them past its ceiling.
 
 The deadline covers the whole tool call. A `ravel_search_logs` call with
-`predicates` first looks up the typed attribute columns and then runs its
+`predicates` first looks up the columns they may name and then runs its
 search, and the search only gets the time the lookup left. Its
 `budget.actual` counts the search only, and a warning on the page says so.
 
@@ -627,7 +629,7 @@ The server checks a cursor in this order and stops at the first failure:
 | The token was altered in any other way, so its integrity check fails. | `cursor_invalid` |
 | The cursor is sent back for another tenant, to another tool, or with different arguments. | `cursor_invalid` |
 | The cursor's lifetime has passed. | `cursor_expired` |
-| A newer pending erasure, a change to the typed attribute columns, or (for a `ravel_query_sql` walk ordered by a count) a different segment set than page one read. | `cursor_expired` |
+| A newer pending erasure, a change to the typed attribute columns or log body path columns, or (for a `ravel_query_sql` walk ordered by a count) a different segment set than page one read. | `cursor_expired` |
 
 Paging order differs per tool:
 
@@ -674,7 +676,8 @@ Paging order differs per tool:
   Every page reports page one's watermark and snapshot id and resolves at
   page one's instant. The column lookups, the audit record and the cursor
   deadline use the time of the call itself. A newer pending erasure on the
-  same signal, a change to the typed attribute columns, or a column or key
+  same signal, a change to the typed attribute columns or log body path
+  columns, or a column or key
   at the cursor's position that is no longer listed expires the cursor
   with `cursor_expired`.
 

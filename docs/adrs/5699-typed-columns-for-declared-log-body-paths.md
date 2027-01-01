@@ -3,8 +3,9 @@
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
 decision 9, the function of decision 3, the RLOG 6 object of decision 5,
 extraction at ingest flush, decision 7 with the backfill in every rewrite and
-the operator job, and the columns of decision 6 with block pruning in the SQL
-engine library, which no server exposes yet; not their statistics or key index).
+the operator job, and the columns of decision 6 with block pruning, on every
+query surface of the server and in the operator tools; not their statistics or
+key index).
 Epic #5699.
 The number is the epic issue number. It bumps the RLOG trailer to version 6
 (class A, family `rlog`) and adds a version-stamped member to the tenant
@@ -193,7 +194,8 @@ flowchart LR
 
 6. **The answer does not depend on when the path was declared.** A
    declared body column is exposed as a named SQL and ES|QL column
-   through the existing declared-column overlay. For an object whose
+   through the existing declared-column overlay (how the overlay builds the list
+   is in the server amendment below). For an object whose
    BODY_PATHS lists the path, the reader reads the column, and skip
    index, statistics, postings and key index apply as they do to a
    declared attribute (see the pruning amendment below: statistics and
@@ -460,7 +462,8 @@ settled.
 
 A SQL name is compared with the attribute columns of the tenant's record. The
 attribute columns a server declares by flag are not in the record, so the SQL
-task (#5763) decides what a name used by both resolves to.
+task (#5763) decides what a name used by both resolves to (decided in the server
+amendment below).
 
 ## Amendment (2026-12-31): RLOG 6 as built (issue #5760)
 
@@ -693,7 +696,8 @@ sweep in between.
 Decision 6 is built in three parts. This part is the SQL engine library
 (`crates/ravel-sql`, over `crates/ravel-logseg`): given a list with a body
 column in it, a statement gets the column's values from every stored object.
-Nothing gives it such a list in production. Part two is the server: the
+Nothing gives it such a list in production (the server does since the server
+amendment below). Part two is the server: the
 declared-column overlay, the describe route and the tools that read the list.
 Part three is pruning: skip index, statistics, postings and key index for a
 body column. Until part three, a predicate on a body column is a residual
@@ -778,3 +782,45 @@ body columns". Three points the decision left open are settled.
    value as text. So the `(path, str)` column holds every row a string equality
    can keep, whatever else the object lists the path at, and it prunes
    (`a_path_listed_at_another_type_prunes_nothing`, its last part).
+
+## Amendment (2027-01-01): body columns on the server (issue #5763)
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-30): the declaration's proto shape, name and limits (issue #5759)|Amendment (2027-01-01): body columns in the SQL engine library (issue #5763)" pointer="server amendment" -->
+<!-- amendment-supersedes: phrase="Nothing gives it such a list in production" pointer="server amendment" -->
+<!-- amendment-supersedes: phrase="decides what a name used by both resolves to" pointer="server amendment" -->
+
+Part two of decision 6 is built. A server gives the SQL engine a tenant's
+declared body paths as columns of `logs`, so SQL, ES|QL, Flight SQL and the MCP
+tools can name them. Six points are settled:
+
+1. **The body paths apply whatever the attribute list is.** ADR-0090 gives three
+   cases for attributes: the record has a list, the record has an empty list, or
+   the record has none and the server's flags apply. The record's body paths
+   follow the attribute columns in all three. No flag declares a body path, so the
+   record is their only source, and the rule that an empty attribute list means
+   no attribute columns says nothing about them. Attributes and body paths come
+   from one read of the record and share one cache entry.
+2. **The body path has the name.** The record refuses a body path with the name of
+   one of its own attribute columns, but it does not know the server's flags. When
+   a flag attribute has the SQL name of a body path, the attribute is left out of
+   that tenant's list, because the engine refuses a list with two columns of one
+   name for every `logs` statement. The attribute stays readable as
+   `attrs['<name>']`; a body path has no other name. The server logs the tenant,
+   the attribute and the path once per tenant and name in a process.
+3. **A stored list that the rules refuse does not fail a query.** It is handled as
+   ADR-0090 handles a malformed attribute list: the last good declaration, or the
+   flags when there is none, and the stale-fallback counter moves. The whole
+   record is set aside, not the one list, so no list mixes an old declaration
+   with a new one.
+4. **The MCP cursor digest covers the source and the path.** A cursor pins a
+   digest of the declared columns (ADR-1374). A body column adds a tag and the
+   keys of its path to its bytes, so a walk expires when a name moves from an
+   attribute to a body path or reads another path under the same name and type.
+   An attribute column has the bytes it had, so a cursor of a tenant without body
+   paths is redeemed across the upgrade, and the cursor version does not change.
+5. **One mapping.** `tenant_columns` in `ravel-server` turns a record into the
+   list, for the server, `ravel-cli sql explain` and the SQL latency bench. The two
+   tools see no flags and stop on a refused list instead of falling back.
+6. **Describe is an MCP tool and a service call.** `ravel_describe_data` lists a
+   body column with the declared columns and adds its path as an array of keys. No
+   HTTP route answers a describe call.

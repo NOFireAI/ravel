@@ -1,6 +1,11 @@
 //! The real, `TenantConfig`-backed [`DeclaredColumnSource`] for the `logs` SQL
-//! table (ADR-0090 decision 2), a cache-aside overlay over the CLI-derived
-//! declaration.
+//! table (ADR-0090 decision 2, ADR-5699 decision 6), a cache-aside overlay over
+//! the CLI-derived declaration.
+//!
+//! A tenant's list holds two kinds of column: its typed attribute columns, then
+//! the columns of its declared log body paths. [`tenant_columns`] is the one
+//! mapping from a config record to that list, for the server, `ravel-cli sql
+//! explain` and the SQL latency bench.
 //!
 //! `ravel-sql` owns the query-side contract ([`DeclaredColumnSource`],
 //! [`DeclaredColumn`]) and ships only a constant `StaticDeclaredColumns` test
@@ -43,10 +48,24 @@
 //! `ravel-catalog`'s own `TenantConfig::typed_attr_columns` doc records the
 //! three-way distinction on the durable side.
 //!
+//! # Body paths
+//!
+//! The record's body paths apply in all three cases: they follow the record's
+//! own attribute list, an empty one, or the CLI base. Only a record holds body
+//! paths, so a tenant without one has none. They come from the same GET as the
+//! attribute list, and one cache entry holds both.
+//!
+//! The record refuses a body path with the SQL name of one of its own attribute
+//! columns, but it cannot see the CLI base. When a base attribute has the name
+//! of a body path, the body path wins and the attribute is left out of that
+//! tenant's list: `ravel-sql` refuses two columns of one name on every `logs`
+//! statement. Each such name is logged once per tenant and process.
+//!
 //! # Failure discipline, and why it is NOT ADR-0079's argument
 //!
 //! A failed `TenantConfig` read, a missing record, an absent field, or a
-//! durable list that fails validation never blocks and never fails a query:
+//! durable list that fails validation, of attributes or of body paths, never
+//! blocks and never fails a query:
 //! the overlay serves the last successfully-resolved declaration for that
 //! tenant, or the CLI base if the tenant has never resolved. ADR-0079 could
 //! justify serving stale trivially ("the query path never consults it"); that
@@ -65,15 +84,16 @@
 //! own observability requirement and `active_set`'s grace-extended-stale
 //! counter, so a permanently unreadable override is visible on `/metrics`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ravel_catalog::{
-    DeclaredColumnType, DeclaredTypedColumn, TenantConfig, read_config_values,
-    validate_stored_typed_attr_columns,
+    BodyPathError, DeclaredBodyPath, DeclaredColumnType, DeclaredTypedColumn, TenantConfig,
+    TypedAttrColumnError, read_config_values, validate_stored_typed_attr_columns,
 };
 use ravel_ingest::DEFAULT_LIFECYCLE_REFRESH_INTERVAL_NS;
+use ravel_logseg::BodyPathType;
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::get_latency::{GetPhase, InGetPhase};
 use ravel_sql::{DeclaredColumn, DeclaredColumnSource, DeclaredType, KeyIndexDeclaration};
@@ -152,8 +172,8 @@ struct Inner {
     cache: HashMap<TenantHash, CacheEntry>,
 }
 
-/// One tenant's resolved declaration: the declared columns, and the fields its
-/// writers index in KEY_IDX. Both come from the same `TenantConfig` read, so
+/// One tenant's resolved declaration: the declared columns, attributes and body
+/// paths, and the fields its writers index in KEY_IDX. Both come from the same `TenantConfig` read, so
 /// they are cached, refreshed and served on failure together.
 #[derive(Debug, Clone, Default)]
 struct Resolved {
@@ -164,7 +184,8 @@ struct Resolved {
 /// The KEY_IDX fields `config` declares, resolved the way the logs flush
 /// resolves them (`ravel_ingest`'s `key_index_fields`): the key-index columns
 /// when they validate against the config's own typed columns, none otherwise,
-/// plus `trace_id` when `index_trace_id` is set.
+/// plus `trace_id` when `index_trace_id` is set. A body path is never one of
+/// them, so no body column is offered to the KEY_IDX probe.
 fn key_index_of(config: &TenantConfig) -> KeyIndexDeclaration {
     KeyIndexDeclaration {
         columns: config
@@ -249,12 +270,66 @@ pub(crate) async fn key_index_with_backing(
         .await
 }
 
-/// Map one durable/CLI declared column onto the query-side
-/// [`DeclaredColumn`] `ravel-sql` plans against. The two types carry the same
-/// information; they are distinct because `ravel-catalog` must not depend on
-/// `ravel-sql` (nor the reverse), so this crate, which depends on both, owns
-/// the adapter.
-fn to_query_column(column: &DeclaredTypedColumn) -> DeclaredColumn {
+/// A config record whose stored declaration is not usable.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DeclarationError {
+    #[error("the stored typed attribute columns are refused: {0}")]
+    Attributes(#[from] TypedAttrColumnError),
+    #[error("the stored log body paths are refused: {0}")]
+    BodyPaths(#[from] BodyPathError),
+}
+
+/// The declared `logs` columns of one tenant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantColumns {
+    /// The attribute columns in declaration order, then the body columns in
+    /// declaration order. No two have one name.
+    pub columns: Vec<DeclaredColumn>,
+    /// The body paths whose SQL name a base attribute also has. That attribute
+    /// is not in `columns`.
+    pub shadowing: Vec<DeclaredBodyPath>,
+}
+
+/// The declared columns of the tenant whose record is `config`, over `base`, the
+/// attribute columns it has when its record has no attribute list. A tool that
+/// cannot see a server's flags passes an empty `base`.
+///
+/// The body paths of the record are added whichever attribute list applies. A
+/// `base` attribute with the SQL name of one is left out (ADR-5699, the server
+/// amendment). A stored list that breaks a declaration rule is an error and no
+/// part of the record is used.
+///
+/// This crate owns the mapping because `ravel-catalog`, which has the record,
+/// and `ravel-sql`, which has the column type, do not know each other's.
+pub fn tenant_columns(
+    config: Option<&TenantConfig>,
+    base: &[DeclaredTypedColumn],
+) -> Result<TenantColumns, DeclarationError> {
+    let own = config.and_then(|config| config.typed_attr_columns.as_deref());
+    if let Some(own) = own {
+        validate_stored_typed_attr_columns(own)?;
+    }
+    let paths = match config {
+        Some(config) => config.body_paths()?,
+        None => Vec::new(),
+    };
+    let attributes = own.unwrap_or(base);
+    let mut columns: Vec<DeclaredColumn> = attributes
+        .iter()
+        .filter(|attribute| !paths.iter().any(|path| path.name == attribute.key))
+        .map(attribute_column)
+        .collect();
+    for path in &paths {
+        columns.push(body_column(path)?);
+    }
+    let shadowing = paths
+        .into_iter()
+        .filter(|path| attributes.iter().any(|a| a.key == path.name))
+        .collect();
+    Ok(TenantColumns { columns, shadowing })
+}
+
+fn attribute_column(column: &DeclaredTypedColumn) -> DeclaredColumn {
     DeclaredColumn::new(
         column.key.clone(),
         match column.ty {
@@ -266,10 +341,23 @@ fn to_query_column(column: &DeclaredTypedColumn) -> DeclaredColumn {
     )
 }
 
-/// Map a whole declaration, preserving order verbatim (ADR-0090 decision 3:
-/// declaration order is the schema-append order).
-fn to_query_columns(columns: &[DeclaredTypedColumn]) -> Vec<DeclaredColumn> {
-    columns.iter().map(to_query_column).collect()
+fn body_column(declared: &DeclaredBodyPath) -> Result<DeclaredColumn, BodyPathError> {
+    let ty = match declared.ty {
+        DeclaredColumnType::Str => BodyPathType::Str,
+        DeclaredColumnType::I64 => BodyPathType::I64,
+        DeclaredColumnType::Bool => BodyPathType::Bool,
+        DeclaredColumnType::Bytes => {
+            return Err(BodyPathError::UnsupportedType {
+                path: declared.path.clone(),
+                ty: declared.ty,
+            });
+        }
+    };
+    Ok(DeclaredColumn::from_body_path(
+        declared.name.clone(),
+        declared.path.clone(),
+        ty,
+    ))
 }
 
 /// The cache-aside [`DeclaredColumnSource`] a query-serving process installs on
@@ -284,6 +372,9 @@ pub struct TenantConfigDeclaredColumns {
     /// executor reads segments from.
     store: Arc<dyn ObjectStoreBackend>,
     inner: Mutex<Inner>,
+    /// The tenants and SQL names whose lost base attribute was logged. Kept
+    /// apart from the cache so that an idle eviction does not log one again.
+    logged_shadowing: Mutex<HashSet<(TenantHash, String)>>,
     horizon_ns: i64,
     backoff_ns: i64,
     /// This instance's own stale-fallback count, incremented alongside the
@@ -325,6 +416,7 @@ impl TenantConfigDeclaredColumns {
             base,
             store,
             inner: Mutex::new(Inner::default()),
+            logged_shadowing: Mutex::new(HashSet::new()),
             horizon_ns: horizon_ns.max(1),
             backoff_ns: backoff_ns.max(1),
             stale_fallbacks: std::sync::atomic::AtomicU64::new(0),
@@ -343,7 +435,33 @@ impl TenantConfigDeclaredColumns {
 
     /// The CLI-only resolution for a tenant, in query-side form.
     fn base_columns(&self, tenant: &TenantHash) -> Vec<DeclaredColumn> {
-        to_query_columns(self.base.columns_for(tenant))
+        self.base
+            .columns_for(tenant)
+            .iter()
+            .map(attribute_column)
+            .collect()
+    }
+
+    /// Log each base attribute column of `tenant` that a body path of its record
+    /// replaces, once per name for the life of this source.
+    fn log_shadowing(&self, tenant: &TenantHash, shadowing: &[DeclaredBodyPath]) {
+        for path in shadowing {
+            let first = self
+                .logged_shadowing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((*tenant, path.name.clone()));
+            if first {
+                tracing::warn!(
+                    tenant = %tenant.to_hex(),
+                    attribute = ?path.name,
+                    body_path = ?path.path,
+                    "a log body path of the tenant's config record has the SQL name of an \
+                     attribute column declared with a server flag; the logs table serves the \
+                     body path under that name and not the attribute"
+                );
+            }
+        }
     }
 
     /// Synchronous fast path: the cached declaration for `tenant` if a
@@ -366,8 +484,8 @@ impl TenantConfigDeclaredColumns {
     }
 
     /// Async refresh on a miss or a stale entry: read this one tenant's
-    /// `TenantConfig`, validate a present durable declaration, overlay it onto
-    /// the base, install the result, and return it. Reads the store at most
+    /// `TenantConfig`, map it over the base with [`tenant_columns`], install the
+    /// result, and return it. Reads the store at most
     /// once per call, and not at all while a prior failed read for this tenant
     /// is still inside the backoff window (it serves the cached value instead).
     /// A single plain GET, never retried here, so a degraded store costs a
@@ -377,9 +495,11 @@ impl TenantConfigDeclaredColumns {
     /// possibly-empty list, a valid explicit "no declared columns") replaces
     /// the base outright once validated; `None` (no record, or a record without
     /// the field) leaves the base's own `columns_for(tenant)` resolution
-    /// unchanged. A list that fails validation is treated exactly like a failed
-    /// read -- never applied, because a malformed declaration is how a query
-    /// resolves a column to a type nobody declared.
+    /// unchanged, less an attribute that loses its name to a body path. The
+    /// record's body paths follow either one. A list of either kind that fails
+    /// validation is treated exactly like a failed read -- never applied,
+    /// because a malformed declaration is how a query resolves a column to a
+    /// type nobody declared.
     async fn refresh(&self, tenant: &TenantHash, now_ns: i64) -> RefreshOutcome {
         // Backoff short-circuit: a recent failed read means the config store is
         // degraded; serve the cached value without hitting it again this window.
@@ -397,32 +517,17 @@ impl TenantConfigDeclaredColumns {
             .in_get_phase(GetPhase::Plan)
             .await
         {
-            Ok(config) => {
-                let key_index = config.as_ref().map(key_index_of).unwrap_or_default();
-                match config.and_then(|c| c.typed_attr_columns) {
-                    // A present durable declaration: validate on the rules the
-                    // CLI flags and any durable write are held to, less the
-                    // reserved-prefix rule, which binds new declarations only.
-                    // A malformed record is treated exactly like a failed read.
-                    Some(list) if validate_stored_typed_attr_columns(&list).is_err() => {
-                        self.serve_on_failure(tenant, now_ns)
-                    }
-                    Some(list) => self.install_fresh(
-                        tenant,
-                        Resolved {
-                            columns: to_query_columns(&list),
-                            key_index,
-                        },
-                        now_ns,
-                    ),
-                    // No override: the base's own tenant-override-or-default
-                    // resolution stands unchanged.
-                    None => {
-                        let columns = self.base_columns(tenant);
-                        self.install_fresh(tenant, Resolved { columns, key_index }, now_ns)
-                    }
+            // The stored lists are held to the rules the CLI flags and any
+            // durable write are held to, less the reserved-prefix rule and the
+            // body path size limits, which bind new declarations only.
+            Ok(config) => match tenant_columns(config.as_ref(), self.base.columns_for(tenant)) {
+                Ok(TenantColumns { columns, shadowing }) => {
+                    self.log_shadowing(tenant, &shadowing);
+                    let key_index = config.as_ref().map(key_index_of).unwrap_or_default();
+                    self.install_fresh(tenant, Resolved { columns, key_index }, now_ns)
                 }
-            }
+                Err(_) => self.serve_on_failure(tenant, now_ns),
+            },
             Err(_) => self.serve_on_failure(tenant, now_ns),
         }
     }
@@ -1193,5 +1298,302 @@ mod tests {
             [DeclaredType::Bytes, DeclaredType::Bool, DeclaredType::I64],
             "each declared type maps onto its query-side counterpart"
         );
+    }
+
+    fn path(name: &str, keys: &[&str], ty: DeclaredColumnType) -> DeclaredBodyPath {
+        DeclaredBodyPath {
+            path: keys.iter().map(|key| (*key).to_string()).collect(),
+            ty,
+            name: name.to_string(),
+        }
+    }
+
+    fn body(name: &str, keys: &[&str], ty: BodyPathType) -> DeclaredColumn {
+        let keys = keys.iter().map(|key| (*key).to_string()).collect();
+        DeclaredColumn::from_body_path(name, keys, ty)
+    }
+
+    /// Write a record with this attribute list and these body paths.
+    async fn write_record(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        attributes: Option<Vec<DeclaredTypedColumn>>,
+        paths: Vec<DeclaredBodyPath>,
+        now_ns: i64,
+    ) {
+        let mut config = TenantConfig {
+            typed_attr_columns: attributes,
+            ..TenantConfig::new(TenantLifecycleState::Active)
+        };
+        config
+            .set_body_paths(paths, ravel_catalog::StorageLayoutWrite::ReadersRolledOut)
+            .expect("valid body paths");
+        set_tenant_config(store, tenant, &config, now_ns)
+            .await
+            .expect("write tenant config");
+    }
+
+    /// Overwrite the tenant's record with one whose body path list no writer of
+    /// this build produces: two paths under one SQL name.
+    async fn forge_refused_body_paths(store: &dyn ObjectStoreBackend, tenant: &TenantHash) {
+        let column = |key: &str| ravel_proto::sys::v1::BodyPathColumn {
+            name: "twice".to_string(),
+            r#type: ravel_proto::sys::v1::TypedAttrColumnType::Str as i32,
+            path: vec![key.to_string()],
+        };
+        let record = ravel_proto::sys::v1::TenantConfigRecord {
+            format_version: ravel_catalog::TENANT_CONFIG_BODY_PATH_WRITER_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            lifecycle_state: ravel_proto::sys::v1::TenantLifecycleState::Active as i32,
+            body_path_columns: vec![column("a"), column("b")],
+            created_unix_ns: 1,
+            updated_unix_ns: 1,
+            ..Default::default()
+        };
+        store
+            .put(
+                &config_key(tenant),
+                record.encode_to_vec().into(),
+                PutOptions::default(),
+            )
+            .await
+            .expect("forge a config record");
+        let read = read_config_values(store, tenant)
+            .await
+            .expect("the record decodes")
+            .expect("the record exists");
+        assert!(read.body_paths().is_err(), "the body path list is refused");
+    }
+
+    /// Body paths follow the attribute columns of each of the three cases, in
+    /// declaration order, as body columns and not as attributes of that name.
+    ///
+    /// FLIP: `DeclaredColumn::new` in `body_column` makes attribute columns.
+    /// FLIP: no paths when `typed_attr_columns` is `None` fails the first case.
+    #[tokio::test]
+    async fn body_paths_follow_the_attribute_columns_in_every_case() {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let overlay = overlay_over(base_declaring("base.col"), store.clone());
+        let paths = vec![
+            path("user_id", &["user", "id"], DeclaredColumnType::I64),
+            path("http.route", &["http.route"], DeclaredColumnType::Str),
+            path("ok", &["ok"], DeclaredColumnType::Bool),
+        ];
+        let body_columns = [
+            body("user_id", &["user", "id"], BodyPathType::I64),
+            body("http.route", &["http.route"], BodyPathType::Str),
+            body("ok", &["ok"], BodyPathType::Bool),
+        ];
+        for (name, attributes, expected) in [
+            (
+                "absent",
+                None,
+                vec![DeclaredColumn::new("base.col", DeclaredType::I64)],
+            ),
+            ("empty", Some(vec![]), vec![]),
+            (
+                "present",
+                Some(vec![
+                    col("z", DeclaredColumnType::Bytes),
+                    col("a", DeclaredColumnType::Str),
+                ]),
+                vec![
+                    DeclaredColumn::new("z", DeclaredType::Bytes),
+                    DeclaredColumn::new("a", DeclaredType::Str),
+                ],
+            ),
+        ] {
+            let tenant = TenantId::new(name).hash();
+            write_record(store.as_ref(), &tenant, attributes, paths.clone(), 1).await;
+            assert_eq!(
+                overlay.declared_columns(tenant, 10_000).await,
+                [expected.as_slice(), &body_columns].concat(),
+                "attribute list {name}"
+            );
+            assert_eq!(
+                overlay.key_index(tenant, 10_000).await,
+                KeyIndexDeclaration::default(),
+                "attribute list {name}"
+            );
+        }
+        assert_eq!(overlay.stale_fallbacks(), 0);
+    }
+
+    /// A base attribute with the SQL name of a body path is left out of that
+    /// tenant's list only, and each name is logged once per tenant: not on a
+    /// refresh, and not after an idle eviction.
+    ///
+    /// FLIP: dropping the path instead of the attribute in `tenant_columns`
+    /// keeps the attribute `user_id`. FLIP: no `logged_shadowing` check logs on
+    /// each of the three reads.
+    #[tokio::test]
+    async fn a_body_path_wins_over_a_flag_attribute_of_its_name() {
+        let base = TypedAttrColumnConfig::from_policy(TypedAttrColumnPolicy {
+            default: vec![
+                col("user_id", DeclaredColumnType::Str),
+                col("region", DeclaredColumnType::Str),
+                col("ok", DeclaredColumnType::Bool),
+            ],
+            tenants: Vec::new(),
+        })
+        .expect("valid base declaration");
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let overlay = overlay_over(base, store.clone());
+        let (one, two, plain) = (
+            TenantId::new("one").hash(),
+            TenantId::new("two").hash(),
+            TenantId::new("plain").hash(),
+        );
+        let user_id = path("user_id", &["user", "id"], DeclaredColumnType::I64);
+        let ok = path("ok", &["ok"], DeclaredColumnType::Bool);
+        write_record(
+            store.as_ref(),
+            &one,
+            None,
+            vec![user_id.clone(), ok.clone()],
+            1,
+        )
+        .await;
+        write_record(store.as_ref(), &two, None, vec![user_id], 1).await;
+
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let _guard = log_to(&logged);
+        for now_ns in [10_000, 20_000] {
+            assert_eq!(
+                overlay.declared_columns(one, now_ns).await,
+                [
+                    DeclaredColumn::new("region", DeclaredType::Str),
+                    body("user_id", &["user", "id"], BodyPathType::I64),
+                    body("ok", &["ok"], BodyPathType::Bool),
+                ]
+            );
+        }
+        assert_eq!(overlay.evict_idle(40_000, 1_000), 1);
+        overlay.declared_columns(one, 40_000).await;
+        assert_eq!(
+            overlay.declared_columns(two, 40_000).await,
+            [
+                DeclaredColumn::new("region", DeclaredType::Str),
+                DeclaredColumn::new("ok", DeclaredType::Bool),
+                body("user_id", &["user", "id"], BodyPathType::I64),
+            ]
+        );
+        assert_eq!(
+            keys(&overlay.declared_columns(plain, 40_000).await),
+            ["user_id", "region", "ok"]
+        );
+
+        let text = String::from_utf8(logged.lock().expect("log buffer").clone()).expect("utf-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for (line, (tenant, attribute, body_path)) in lines.iter().zip([
+            (one, r#"attribute="user_id""#, r#"body_path=["user", "id"]"#),
+            (one, r#"attribute="ok""#, r#"body_path=["ok"]"#),
+            (two, r#"attribute="user_id""#, r#"body_path=["user", "id"]"#),
+        ]) {
+            assert!(line.contains(&tenant.to_hex()), "{line}");
+            assert!(line.contains(attribute), "{line}");
+            assert!(line.contains(body_path), "{line}");
+        }
+        assert_eq!(overlay.stale_fallbacks(), 0);
+    }
+
+    /// Send this thread's warn logs to `buffer` until the guard drops.
+    fn log_to(buffer: &Arc<Mutex<Vec<u8>>>) -> tracing::subscriber::DefaultGuard {
+        // With one dispatcher registered, `tracing` caches a callsite's interest
+        // from the first thread that reaches it, which another test of this
+        // binary can be. A second one makes it ask each dispatcher.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log buffer").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let writer = Buffer(Arc::clone(buffer));
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .finish(),
+        )
+    }
+
+    /// A stored body path list the record's own rules refuse is served like a
+    /// failed read: the base while the tenant never resolved, and the last good
+    /// list, body columns included, once it did. Each is counted.
+    ///
+    /// FLIP: `.unwrap_or_default()` on `body_paths()` in `tenant_columns`
+    /// resolves both tenants to the base and counts nothing.
+    #[tokio::test]
+    async fn a_refused_body_path_list_serves_the_last_good_declaration_or_the_base() {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let overlay = overlay_over(base_declaring("base.col"), store.clone());
+
+        let never = TenantId::new("never").hash();
+        forge_refused_body_paths(store.as_ref(), &never).await;
+        assert_eq!(
+            overlay.declared_columns(never, 10_000).await,
+            [DeclaredColumn::new("base.col", DeclaredType::I64)]
+        );
+        assert_eq!(overlay.stale_fallbacks(), 1);
+
+        let known = TenantId::new("known").hash();
+        write_record(
+            store.as_ref(),
+            &known,
+            Some(vec![col("own", DeclaredColumnType::Str)]),
+            vec![path("user_id", &["user", "id"], DeclaredColumnType::I64)],
+            1,
+        )
+        .await;
+        let good = [
+            DeclaredColumn::new("own", DeclaredType::Str),
+            body("user_id", &["user", "id"], BodyPathType::I64),
+        ];
+        assert_eq!(overlay.declared_columns(known, 10_000).await, good);
+        assert_eq!(overlay.stale_fallbacks(), 1);
+        forge_refused_body_paths(store.as_ref(), &known).await;
+        assert_eq!(overlay.declared_columns(known, 20_000).await, good);
+        assert_eq!(overlay.stale_fallbacks(), 2);
+    }
+
+    /// Attributes, body paths and the KEY_IDX declaration come from one GET per
+    /// refresh, and from none inside the horizon.
+    #[tokio::test]
+    async fn one_get_per_refresh_serves_attributes_and_body_paths() {
+        let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+        let store: Arc<dyn ObjectStoreBackend> =
+            Arc::new(ravel_object_store::InstrumentedStore::with_metrics(
+                MemoryStore::new(),
+                Arc::clone(&metrics),
+            ));
+        let tenant = TenantId::new("acme").hash();
+        write_record(
+            store.as_ref(),
+            &tenant,
+            Some(vec![col("own", DeclaredColumnType::Str)]),
+            vec![path("user_id", &["user", "id"], DeclaredColumnType::I64)],
+            1,
+        )
+        .await;
+        let overlay = overlay_over(base_declaring("base.col"), store);
+        let written = metrics.snapshot().get.calls;
+        for (now_ns, gets) in [(10_000, 1), (10_500, 1), (20_000, 2), (20_500, 2)] {
+            assert_eq!(
+                keys(&overlay.declared_columns(tenant, now_ns).await),
+                ["own", "user_id"]
+            );
+            overlay.key_index(tenant, now_ns).await;
+            assert_eq!(metrics.snapshot().get.calls - written, gets, "at {now_ns}");
+        }
     }
 }

@@ -49,7 +49,7 @@
 //!   once; null on the group's other rows.
 //!
 //! Both names carry the `__ravel_` prefix of the `logs` schema's synthetic
-//! names, so a declared attribute column named `group` or `group_attrs`
+//! names, so a declared column named `group` or `group_attrs`
 //! keeps its own column beside them.
 //!
 //! The `logs` columns follow in table order, with `attrs` holding only the

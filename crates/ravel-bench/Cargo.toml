@@ -254,7 +254,9 @@ stage-timing = ["ravel-ingest/stage-timing", "ravel-maintain/stage-timing"]
 # corpus gate reads `ravel_sql::conformance::registry()`, so it activates the
 # same optional `ravel-sql` entry `flight-egress` uses (no second entry, so no
 # second datafusion/arrow activation) and the plain gates never compile it.
-sql-latency = ["dep:ravel-sql", "dep:datafusion", "dep:ravel-cache", "dep:ravel-rspan", "dep:futures", "dep:parquet", "dep:ravel-pqtable", "dep:datafusion-datasource-parquet"]
+# ravel-server's `sql` feature holds the mapping from a tenant's config record to
+# its declared `logs` columns, which the tenant lane measures with.
+sql-latency = ["ravel-server/sql", "dep:ravel-sql", "dep:datafusion", "dep:ravel-cache", "dep:ravel-rspan", "dep:futures", "dep:parquet", "dep:ravel-pqtable", "dep:datafusion-datasource-parquet"]
 # The `sql_latency_bench --flight` lane (issue #680): the same corpus executed
 # through a running `ravel-server`'s Flight SQL endpoint instead of an
 # in-process executor. Off by default. No new external crate: `arrow-flight`

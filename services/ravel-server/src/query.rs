@@ -662,8 +662,9 @@ pub const DEFAULT_MAX_QUERY_BYTES: usize = ravel_sql::DEFAULT_MAX_QUERY_BYTES;
 /// threaded here so an operator's `=false` opt-out is the value the executor's
 /// classification gate actually reads rather than `SqlConfig::default()`'s on.
 ///
-/// `declared_columns` is the source of each tenant's declared typed attribute
-/// columns (ADR-0090 decision 2), installed on the executor with
+/// `declared_columns` is the source of each tenant's declared `logs` columns,
+/// typed attributes (ADR-0090 decision 2) and log body paths (ADR-5699),
+/// installed on the executor with
 /// `SqlExecutor::with_declared_column_source`. `None` leaves the executor's
 /// built-in empty `StaticDeclaredColumns`, i.e. the `logs` table's
 /// zero-declaration base schema for every tenant regardless of what any durable

@@ -4418,9 +4418,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             // counts breaches hit through either path) but nothing else:
             // the SQL path builds its own session per query.
             // The real, TenantConfig-backed source of each tenant's declared
-            // typed attribute columns (ADR-0090 decision 2): the CLI-derived
-            // declaration as the base, overlaid cache-aside with the durable
-            // per-tenant override, resolved once per plan by the executor. One
+            // `logs` columns: the CLI-derived typed attribute columns as the
+            // base (ADR-0090 decision 2), overlaid cache-aside with the durable
+            // per-tenant override, then the record's body paths (ADR-5699),
+            // resolved once per plan by the executor. One
             // instance, installed on the one shared executor, so the HTTP and
             // Flight SQL surfaces resolve through the same cache.
             let declared_columns = Arc::new(declared_columns::TenantConfigDeclaredColumns::new(

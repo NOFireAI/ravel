@@ -4866,8 +4866,11 @@ happen.
 for each [declared body path](configuration.md#declared-log-body-paths). Ingest
 fills the column only for what it writes after the declaration, and compaction
 adds it only when one of the objects it merges has it. Run the job after
-declaring a path over data you already hold. No query reads the columns yet, so
-today the job speeds up nothing.
+declaring a path over data you already hold. A query gives the same answer
+before and after the job. Before it, the query reads the field from the body
+text of each object without the column, which the `bodyPathFallback` figures of
+the SQL response count; after it, the query reads the column of each object that
+the job rewrote.
 
 ```sh
 ravel-cli --tenant-hash-key-file <key> maintain migrate --tenant <t> \
@@ -5095,8 +5098,9 @@ at 6 needs no other family first either. RLOG 6 adds typed columns for
 [declared log body paths](configuration.md#declared-log-body-paths): once it is
 active, the ingest log flush writes them for a tenant that declares a path, the
 server's compaction carries them over, and `maintain migrate --body-paths` adds
-them to stored objects. No
-query reads them yet, so no data needs the activation. It covers the logs,
+them to stored objects. The
+activation makes queries on those paths cheaper and changes no answer: without
+the columns, a query reads the body text. It covers the logs,
 alerts and audit signals together, and once one RLOG 6 object exists a release
 that reads only RLOG 5 cannot read it. `rspan` writes one version, so `compat
 activate` refuses it with `NotWritable` (exit 5).

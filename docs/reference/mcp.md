@@ -645,9 +645,9 @@ with `AND`:
 | `severity` | `trace`, `debug`, `info`, `warn`, `error` or `fatal`, in either case | `"severity_num" >= n`, where `n` is 1, 5, 9, 13, 17 or 21: that level or above |
 | `trace_id` | 32 hexadecimal characters, either case | `"trace_id" = X'...'` |
 
-A predicate `key` must be a typed attribute column of the tenant's `logs`
-table, or `trace_id` when it is an indexed key. The tool reads both lists
-as `ravel_describe_data` reports them, at the call's own clock, and refuses
+A predicate `key` must be a typed attribute column or a log body path column
+of the tenant's `logs` table, or `trace_id` when it is an indexed key. The tool
+reads both lists as `ravel_describe_data` reports them, at the call's own clock, and refuses
 any other key as `invalid_argument` with a next step naming
 `ravel_describe_data`. Each `value` must parse as the key's type: an `i64`
 column takes a
@@ -663,8 +663,8 @@ never as statement text. `scope.predicates_applied` lists the compiled
 conditions and `scope.order_by` the order. `time_range` filters rows, as on
 `ravel_query_sql`.
 
-A call with `predicates` makes two service calls, the typed attribute
-column lookup and then the statement, one after the other and both under the
+A call with `predicates` makes two service calls, the column
+lookup and then the statement, one after the other and both under the
 call's one deadline, so the statement runs under what the lookup left.
 `budget.actual` counts the statement only. Every page of such a call
 carries a warning saying so; a call without `predicates` makes no lookup
@@ -1221,7 +1221,7 @@ only cut is a shortened payload carries the route's `next_cursor`.
 - the half-open time range
 - the minimum commit-token watermark
 - the erasure predicates pending at resolve time
-- the typed attribute columns declared
+- the typed attribute columns and log body path columns declared
 - the instant the resolve ran at
 
 Two calls that resolve the same seven report the same `snapshot_id`. The id
@@ -1316,7 +1316,8 @@ mints it fresh for each call and does not store it. It carries:
 - the half-open time range
 - the minimum commit-token watermark that the page was resolved against
 - which erasure predicates were pending
-- a 32-byte digest of the typed attribute columns that were declared
+- a 32-byte digest of the typed attribute columns and log body path columns
+  that were declared
 - for `ravel_query_sql` and `ravel_search_logs`, a 32-byte digest of the
   segment set page one resolved
 - the position to resume from
@@ -1327,10 +1328,11 @@ data-object keys, so the token's size does not depend on how many segments
 page one read. A data-object key embeds the object's content hash, so two
 resolves with one digest read byte-identical segments.
 
-The typed attribute columns are pinned as a digest, not as a list, so the
+Both kinds of column are pinned as a digest, not as a list, so the
 token's size does not depend on how many columns a tenant declares. The digest is
-taken over the set of (key, type) pairs: the order the columns are listed
-in and any repeats do not change it. The pending erasure predicates are
+taken over the set of columns: the key and type of a typed attribute column, and
+the name, type and path of a log body path column. The order the columns are
+listed in and any repeats do not change it. The pending erasure predicates are
 carried whole, because redemption asks of each predicate in force whether
 the cursor pinned it, and a digest cannot answer that.
 
@@ -1349,7 +1351,7 @@ calls.
 1. It resolves the snapshot against the pinned watermark, not against a
    fresh observation. This makes the re-resolve deterministic. The resolve
    runs at the instant the cursor was minted, not at the redeeming call's
-   clock. The page's typed attribute column and indexed key lookups and its
+   clock. The page's column and indexed key lookups and its
    query audit record's timestamp use the redeeming call's own clock.
 2. It re-executes the original statement against that snapshot with a keyset
    predicate.
@@ -1392,9 +1394,11 @@ Redemption refuses a structurally valid, correctly bound cursor with
   range. A windowless predicate overlaps every range. The overlap is judged
   on the signal and the range only, never on the predicate's matchers,
   because a cursor holds no records to match.
-- The typed attribute columns the redeeming resolve observed hash to a
-  different digest than the pinned one: a column was added, removed,
-  renamed or retyped. The same columns in another order do not expire it.
+- The typed attribute columns and log body path columns the redeeming resolve
+  observed hash to a different digest than the pinned one: a column was added,
+  removed, renamed or retyped, a log body path column reads another path, or a
+  name moved between an attribute and a body path. The same columns in another order
+  do not expire it.
 - A `ravel_query_sql` walk ordered by a value computed from other rows
   resolved a segment set whose digest differs from the pinned one. The
   refusal carries a `rerun_page_one` next step. Under any other order the
@@ -1466,8 +1470,11 @@ tenant binding, and lifetime as every other cursor, and it is refused as
 
 Rows come in kind order: one `table` row (segments, committed rows, the
 event-time coverage window, `families_total`), then one `column` row per
-fixed column and typed attribute column, then one `indexed_key` row per
-indexed key, then up to 100 `family` rows. Within each kind, rows sort by
+fixed column, typed attribute column and log body path column, then one
+`indexed_key` row per indexed key, then up to 100 `family` rows. The `value` of
+a declared `column` row has `declared: true`. That of a log body path column
+also has `body_path`, the keys of the path as a JSON array with the outermost key first; no other row has that
+field. Within each kind, rows sort by
 name in byte order (`Zeta` sorts before `alpha`). The `table` row is on
 page one only. `committed_rows` is summed from commit records, so it
 counts rows before duplicate collapse and before any pending erasure: an
@@ -1504,8 +1511,8 @@ offset.
 A later page reads its column, key and family lists afresh rather than
 from page one:
 
-- The typed attribute columns are pinned. A changed set expires the
-  cursor, as below.
+- The typed attribute columns and log body path columns are pinned. A changed
+  set expires the cursor, as below.
 - Fixed columns are the server's compiled table schema. They change only
   with the server binary.
 - The logs indexed keys are the tenant's current declaration, and the
@@ -1521,8 +1528,8 @@ later page of that sequence, and nothing reports it.
 `families_total` is the count in the record the page read, so it can
 differ between pages of one sequence. A later page says so in `warnings`.
 
-A logs cursor carries a fixed-size digest of the typed attribute column
-set, not the set, so a tenant with thousands of typed attribute columns
+A logs cursor carries a fixed-size digest of the typed attribute columns and
+log body path columns, not the columns, so a tenant with thousands of them
 pages like any other. A changed set expires the cursor, as below.
 
 Page one's freshness watermark is pinned into that cursor. Every later
@@ -1533,15 +1540,15 @@ resolve over a superset of page one's segments, because the live listing
 above the fold watermark picks up whatever has committed since. Everything
 else on a later page runs on the call's own clock:
 
-- the typed attribute column lookup and its 60-second freshness horizon;
+- the typed attribute and log body path column lookup and its 60-second freshness horizon;
 - the indexed key lookup;
 - the redemption deadline;
 - the query audit record's timestamp and window end.
 
 A column declared between pages is therefore seen once that horizon has
 passed, and the page expires the cursor. A newer pending erasure on the
-same signal, or a changed set of typed attribute columns, expires the
-cursor (`cursor_expired`) and the page serves no rows. An erasure on
+same signal, or a changed set of typed attribute columns or log body
+path columns, expires the cursor (`cursor_expired`) and the page serves no rows. An erasure on
 another signal does not. A resolve that found no segments reports no
 watermark and sets `visibility.resolved_no_segments`.
 
