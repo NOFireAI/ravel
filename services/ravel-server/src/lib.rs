@@ -145,8 +145,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsSe
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
 use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceServiceServer;
 use ravel_ingest::{
-    AdmissionController, IngestConfig, IngestConfigError, IngestRouter, LogIngestRouter,
-    PendingAckBudget, SpanIngestRouter, SystemClock,
+    AdmissionController, IngestBudgetRefund, IngestConfig, IngestConfigError, IngestRouter,
+    LogIngestRouter, PendingAckBudget, SpanIngestRouter, SystemClock,
 };
 use ravel_object_store::{ObjectStoreBackend, StoreMetrics};
 #[cfg(feature = "otap")]
@@ -2519,6 +2519,15 @@ fn mcp_settings(
     })
 }
 
+/// When a router's request charges come back: the rule
+/// `--ingest-budget-refund` names, and `Request` when it is unset.
+fn budget_refund_rule(config: &ServerConfig) -> IngestBudgetRefund {
+    config
+        .ingest_hold
+        .budget_refund
+        .unwrap_or(IngestBudgetRefund::Request)
+}
+
 /// The `IngestConfig` [`start`] builds the metrics router with, before it
 /// sets the fold seal margin.
 fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
@@ -2534,6 +2543,7 @@ fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
+        budget_refund: budget_refund_rule(config),
         // ADR-0076 decision 4: follows the actually-configured
         // max_flush_delay, not just its default, so the adaptive
         // corridor never contradicts the operator's chosen budget.
@@ -2564,6 +2574,7 @@ fn log_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
+        budget_refund: budget_refund_rule(config),
         emit_declared_stat_aggregates: config.emit_declared_stat_aggregates,
         ..IngestConfig::default()
     }
@@ -2583,6 +2594,7 @@ fn span_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
+        budget_refund: budget_refund_rule(config),
         ..IngestConfig::default()
     }
 }
@@ -6078,6 +6090,39 @@ mod pipeline_ingest_config_tests {
             ] {
                 assert_eq!(ingest.put_retry_max_attempts, expected, "{signal}");
             }
+        }
+    }
+
+    /// `--ingest-budget-refund` reaches the `IngestConfig` of all three
+    /// pipelines, unset it leaves each on the refund by request, and the
+    /// parser refuses any other value.
+    #[test]
+    fn ingest_budget_refund_flag_sets_all_three_routers() {
+        let parse = |value: Option<&str>| {
+            let flag = value.map(|value| format!("--ingest-budget-refund={value}"));
+            <Cli as clap::Parser>::try_parse_from(
+                std::iter::once("ravel-server".to_string()).chain(flag),
+            )
+        };
+        for (value, expected) in [
+            (None, IngestBudgetRefund::Request),
+            (Some("request"), IngestBudgetRefund::Request),
+            (Some("piece"), IngestBudgetRefund::ShardPiece),
+        ] {
+            let config = ServerConfig {
+                ingest_hold: parse(value).expect("args parse").resolve_ingest_hold(),
+                ..startup_test_support::server_config(Mode::All)
+            };
+            for (signal, ingest) in [
+                ("metrics", metrics_ingest_config(&config)),
+                ("logs", log_ingest_config(&config)),
+                ("spans", span_ingest_config(&config)),
+            ] {
+                assert_eq!(ingest.budget_refund, expected, "{value:?} on {signal}");
+            }
+        }
+        for value in ["", "shard", "shard-piece", "Piece"] {
+            assert!(parse(Some(value)).is_err(), "{value:?} is refused");
         }
     }
 }
