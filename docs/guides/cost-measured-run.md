@@ -308,6 +308,16 @@ replaces those without arithmetic by hand. Five things above are not in
    in which nothing else used the bucket: the weekly bench does, on its
    schedule.
 
+To measure the merge and the fold of an ingest hour too, dispatch the workflow
+with `mode` set to `sealed-hour`, or set `COST_LEDGER_MODE=sealed-hour` for the
+script. It sends for 10 minutes into one ingest hour, and then waits until that
+hour is merged and folded and one more maintenance pass and fold have ended,
+which takes hours and not minutes. `judged.md` then also has the figures of the
+merges, the fold, one pass and one fold tick. `ledger-sealed.md` prices that
+part, apart from `ledger.md`. The bucket must have the unkeyed tenant hash, and
+the server must maintain no other tenant there. The script's header has the
+predicted length, cost and size of such a run.
+
 To compare two runs, compare the judged figures and the unit costs. Compare
 the background tasks only between runs on a bucket with the same number of
 tenant prefixes, and only as the per-cycle floor above: their totals follow
