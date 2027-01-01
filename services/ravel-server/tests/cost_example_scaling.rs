@@ -42,8 +42,9 @@ const NS_PER_HOUR: i64 = 60 * NS_PER_MIN;
 /// The ingest hour the cycle under test runs in.
 const NOW_HOUR: u32 = 500_000;
 
-/// The hours that hold data, oldest first.
-const HOURS: [u32; 3] = [NOW_HOUR - 2, NOW_HOUR - 1, NOW_HOUR];
+/// The hours that hold data, oldest first. Each phase looks at the last three
+/// or at all four.
+const HOURS: [u32; 4] = [NOW_HOUR - 3, NOW_HOUR - 2, NOW_HOUR - 1, NOW_HOUR];
 
 /// Every signal a maintenance pass walks and the fold has a loop for, whether
 /// or not a tenant sends it.
@@ -128,27 +129,35 @@ impl Calls {
     }
 }
 
-/// When in the hour the two cycles of a run happen, one fold interval apart.
+/// When in the hour the two cycles of a run happen, one fold interval apart. In
+/// both phases the oldest hour is sealed for a merge and for a fold: the first
+/// cycle has folded it, and one object per shard is too few to merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Two minutes into the hour: none of the three hours is sealed, neither
-    /// for a merge nor for a fold.
-    NoneSealed,
-    /// Thirty-five minutes into the hour: the oldest of the three is sealed for
-    /// both. The first cycle has folded it, and one object per shard is too few
-    /// to merge.
-    OldestSealed,
+    /// Two minutes into the hour: a maintenance pass still looks at the hour
+    /// three before this one, so at four.
+    HourJustTurned,
+    /// Thirty-five minutes into the hour: it looks at three.
+    MidHour,
 }
 
 impl Phase {
     /// The clock of the first cycle and of the one under test.
     fn cycles_ns(self) -> (i64, i64) {
         let minute = match self {
-            Phase::NoneSealed => 2,
-            Phase::OldestSealed => 35,
+            Phase::HourJustTurned => 2,
+            Phase::MidHour => 35,
         };
         let second = hour_start_ns(NOW_HOUR) + minute * NS_PER_MIN;
         (second - 5 * NS_PER_MIN, second)
+    }
+
+    /// The hours that hold data.
+    fn hours(self) -> &'static [u32] {
+        match self {
+            Phase::HourJustTurned => &HOURS,
+            Phase::MidHour => &HOURS[1..],
+        }
     }
 }
 
@@ -158,12 +167,12 @@ struct Shape {
     unserved: &'static [&'static str],
     signals: &'static [Signal],
     shards: u32,
-    /// Maintenance pass, store task `maintenance`.
+    /// Maintenance pass over three recent hours, store task `maintenance`.
     maintenance: Calls,
-    /// Maintenance pass, store task `compaction`, while no hour is sealed.
+    /// Plain LISTs more of that task for a fourth hour.
+    fourth_hour_list: u64,
+    /// Maintenance pass, store task `compaction`.
     compaction: Calls,
-    /// Plain LISTs more under `compaction` once the oldest hour is sealed.
-    sealed_hour_list: u64,
     /// One fold tick of each of the three signals.
     fold: Calls,
 }
@@ -171,9 +180,10 @@ struct Shape {
 // The formulas, and what they give at each shape:
 //   maintenance, delimited LIST  1 + M(3S + 2(3 - G))   A 15  B 17  C 19  D 15
 //   maintenance, LIST            2 + M(26 + 3SL)        A 112 B 138 C 234 D 112
+//     more for a fourth hour     MSL                    A 28  B 28  C 60  D 28
 //   maintenance, GET             T + M(3S + 10)         A 23  B 34  C 40  D 25
 //   compaction, delimited LIST and GET, each            M
-//   compaction, LIST with one hour sealed               MGS
+//   compaction, LIST, for the one sealed hour           MGS
 //   fold, delimited LIST, LIST, GET                     3, M, 3(T + 4M)
 const SHAPES: [Shape; 4] = [
     Shape {
@@ -183,8 +193,8 @@ const SHAPES: [Shape; 4] = [
         signals: &[Signal::Logs, Signal::Metrics],
         shards: 4,
         maintenance: Calls::reads(15, 112, 23),
-        compaction: Calls::reads(1, 0, 1),
-        sealed_hour_list: 8,
+        fourth_hour_list: 28,
+        compaction: Calls::reads(1, 8, 1),
         fold: Calls::reads(3, 1, 15),
     },
     Shape {
@@ -194,8 +204,8 @@ const SHAPES: [Shape; 4] = [
         signals: &[Signal::Logs, Signal::Metrics],
         shards: 2,
         maintenance: Calls::reads(17, 138, 34),
-        compaction: Calls::reads(2, 0, 2),
-        sealed_hour_list: 8,
+        fourth_hour_list: 28,
+        compaction: Calls::reads(2, 8, 2),
         fold: Calls::reads(3, 2, 30),
     },
     Shape {
@@ -205,8 +215,8 @@ const SHAPES: [Shape; 4] = [
         signals: &[Signal::Logs, Signal::Metrics, Signal::Spans],
         shards: 3,
         maintenance: Calls::reads(19, 234, 40),
-        compaction: Calls::reads(2, 0, 2),
-        sealed_hour_list: 18,
+        fourth_hour_list: 60,
+        compaction: Calls::reads(2, 18, 2),
         fold: Calls::reads(3, 2, 30),
     },
     Shape {
@@ -216,8 +226,8 @@ const SHAPES: [Shape; 4] = [
         signals: &[Signal::Logs, Signal::Metrics],
         shards: 4,
         maintenance: Calls::reads(15, 112, 25),
-        compaction: Calls::reads(1, 0, 1),
-        sealed_hour_list: 8,
+        fourth_hour_list: 28,
+        compaction: Calls::reads(1, 8, 1),
         fold: Calls::reads(3, 1, 21),
     },
 ];
@@ -335,7 +345,7 @@ impl<'a> Process<'a> {
             store,
             catalog,
             fold_config,
-            worker: WorkerSet::with_defaults(hour_start_ns(NOW_HOUR - 3)),
+            worker: WorkerSet::with_defaults(hour_start_ns(HOURS[0])),
             memo: MaintainMemo::new(compactor.interior_reverify_ns),
             compactor,
             served,
@@ -363,7 +373,7 @@ impl<'a> Process<'a> {
         }
     }
 
-    async fn assert_every_unit_holds_its_hours(&self) {
+    async fn assert_every_unit_holds(&self, hours: &[u32]) {
         for (tenant, signal, shard) in self.units() {
             let prefix = keys::commit_shard_prefix(&tenant, signal, shard).expect("commit prefix");
             let mut found: Vec<u32> = list_all(self.store.inner(), &prefix)
@@ -378,26 +388,21 @@ impl<'a> Process<'a> {
                 .collect();
             found.sort_unstable();
             assert_eq!(
-                found, HOURS,
+                found, hours,
                 "shape {}: {signal:?} shard {shard} holds one commit per hour",
                 self.shape.name
             );
         }
     }
 
-    /// The first cycle folded each pair through the newest hour that `phase`
-    /// has sealed.
-    async fn assert_folded_through(&self, phase: Phase) {
-        let sealed = match phase {
-            Phase::NoneSealed => HOURS[0] - 1,
-            Phase::OldestSealed => HOURS[0],
-        };
+    /// The first cycle folded each pair through `hour`.
+    async fn assert_folded_through(&self, hour: u32) {
         for tenant in &self.served {
             for signal in LOOP_SIGNALS {
                 let key = format!("t/{}/catalog/{}/HEAD", tenant.to_hex(), signal.key_prefix());
                 let head = self.store.inner().get(&key, GetRange::Full).await;
                 let head = decode_head(&head.expect("a folded HEAD").data).expect("HEAD decodes");
-                assert_eq!(head.watermark_hour, sealed, "{phase:?}: {signal:?}");
+                assert_eq!(head.watermark_hour, hour, "{signal:?}");
             }
         }
     }
@@ -475,10 +480,12 @@ impl<'a> Process<'a> {
 }
 
 /// The second maintenance pass and the second fold tick of every shape, with
-/// three recent hours of data in every unit and nothing left to fold or merge.
+/// three and with four recent hours of data in every unit and nothing left to
+/// fold or merge.
 #[tokio::test]
 async fn an_idle_maintenance_pass_and_fold_tick_send_the_pinned_requests_at_every_shape() {
-    for phase in [Phase::NoneSealed, Phase::OldestSealed] {
+    for phase in [Phase::HourJustTurned, Phase::MidHour] {
+        let hours = phase.hours();
         for shape in &SHAPES {
             let name = shape.name;
             let mut process = Process::new(shape);
@@ -489,44 +496,40 @@ async fn an_idle_maintenance_pass_and_fold_tick_send_the_pinned_requests_at_ever
             );
 
             let (before_first, after_first): (Vec<u32>, Vec<u32>) =
-                HOURS.iter().partition(|&&hour| commit_ns(hour) <= first);
+                hours.iter().partition(|&&hour| commit_ns(hour) <= first);
             process.store.inner().set_clock_ms(unix_ms(first));
             process.commit_hours(&before_first).await;
             process.fold(first).await;
-            process.assert_folded_through(phase).await;
+            process.assert_folded_through(hours[0]).await;
             process.maintain(first).await;
 
             process.store.inner().set_clock_ms(unix_ms(second));
             process.commit_hours(&after_first).await;
-            process.assert_every_unit_holds_its_hours().await;
+            process.assert_every_unit_holds(hours).await;
 
             let (report, maintenance, compaction) = process.maintain(second).await;
-            // Each maintained unit's three hours were looked at, and none merged.
-            let hours_maintained =
-                shape.served.len() * shape.signals.len() * shape.shards as usize * HOURS.len();
-            let sealed = match phase {
-                Phase::NoneSealed => 0,
-                Phase::OldestSealed => hours_maintained / HOURS.len(),
-            };
+            // Each maintained unit's hours were looked at, the oldest one is
+            // sealed, and none merged.
+            let units = shape.served.len() * shape.signals.len() * shape.shards as usize;
             assert_eq!(
                 (report.compacted, report.already_done, report.not_sealed),
-                (0, sealed, hours_maintained - sealed),
+                (0, units, units * (hours.len() - 1)),
                 "shape {name}, {phase:?}: merged, sealed with nothing to merge, not sealed"
             );
-            assert_eq!(
-                maintenance, shape.maintenance,
-                "shape {name}, {phase:?}: maintenance pass, task maintenance"
-            );
-            let list = match phase {
-                Phase::NoneSealed => shape.compaction.list,
-                Phase::OldestSealed => shape.compaction.list + shape.sealed_hour_list,
+            let more = match phase {
+                Phase::HourJustTurned => shape.fourth_hour_list,
+                Phase::MidHour => 0,
             };
             assert_eq!(
-                compaction,
+                maintenance,
                 Calls {
-                    list,
-                    ..shape.compaction
+                    list: shape.maintenance.list + more,
+                    ..shape.maintenance
                 },
+                "shape {name}, {phase:?}: maintenance pass, task maintenance"
+            );
+            assert_eq!(
+                compaction, shape.compaction,
                 "shape {name}, {phase:?}: maintenance pass, task compaction"
             );
 
