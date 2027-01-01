@@ -208,6 +208,17 @@ label bytes and rejects the whole batch over
 budget for the length of normalization. A summary point with more than
 `max_summary_quantiles` quantiles is rejected on its own, as on OTLP.
 
+Temporality follows the OTLP path (ADR-5698). A Sum or Histogram whose
+`aggregation_temporality` is delta is rejected as `UnsupportedTemporality`
+unless the `delta` gate of `IngestLimits` is open, and no server opens it yet.
+With the gate open it becomes delta points under the same names as a
+cumulative one. An unspecified, null or unknown temporality is rejected with the
+gate open or closed. The gate, the causes and their texts are the ones in
+`ravel-otlp`, so both paths refuse a Sum or Histogram for the same cause. An OTAP
+sender does not get the text: the batch is acknowledged, and the rejection counts
+as `reason="structural"`. The other metrics of the batch are kept. Exponential
+histograms are rejected at any temporality.
+
 Series stored before this release keep their data, but not every producer
 keeps writing to them. A point whose resource carries labelled attributes
 now lands in a new series that carries them. A producer that

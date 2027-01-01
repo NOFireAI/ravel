@@ -543,6 +543,7 @@ fn normalize_series(
                     series_id,
                     labels: label_set.clone(),
                     sample,
+                    temporality: ravel_otlp::Temporality::Cumulative,
                 });
             }
             Err(reason) => {
@@ -564,6 +565,7 @@ fn normalize_series(
                 // knowable here; conservatively false, matching the
                 // metadata-is-dropped scope of this phase.
                 is_monotonic_sum: false,
+                temporality: ravel_otlp::Temporality::Cumulative,
             }),
             Err(reason) => rejected.push(reason),
         }

@@ -15,8 +15,9 @@
 //! The projection must never fall below what the normalizer builds: an
 //! undercount is a defect, not a tuning choice. It skips only units the
 //! normalizer is certain to reject before building their labels (a scope over
-//! its attribute limit, a point over its attribute or bucket cap, a
-//! non-cumulative sum), and otherwise counts every copy whatever its later
+//! its attribute limit, a point over its attribute or bucket cap, a metric
+//! whose temporality [`IngestLimits::admit_temporality`] refuses), and
+//! otherwise counts every copy whatever its later
 //! fate. Every label or attribute is charged its name and value bytes plus
 //! [`RESOLVED_LABEL_OVERHEAD_BYTES`] for the element holding them, and an
 //! element slot reserved for an attribute the normalizer then drops is
@@ -36,7 +37,7 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValueVariant;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
-    AggregationTemporality, Metric, ResourceMetrics, metric::Data as MetricData,
+    Metric, ResourceMetrics, metric::Data as MetricData,
 };
 use prost::Message;
 use ravel_types::METRIC_NAME_LABEL;
@@ -325,13 +326,6 @@ fn point_attribute_bytes(
     Some(total)
 }
 
-fn is_cumulative(temporality: i32) -> bool {
-    matches!(
-        AggregationTemporality::try_from(temporality),
-        Ok(AggregationTemporality::Cumulative)
-    )
-}
-
 fn project_metric(
     metric: &Metric,
     prefix: usize,
@@ -362,7 +356,7 @@ fn project_metric(
             rules,
         ),
         MetricData::Sum(s) => {
-            if !is_cumulative(s.aggregation_temporality) {
+            if limits.admit_temporality(s.aggregation_temporality).is_err() {
                 return 0;
             }
             project_memo_run(
@@ -373,7 +367,7 @@ fn project_metric(
             )
         }
         MetricData::ExponentialHistogram(h) => {
-            if !is_cumulative(h.aggregation_temporality) {
+            if limits.admit_temporality(h.aggregation_temporality).is_err() {
                 return 0;
             }
             project_memo_run(
@@ -384,7 +378,7 @@ fn project_metric(
             )
         }
         MetricData::Histogram(h) => {
-            if !is_cumulative(h.aggregation_temporality) {
+            if limits.admit_temporality(h.aggregation_temporality).is_err() {
                 return 0;
             }
             let mut total = 0usize;

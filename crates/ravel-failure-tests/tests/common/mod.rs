@@ -86,6 +86,7 @@ pub fn make_point(
         labels: Arc::new(labels),
         sample: Sample { ts_ns, value },
         is_monotonic_sum: false,
+        temporality: ravel_otlp::Temporality::Cumulative,
     }
 }
 

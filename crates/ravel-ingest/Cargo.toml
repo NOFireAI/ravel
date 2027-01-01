@@ -76,6 +76,10 @@ futures = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+# tests/delta_points.rs normalizes an OTLP request into ingest points: the
+# request type, and the rule set the normalizer takes.
+opentelemetry-proto = { workspace = true }
+ravel-ipcrypt = { workspace = true }
 # MemoryStore::set_observed_store_time_ns for the ADR-1685 store-clock lag tests.
 ravel-object-store = { workspace = true, features = ["test-support"] }
 ravel-query = { workspace = true }

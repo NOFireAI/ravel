@@ -1347,10 +1347,13 @@ checks, byte for byte as before.
 `IngestValue` has four variants: `Scalar`, `Histogram`, `DeltaScalar` and
 `DeltaHistogram`. A delta point holds the change over its own interval, and is
 stored with the value and timestamp it carries. No wire protocol sends one yet:
-the OTLP and OTAP normalizers still reject delta metrics, and Remote Write
-carries no temporality. Only a direct caller of the router methods that take
-`IngestPoint`s (`write_values`, `submit_values` and their siblings) reaches what
-follows.
+the OTLP and OTAP normalizers reject delta metrics while the `delta` gate of
+`IngestLimits` is closed, which is its default and which no server opens yet,
+and Remote Write carries no temporality. A normalized point carries its
+temporality, and its conversion into an `IngestPoint` picks the variant. So what
+follows is reached only by a direct caller of the router that passes a delta
+`IngestPoint` (`write_values`, `submit_values` and their siblings) or a
+normalized point marked delta (`write`, `submit`).
 
 - **Buffer and flush.** The shard buffer keeps the four kinds apart, and the
   flush writes each series under its own RSEG `value_kind`, 2 for a delta

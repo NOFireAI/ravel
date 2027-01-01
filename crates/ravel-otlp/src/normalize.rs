@@ -2,26 +2,21 @@
 //! Ravel's canonical metric point representation (ADR-0005;
 //! docs/architecture.md).
 //!
-//! Scope: `Gauge` and cumulative `Sum` metrics with `NumberDataPoint` values
+//! Scope: `Gauge` and `Sum` metrics with `NumberDataPoint` values
 //! (`as_int` and `as_double`; integers convert to `f64`, and the segment
 //! format stores `f64` only, so an `as_int` value whose magnitude exceeds
 //! 2^53 is rounded to the nearest representable `f64`. That rounding is not
 //! silent: such a point is still admitted, but it also emits an informational
 //! [`Rejection::IntegerValuePrecisionLoss`] carrying the original integer, so
 //! the loss is observable per the "approximation is opt-in and visible"
-//! invariant); cumulative
-//! `Histogram` (explicit bucket bounds) and `Summary` metrics, exploded into
-//! Prometheus-convention scalar series per ADR-0016 (`{name}_bucket{le=...}`,
-//! `{name}_sum`, `{name}_count`, `{name}{quantile=...}`). `Histogram` and
-//! `Sum` reject non-cumulative temporality typed
-//! ([`Rejection::UnsupportedTemporality`]); delta-to-cumulative conversion
-//! needs cross-request state, which stateless compute forbids.
-//! Cumulative `ExponentialHistogram` (native histogram) data points are
-//! admitted as a native-histogram sample (ADR-0017), materialized as a
-//! [`NormalizedHistogramPoint`] carrying a `ravel_segment::HistogramSample`
-//! rather than exploded into scalar series. Non-cumulative temporality is
-//! rejected typed ([`Rejection::UnsupportedTemporality`]) like the other
-//! aggregating types. `min`/`max` and exemplars have no place in the
+//! invariant); `Histogram` (explicit bucket bounds) and `Summary` metrics,
+//! exploded into Prometheus-convention scalar series per ADR-0016
+//! (`{name}_bucket{le=...}`, `{name}_sum`, `{name}_count`,
+//! `{name}{quantile=...}`). `ExponentialHistogram` (native histogram) data
+//! points are admitted as a native-histogram sample (ADR-0017), materialized
+//! as a [`NormalizedHistogramPoint`] carrying a
+//! `ravel_segment::HistogramSample` rather than exploded into scalar series.
+//! `min`/`max` and exemplars have no place in the
 //! segment's native-histogram sample and are dropped informationally. OTLP
 //! carries no custom-bucket boundaries, so `scale == -53` (the custom-buckets
 //! sentinel) is rejected ([`Rejection::NativeHistogramScaleUnsupported`])
@@ -31,6 +26,15 @@
 //! ([`Rejection::NativeHistogramZeroThresholdInvalid`]) by the same
 //! [`zero_threshold_is_admissible`] predicate the Remote Write surface calls,
 //! so neither surface can store one.
+//!
+//! Temporality (ADR-5698): a delta `Sum`, `Histogram` or
+//! `ExponentialHistogram` is rejected typed
+//! ([`Rejection::UnsupportedTemporality`]) unless [`IngestLimits::delta`] is
+//! [`DeltaGate::Accept`](crate::DeltaGate::Accept). With the gate open it takes
+//! the cumulative path and its points carry [`Temporality::Delta`]. The value
+//! and `time_unix_nano` are kept as sent: nothing is accumulated across
+//! points, and `start_time_unix_nano` is not read. Unspecified temporality is
+//! rejected with the gate open or closed.
 //!
 //! Label mapping follows the standard OTel-to-Prometheus convention:
 //! `resource.attributes["service.name"]` (namespaced by
@@ -80,13 +84,13 @@ use opentelemetry_proto::tonic::metrics::v1::exemplar::Value as OtlpExemplarValu
 use opentelemetry_proto::tonic::metrics::v1::exponential_histogram_data_point::Buckets;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as NumberValue;
 use opentelemetry_proto::tonic::metrics::v1::{
-    AggregationTemporality, DataPointFlags, Exemplar as OtlpExemplar,
-    ExponentialHistogramDataPoint, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics,
-    SummaryDataPoint, metric::Data as MetricData,
+    DataPointFlags, Exemplar as OtlpExemplar, ExponentialHistogramDataPoint, HistogramDataPoint,
+    Metric, NumberDataPoint, ResourceMetrics, SummaryDataPoint, metric::Data as MetricData,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use ravel_ipcrypt::rules::{RuleInfo, TenantRules};
 use ravel_ipcrypt::tally::IpcryptTally;
+use ravel_segment::merge::Temporality;
 use ravel_segment::{HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, ResetHint};
 use ravel_types::{
     Exemplar, ExemplarCap, Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, TenantId,
@@ -131,9 +135,14 @@ pub struct NormalizedPoint {
     /// `true` only for points from a `Sum` metric with `is_monotonic` set;
     /// always `false` for `Gauge` points.
     pub is_monotonic_sum: bool,
+    /// `Delta` when `sample` is the change over its own interval (ADR-5698),
+    /// `Cumulative` for everything else, gauges included. A consumer that
+    /// stores or exports the point must keep it: read as cumulative, a delta
+    /// value is a wrong answer with no error.
+    pub temporality: Temporality,
 }
 
-/// One admitted OTLP native-histogram data point (a cumulative
+/// One admitted OTLP native-histogram data point (an
 /// `ExponentialHistogram` point, ADR-0017). The sibling of
 /// [`NormalizedPoint`] for the histogram value shape; it carries no
 /// `is_monotonic_sum` because a native histogram is never treated as a
@@ -145,6 +154,8 @@ pub struct NormalizedHistogramPoint {
     /// Shared per series run, as on [`NormalizedPoint`] (ADR-0098).
     pub labels: Arc<LabelSet>,
     pub sample: HistogramSample,
+    /// As on [`NormalizedPoint`].
+    pub temporality: Temporality,
 }
 
 /// Result of normalizing one `ExportMetricsServiceRequest`. Scalar points
@@ -658,6 +669,7 @@ fn normalize_metric(
                 ingest_ts_ns,
                 is_sum: false,
                 is_monotonic: false,
+                temporality: Temporality::Cumulative,
             };
             let mut memo = SeriesIdMemo::new();
             for dp in &mut gauge.data_points {
@@ -671,14 +683,16 @@ fn normalize_metric(
             }
         }
         Some(MetricData::Sum(sum)) => {
-            let temporality = AggregationTemporality::try_from(sum.aggregation_temporality)
-                .unwrap_or(AggregationTemporality::Unspecified);
-            if temporality != AggregationTemporality::Cumulative {
-                rejected.push(Rejection::UnsupportedTemporality {
-                    count: sum.data_points.len(),
-                });
-                return;
-            }
+            let temporality = match limits.admit_temporality(sum.aggregation_temporality) {
+                Ok(temporality) => temporality,
+                Err(cause) => {
+                    rejected.push(Rejection::UnsupportedTemporality {
+                        count: sum.data_points.len(),
+                        cause,
+                    });
+                    return;
+                }
+            };
             let ctx = PointContext {
                 tenant,
                 metric_name: &name,
@@ -688,6 +702,7 @@ fn normalize_metric(
                 ingest_ts_ns,
                 is_sum: true,
                 is_monotonic: sum.is_monotonic,
+                temporality,
             };
             let mut memo = SeriesIdMemo::new();
             for dp in &mut sum.data_points {
@@ -701,14 +716,16 @@ fn normalize_metric(
             }
         }
         Some(MetricData::Histogram(h)) => {
-            let temporality = AggregationTemporality::try_from(h.aggregation_temporality)
-                .unwrap_or(AggregationTemporality::Unspecified);
-            if temporality != AggregationTemporality::Cumulative {
-                rejected.push(Rejection::UnsupportedTemporality {
-                    count: h.data_points.len(),
-                });
-                return;
-            }
+            let temporality = match limits.admit_temporality(h.aggregation_temporality) {
+                Ok(temporality) => temporality,
+                Err(cause) => {
+                    rejected.push(Rejection::UnsupportedTemporality {
+                        count: h.data_points.len(),
+                        cause,
+                    });
+                    return;
+                }
+            };
             let ctx = ExplodeContext {
                 tenant,
                 metric_name: &name,
@@ -716,6 +733,7 @@ fn normalize_metric(
                 limits,
                 rules,
                 ingest_ts_ns,
+                temporality,
             };
             let mut memo = SeriesIdMemo::new();
             for dp in &mut h.data_points {
@@ -729,14 +747,16 @@ fn normalize_metric(
             }
         }
         Some(MetricData::ExponentialHistogram(h)) => {
-            let temporality = AggregationTemporality::try_from(h.aggregation_temporality)
-                .unwrap_or(AggregationTemporality::Unspecified);
-            if temporality != AggregationTemporality::Cumulative {
-                rejected.push(Rejection::UnsupportedTemporality {
-                    count: h.data_points.len(),
-                });
-                return;
-            }
+            let temporality = match limits.admit_temporality(h.aggregation_temporality) {
+                Ok(temporality) => temporality,
+                Err(cause) => {
+                    rejected.push(Rejection::UnsupportedTemporality {
+                        count: h.data_points.len(),
+                        cause,
+                    });
+                    return;
+                }
+            };
             let ctx = NativeHistogramContext {
                 tenant,
                 metric_name: &name,
@@ -744,6 +764,7 @@ fn normalize_metric(
                 limits,
                 rules,
                 ingest_ts_ns,
+                temporality,
             };
             let mut memo = SeriesIdMemo::new();
             for dp in &mut h.data_points {
@@ -771,6 +792,7 @@ fn normalize_metric(
                 limits,
                 rules,
                 ingest_ts_ns,
+                temporality: Temporality::Cumulative,
             };
             let mut memo = SeriesIdMemo::new();
             for dp in &mut s.data_points {
@@ -808,6 +830,7 @@ struct ExplodeContext<'a> {
     limits: &'a IngestLimits,
     rules: &'a TenantRules,
     ingest_ts_ns: i64,
+    temporality: Temporality,
 }
 
 /// Per-metric context shared by every data point in a `Gauge` or `Sum`,
@@ -821,6 +844,7 @@ struct PointContext<'a> {
     ingest_ts_ns: i64,
     is_sum: bool,
     is_monotonic: bool,
+    temporality: Temporality,
 }
 
 /// Per-metric context shared by every data point of an `ExponentialHistogram`,
@@ -833,6 +857,7 @@ struct NativeHistogramContext<'a> {
     limits: &'a IngestLimits,
     rules: &'a TenantRules,
     ingest_ts_ns: i64,
+    temporality: Temporality,
 }
 
 /// Last-seen memo scoped to one `Metric`, keyed on the normalizer's input and
@@ -1300,6 +1325,7 @@ fn build_point(
                 value,
             },
             is_monotonic_sum: ctx.is_sum && ctx.is_monotonic,
+            temporality: ctx.temporality,
         },
         informational,
     ))
@@ -1329,7 +1355,7 @@ fn build_native_histogram_point(
     }
 
     let event_ts_ns = checked_event_ts(dp.time_unix_nano, ctx.ingest_ts_ns, ctx.limits)?;
-    let value = build_histogram_value(dp)?;
+    let value = build_histogram_value(dp, ctx.temporality)?;
 
     // ADR-0098: a native histogram is one series per data point, keyed on the
     // raw attribute slice like gauge/sum (see [`build_point`]).
@@ -1378,6 +1404,7 @@ fn build_native_histogram_point(
                 ts_ns: event_ts_ns,
                 value,
             },
+            temporality: ctx.temporality,
         },
         informational,
     ))
@@ -1391,10 +1418,16 @@ fn build_native_histogram_point(
 /// always [`HistogramCounts::Int`]; OTLP has no field to carry custom bucket
 /// boundaries, so `custom_values` is always `None` and `scale == -53` (the
 /// custom-buckets sentinel) is rejected rather than silently mismatched
-/// against an absent boundary list. `reset_hint` is always `Unknown`: OTLP
-/// carries no per-point reset signal, and only cumulative temporality is
-/// admitted (delta rejects earlier, in `normalize_metric`).
-fn build_histogram_value(dp: &ExponentialHistogramDataPoint) -> Result<HistogramValue, Rejection> {
+/// against an absent boundary list. `reset_hint` is `Unknown` for a cumulative
+/// point, since OTLP carries no per-point reset signal, and `Gauge` for a delta
+/// one, which never continues an earlier point (ADR-5698 decision 2). The
+/// ingest flush forces `Gauge` on every delta histogram too, for callers that
+/// build one without this normalizer; setting it here as well keeps the
+/// normalized point correct for a consumer that does not go through the flush.
+fn build_histogram_value(
+    dp: &ExponentialHistogramDataPoint,
+    temporality: Temporality,
+) -> Result<HistogramValue, Rejection> {
     if dp.scale <= -53 {
         return Err(Rejection::NativeHistogramScaleUnsupported { scale: dp.scale });
     }
@@ -1434,7 +1467,10 @@ fn build_histogram_value(dp: &ExponentialHistogramDataPoint) -> Result<Histogram
         positive_spans,
         negative_spans,
         counts,
-        reset_hint: ResetHint::Unknown,
+        reset_hint: match temporality {
+            Temporality::Cumulative => ResetHint::Unknown,
+            Temporality::Delta => ResetHint::Gauge,
+        },
     })
 }
 
@@ -1694,6 +1730,7 @@ fn finish_point(
         // monotonic counter downstream is not decided here; the field is
         // carried but never consumed today.
         is_monotonic_sum: false,
+        temporality: ctx.temporality,
     })
 }
 
@@ -2538,15 +2575,25 @@ fn is_label_name_continue(c: char) -> bool {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::limits::resource_attrs_dropped_from_rejections;
+    use crate::limits::{
+        DeltaGate, DeltaRefusalCause, TemporalityCause, resource_attrs_dropped_from_rejections,
+    };
     use opentelemetry_proto::tonic::metrics::v1::{
-        Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
-        ScopeMetrics, Sum, Summary, summary_data_point,
+        AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint,
+        Gauge, Histogram, ScopeMetrics, Sum, Summary, summary_data_point,
     };
     use std::collections::HashSet;
 
     fn tenant() -> TenantId {
         TenantId::new("acme")
+    }
+
+    /// What the default gate answers for a delta metric of `count` points.
+    fn delta_refused(count: usize) -> Rejection {
+        Rejection::UnsupportedTemporality {
+            count,
+            cause: TemporalityCause::Delta(DeltaRefusalCause::NotEnabled),
+        }
     }
 
     fn string_kv(key: &str, value: &str) -> KeyValue {
@@ -4170,10 +4217,7 @@ mod tests {
         );
         assert!(out.points.is_empty());
         assert!(out.histogram_points.is_empty());
-        assert_eq!(
-            out.rejected,
-            vec![Rejection::UnsupportedTemporality { count: 1 }]
-        );
+        assert_eq!(out.rejected, vec![delta_refused(1)]);
     }
 
     #[test]
@@ -4412,10 +4456,7 @@ mod tests {
             1_000,
         );
         assert!(out.points.is_empty());
-        assert_eq!(
-            out.rejected,
-            vec![Rejection::UnsupportedTemporality { count: 1 }]
-        );
+        assert_eq!(out.rejected, vec![delta_refused(1)]);
     }
 
     #[test]
@@ -4977,10 +5018,7 @@ mod tests {
             1_000,
         );
         assert!(out.points.is_empty());
-        assert_eq!(
-            out.rejected,
-            vec![Rejection::UnsupportedTemporality { count: 1 }]
-        );
+        assert_eq!(out.rejected, vec![delta_refused(1)]);
     }
 
     #[test]
@@ -5234,6 +5272,7 @@ mod tests {
             limits: &limits,
             rules: &TenantRules::none(),
             ingest_ts_ns: 1_000,
+            temporality: Temporality::Cumulative,
         };
         let mut memo = SeriesIdMemo::new();
         let mut cap = ExemplarCap::new(limits.exemplar_cap_window_ns);
@@ -7398,5 +7437,524 @@ mod tests {
                 count: POINTS,
             }]
         );
+    }
+
+    // --- delta temporality (ADR-5698) ---
+
+    fn delta_accepted() -> IngestLimits {
+        IngestLimits {
+            delta: DeltaGate::Accept,
+            ..IngestLimits::default()
+        }
+    }
+
+    /// Normalize `metrics` under one resource with no attributes.
+    fn normalize_with(limits: &IngestLimits, metrics: Vec<Metric>) -> NormalizeOutput {
+        normalize_metrics(
+            &tenant(),
+            request(vec![resource_metrics(vec![], metrics)]),
+            limits,
+            &TenantRules::none(),
+            1_000,
+        )
+    }
+
+    /// `metric` with its aggregation temporality field set to `wire`; a gauge
+    /// or summary has none and is returned as it is.
+    fn with_wire_temporality(mut metric: Metric, wire: i32) -> Metric {
+        match metric.data.as_mut() {
+            Some(MetricData::Sum(s)) => s.aggregation_temporality = wire,
+            Some(MetricData::Histogram(h)) => h.aggregation_temporality = wire,
+            Some(MetricData::ExponentialHistogram(h)) => h.aggregation_temporality = wire,
+            _ => {}
+        }
+        metric
+    }
+
+    /// Every scalar point as `(__name__, le, ts, value, temporality)`.
+    fn scalar_view(out: &NormalizeOutput) -> Vec<(&str, Option<&str>, i64, f64, Temporality)> {
+        out.points
+            .iter()
+            .map(|p| {
+                (
+                    p.labels.get(METRIC_NAME_LABEL).expect("a name label"),
+                    p.labels.get("le"),
+                    p.sample.ts_ns,
+                    p.sample.value,
+                    p.temporality,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delta_sum_normalizes_to_delta_scalar_points_with_total_suffix() {
+        // The second value is below the first, as a delta's may be, and the
+        // start times differ from the timestamps: neither changes what is kept.
+        let mut first = number_point(vec![], 900, NumberValue::AsDouble(3.5));
+        first.start_time_unix_nano = 800;
+        let mut second = number_point(vec![], 1_000, NumberValue::AsInt(2));
+        second.start_time_unix_nano = 900;
+        let out = normalize_with(
+            &delta_accepted(),
+            vec![sum_metric(
+                "requests",
+                vec![first, second],
+                AggregationTemporality::Delta,
+                true,
+            )],
+        );
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        assert_eq!(
+            scalar_view(&out),
+            vec![
+                ("requests_total", None, 900, 3.5, Temporality::Delta),
+                ("requests_total", None, 1_000, 2.0, Temporality::Delta),
+            ]
+        );
+        assert!(out.points.iter().all(|p| p.is_monotonic_sum));
+        assert!(out.histogram_points.is_empty());
+    }
+
+    #[test]
+    fn delta_non_monotonic_sum_normalizes_to_delta_scalar_points_without_suffix() {
+        let out = normalize_with(
+            &delta_accepted(),
+            vec![sum_metric(
+                "queue_size",
+                vec![number_point(vec![], 1_000, NumberValue::AsDouble(-4.0))],
+                AggregationTemporality::Delta,
+                false,
+            )],
+        );
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        assert_eq!(
+            scalar_view(&out),
+            vec![("queue_size", None, 1_000, -4.0, Temporality::Delta)]
+        );
+        assert!(!out.points[0].is_monotonic_sum);
+    }
+
+    #[test]
+    fn delta_classic_histogram_explodes_to_delta_bucket_sum_count() {
+        let out = normalize_with(
+            &delta_accepted(),
+            vec![histogram_metric(
+                "latency",
+                vec![
+                    histogram_point(vec![], 900, 6, Some(4.5), vec![0.5, 2.0], vec![1, 2, 3]),
+                    histogram_point(vec![], 1_000, 1, Some(0.25), vec![0.5, 2.0], vec![1, 0, 0]),
+                ],
+                AggregationTemporality::Delta,
+            )],
+        );
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        let delta = Temporality::Delta;
+        // Buckets accumulate across `le` inside one point, and not from the
+        // first point to the second.
+        assert_eq!(
+            scalar_view(&out),
+            vec![
+                ("latency_bucket", Some("0.5"), 900, 1.0, delta),
+                ("latency_bucket", Some("2"), 900, 3.0, delta),
+                ("latency_bucket", Some("+Inf"), 900, 6.0, delta),
+                ("latency_sum", None, 900, 4.5, delta),
+                ("latency_count", None, 900, 6.0, delta),
+                ("latency_bucket", Some("0.5"), 1_000, 1.0, delta),
+                ("latency_bucket", Some("2"), 1_000, 1.0, delta),
+                ("latency_bucket", Some("+Inf"), 1_000, 1.0, delta),
+                ("latency_sum", None, 1_000, 0.25, delta),
+                ("latency_count", None, 1_000, 1.0, delta),
+            ]
+        );
+        assert!(out.histogram_points.is_empty());
+    }
+
+    /// An exponential histogram point with two positive buckets.
+    fn exponential_point(ts_ns: u64) -> ExponentialHistogramDataPoint {
+        ExponentialHistogramDataPoint {
+            time_unix_nano: ts_ns,
+            start_time_unix_nano: 1,
+            count: 6,
+            sum: Some(7.5),
+            scale: 2,
+            zero_count: 1,
+            positive: Some(Buckets {
+                offset: 3,
+                bucket_counts: vec![2, 3],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delta_exponential_histogram_normalizes_to_delta_native_histogram_with_gauge_hint() {
+        let run = |temporality| {
+            normalize_with(
+                &delta_accepted(),
+                vec![exponential_histogram_metric(
+                    "size",
+                    vec![exponential_point(900)],
+                    temporality,
+                )],
+            )
+        };
+        let out = run(AggregationTemporality::Delta);
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        assert!(out.points.is_empty());
+        assert_eq!(out.histogram_points.len(), 1);
+        let point = &out.histogram_points[0];
+        assert_eq!(point.labels.get(METRIC_NAME_LABEL), Some("size"));
+        assert_eq!(point.temporality, Temporality::Delta);
+        let expected = |reset_hint| HistogramSample {
+            ts_ns: 900,
+            value: HistogramValue {
+                scale: 2,
+                zero_threshold: 0.0,
+                sum: Some(7.5),
+                custom_values: None,
+                positive_spans: vec![HistogramSpan {
+                    offset: 3,
+                    length: 2,
+                }],
+                negative_spans: vec![],
+                counts: HistogramCounts::Int {
+                    zero_count: 1,
+                    count: 6,
+                    positive: vec![2, 3],
+                    negative: vec![],
+                },
+                reset_hint,
+            },
+        };
+        assert_eq!(point.sample, expected(ResetHint::Gauge));
+
+        let cumulative = run(AggregationTemporality::Cumulative);
+        let point = &cumulative.histogram_points[0];
+        assert_eq!(point.temporality, Temporality::Cumulative);
+        assert_eq!(point.sample, expected(ResetHint::Unknown));
+    }
+
+    #[test]
+    fn unspecified_temporality_is_still_rejected() {
+        // 7 is a value OTLP does not define.
+        for wire in [AggregationTemporality::Unspecified as i32, 7] {
+            for metric in every_metric_path(&[], &[0.5], &[]) {
+                if matches!(
+                    metric.data,
+                    Some(MetricData::Gauge(_) | MetricData::Summary(_))
+                ) {
+                    continue;
+                }
+                let name = metric.name.clone();
+                let out =
+                    normalize_with(&delta_accepted(), vec![with_wire_temporality(metric, wire)]);
+                assert!(out.points.is_empty(), "{name} at {wire}");
+                assert!(out.histogram_points.is_empty(), "{name} at {wire}");
+                assert_eq!(
+                    out.rejected,
+                    vec![Rejection::UnsupportedTemporality {
+                        count: 1,
+                        cause: TemporalityCause::Unspecified,
+                    }],
+                    "{name} at {wire}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_gate_rejects_only_the_delta_points() {
+        for cause in [
+            DeltaRefusalCause::NotEnabled,
+            DeltaRefusalCause::NoActivationPolicy,
+            DeltaRefusalCause::RsegNotActive { active: 7 },
+        ] {
+            let limits = IngestLimits {
+                delta: DeltaGate::Refuse(cause),
+                ..IngestLimits::default()
+            };
+            let point = |v| number_point(vec![], 1_000, NumberValue::AsDouble(v));
+            let out = normalize_with(
+                &limits,
+                vec![
+                    gauge_metric("temperature", vec![point(1.0)]),
+                    sum_metric(
+                        "requests",
+                        vec![point(2.0)],
+                        AggregationTemporality::Cumulative,
+                        true,
+                    ),
+                    sum_metric(
+                        "errors",
+                        vec![point(3.0), point(4.0), point(5.0)],
+                        AggregationTemporality::Delta,
+                        true,
+                    ),
+                ],
+            );
+            assert_eq!(
+                scalar_view(&out),
+                vec![
+                    ("temperature", None, 1_000, 1.0, Temporality::Cumulative),
+                    ("requests_total", None, 1_000, 2.0, Temporality::Cumulative),
+                ]
+            );
+            assert_eq!(
+                out.rejected,
+                vec![Rejection::UnsupportedTemporality {
+                    count: 3,
+                    cause: TemporalityCause::Delta(cause),
+                }]
+            );
+            assert_eq!(out.rejected[0].rejected_count(), 3);
+        }
+    }
+
+    /// With the gate open a delta metric gives what the same metric gives as a
+    /// cumulative one, but for its temporality and a native histogram's reset
+    /// hint: names, labels, values, stale markers, exemplars, metadata, and
+    /// the per-point rejections.
+    #[test]
+    fn delta_metrics_follow_the_cumulative_path() {
+        let exemplar = |ts_ns, value| OtlpExemplar {
+            time_unix_nano: ts_ns,
+            value: Some(OtlpExemplarValue::AsDouble(value)),
+            trace_id: vec![7; 16],
+            ..Default::default()
+        };
+        let attrs = |v: &str| vec![string_kv("http.route", v)];
+        let stale = DataPointFlags::NoRecordedValueMask as u32;
+        let over_attrs: Vec<KeyValue> = (0..65).map(|i| int_kv(&format!("k{i}"), i)).collect();
+
+        let mut flagged = number_point(attrs("b"), 1_000, NumberValue::AsInt(9));
+        flagged.flags = stale;
+        let mut traced = number_point(attrs("a"), 1_000, NumberValue::AsInt(5));
+        traced.exemplars = vec![exemplar(1_000, 5.0)];
+        let sums = vec![
+            traced,
+            flagged,
+            number_point(attrs("c"), 0, NumberValue::AsInt(1)),
+            number_point(over_attrs.clone(), 1_000, NumberValue::AsInt(1)),
+        ];
+
+        let mut traced = histogram_point(attrs("a"), 1_000, 3, Some(4.0), vec![1.0], vec![1, 2]);
+        traced.exemplars = vec![exemplar(1_000, 0.5)];
+        traced.min = Some(0.1);
+        let mut flagged = histogram_point(attrs("b"), 1_000, 0, None, vec![1.0], vec![0, 0]);
+        flagged.flags = stale;
+        let histograms = vec![
+            traced,
+            flagged,
+            histogram_point(attrs("c"), 1_000, 1, None, vec![2.0, 1.0], vec![1, 0, 0]),
+        ];
+
+        let mut traced = exponential_point(1_000);
+        traced.exemplars = vec![exemplar(1_000, 1.5)];
+        let mut bad_scale = exponential_point(1_000);
+        bad_scale.scale = -53;
+        let exponentials = vec![traced, bad_scale];
+
+        let run = |temporality| {
+            let mut metrics = vec![
+                sum_metric("requests", sums.clone(), temporality, true),
+                histogram_metric("latency", histograms.clone(), temporality),
+                exponential_histogram_metric("size", exponentials.clone(), temporality),
+            ];
+            for metric in &mut metrics {
+                metric.unit = "s".to_string();
+                metric.description = "help".to_string();
+            }
+            normalize_metrics_with_metadata(
+                &tenant(),
+                request(vec![resource_metrics(
+                    vec![string_kv("service.name", "checkout")],
+                    metrics,
+                )]),
+                &delta_accepted(),
+                &TenantRules::none(),
+                1_000,
+                &mut cap(),
+            )
+        };
+        let (mut delta, delta_meta) = run(AggregationTemporality::Delta);
+        let (cumulative, cumulative_meta) = run(AggregationTemporality::Cumulative);
+        // 2 sums, 4 + 3 histogram series (the second point has no sum), 1
+        // native histogram; one exemplar of each type.
+        assert_eq!(delta.output.points.len(), 2 + 4 + 3);
+        assert_eq!(delta.output.histogram_points.len(), 1);
+        assert_eq!(delta.exemplars.len(), 3);
+        assert_eq!(delta_meta.len(), 3);
+        assert_eq!(delta_meta[0].kind, MetricKind::Counter);
+        assert_eq!(delta_meta, cumulative_meta);
+
+        for p in &mut delta.output.points {
+            assert_eq!(p.temporality, Temporality::Delta);
+            p.temporality = Temporality::Cumulative;
+        }
+        for p in &mut delta.output.histogram_points {
+            assert_eq!(p.temporality, Temporality::Delta);
+            p.temporality = Temporality::Cumulative;
+            assert_eq!(p.sample.value.reset_hint, ResetHint::Gauge);
+            p.sample.value.reset_hint = ResetHint::Unknown;
+        }
+        // A stale marker is a NaN, which `==` never matches.
+        let by_bits = |points: &[NormalizedPoint]| {
+            points
+                .iter()
+                .map(|p| {
+                    (
+                        p.series_id,
+                        p.labels.clone(),
+                        p.sample.ts_ns,
+                        p.sample.value.to_bits(),
+                        p.is_monotonic_sum,
+                        p.temporality,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            by_bits(&delta.output.points),
+            by_bits(&cumulative.output.points)
+        );
+        assert_eq!(
+            delta.output.histogram_points,
+            cumulative.output.histogram_points
+        );
+        assert_eq!(delta.output.rejected, cumulative.output.rejected);
+        assert_eq!(delta.exemplars, cumulative.exemplars);
+    }
+
+    #[test]
+    fn label_projection_charges_delta_metric_label_bytes() {
+        let attrs = || vec![string_kv("k", "ab")];
+        // `__name__` is 8 bytes, each label costs 64 more, and `k="ab"` is 3.
+        let attr = 3 + 64;
+        let sum = (8 + "s_total".len() + 64) + attr;
+        // bounds + 3 series, each charged the longest suffix; the `le` labels
+        // "0.5" and "+Inf"; the slot `_count` and `_sum` leave empty.
+        let histogram = 4 * ((8 + "h_bucket".len() + 64) + attr)
+            + (2 + "0.5".len() + 64)
+            + (2 + "+Inf".len() + 64)
+            + 2 * 64;
+        let exponential = (8 + "e".len() + 64) + attr;
+        assert_eq!((sum, histogram, exponential), (146, 855, 140));
+
+        let metrics = |temporality| {
+            vec![
+                sum_metric(
+                    "s",
+                    vec![number_point(attrs(), 1_000, NumberValue::AsInt(1))],
+                    temporality,
+                    true,
+                ),
+                histogram_metric(
+                    "h",
+                    vec![histogram_point(
+                        attrs(),
+                        1_000,
+                        2,
+                        Some(1.0),
+                        vec![0.5],
+                        vec![1, 1],
+                    )],
+                    temporality,
+                ),
+                exponential_histogram_metric(
+                    "e",
+                    vec![ExponentialHistogramDataPoint {
+                        attributes: attrs(),
+                        time_unix_nano: 1_000,
+                        ..Default::default()
+                    }],
+                    temporality,
+                ),
+            ]
+        };
+        let project = |limits: &IngestLimits, metrics: Vec<Metric>| {
+            let req = request(vec![resource_metrics(vec![], metrics)]);
+            crate::project_resolved_label_bytes(&req, limits, &TenantRules::none()).get()
+        };
+        let open = delta_accepted();
+        let closed = IngestLimits::default();
+        let figures = [sum, histogram, exponential];
+        for (i, want) in figures.into_iter().enumerate() {
+            let one = |temporality| vec![metrics(temporality).swap_remove(i)];
+            assert_eq!(project(&open, one(AggregationTemporality::Delta)), want);
+            assert_eq!(
+                project(&open, one(AggregationTemporality::Cumulative)),
+                want
+            );
+            assert_eq!(project(&closed, one(AggregationTemporality::Delta)), 0);
+        }
+        assert_eq!(
+            project(&open, metrics(AggregationTemporality::Delta)),
+            146 + 855 + 140
+        );
+        assert_eq!(project(&closed, metrics(AggregationTemporality::Delta)), 0);
+        assert_eq!(
+            project(&open, metrics(AggregationTemporality::Unspecified)),
+            0
+        );
+    }
+
+    /// Attributes, bounds and quantiles of one group of metrics, one metric of
+    /// each type, and the wire temporality of each.
+    type TemporalityGroup = (Vec<KeyValue>, Vec<f64>, Vec<f64>, [i32; 5]);
+
+    fn temporality_groups() -> impl proptest::strategy::Strategy<Value = Vec<TemporalityGroup>> {
+        proptest::collection::vec(
+            (
+                crate::label_projection::capacity_cases::attribute_sets(4),
+                capacity_bounds(),
+                capacity_quantiles(),
+                // Unspecified, delta, cumulative and a value OTLP lacks.
+                proptest::array::uniform5(0i32..=3),
+            ),
+            1..4,
+        )
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn projection_is_not_below_the_built_bytes_for_mixed_temporalities(
+            resource in capacity_resource(),
+            groups in temporality_groups(),
+        ) {
+            let metrics: Vec<Metric> = groups
+                .iter()
+                .flat_map(|(attributes, bounds, quantiles, wire)| {
+                    every_metric_path(attributes, bounds, quantiles)
+                        .into_iter()
+                        .zip(wire)
+                        .map(|(metric, wire)| with_wire_temporality(metric, *wire))
+                })
+                .collect();
+            // Each metric alone too, so slack on one cannot hide another's
+            // undercount.
+            let mut requests: Vec<Vec<Metric>> =
+                metrics.iter().map(|m| vec![m.clone()]).collect();
+            requests.push(metrics);
+            for limits in [delta_accepted(), IngestLimits::default()] {
+                for metrics in &requests {
+                    let req = request(vec![resource_metrics(resource.clone(), metrics.clone())]);
+                    let projected =
+                        crate::project_resolved_label_bytes(&req, &limits, &TenantRules::none())
+                            .get();
+                    label_capacity_stats::reset();
+                    let out =
+                        normalize_metrics(&tenant(), req, &limits, &TenantRules::none(), 1_000_000);
+                    let built = built_label_bytes(&out);
+                    proptest::prop_assert!(
+                        projected >= built,
+                        "projected {} < built {} with {:?}",
+                        projected,
+                        built,
+                        limits.delta
+                    );
+                }
+            }
+        }
     }
 }

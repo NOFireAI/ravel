@@ -96,7 +96,8 @@ flowchart LR
    no `sys/compat` view, cannot activate, and writes its built-in version,
    which stays 7: delta needs a keyed deployment. An unkeyed server rejects
    delta with its own text that says so, and does not point the operator
-   at an activation command that would refuse. An RSEG 8 object with no delta series is byte-identical
+   at an activation command that would refuse. (The check that rejects is in
+   the normalizers, see the normalizer gate amendment below.) An RSEG 8 object with no delta series is byte-identical
    to its RSEG 7 form apart from the version field (and the footer crc32c
    that covers it; see the RSEG 8 as-built amendment below). Retiring the RSEG 7
    reader is a later release, on a certificate. The producers are the ones
@@ -482,3 +483,46 @@ the query is the one an answered query has, since the query did answer.
 warning; that is not changed here.
 
 Refs: #5881
+
+## Amendment (2027-01-01, #5720): the gate is in the normalizers
+
+<!-- amendment-applies: sections="Decision" pointer="normalizer gate amendment" -->
+
+This is the normalizer gate amendment. Decision 3 says ingest accepts delta only
+while the active `rseg` version is 8 or more, and not where that is decided.
+There are two checks, for two reasons.
+
+The normalizers decide which points a request loses. The gate is the field
+`delta` of `IngestLimits` (`crates/ravel-otlp/src/limits.rs`): accept, or refuse
+with a cause. OTLP and OTAP requests lose only the points they cannot store, and
+a request that mixes cumulative and delta metrics has to keep that. OTLP answers
+with a partial success. OTAP acknowledges the batch, and the lost points show
+only in `ravel_admission_rejected_total`, as for its other rejected points. The
+ingest router cannot give this: it refuses a whole batch that holds
+a delta point while `rseg` 8 is not active (#5717). That check stays, as the one
+that protects the stored data from a caller that skips the normalizers or read
+the version too early.
+
+One function, `IngestLimits::admit_temporality`, reads the gate for the OTLP
+normalizer, its label-byte projection and the OTAP normalizer, whose own
+projection follows the decisions that normalizer made. So a projection cannot
+charge nothing for a metric that is built, as long as the OTLP projection and
+normalizer of one request are given the same limits.
+
+The causes are `rseg` 8 not active, with the active version; no format
+activation policy in this process, which is an unkeyed deployment; and not
+enabled in this process, the default. The class (`UnsupportedTemporality`) and
+the metric label (`reason="structural"`) do not change. Unspecified temporality
+has its own text and is refused with the gate open or closed. No text says
+"sums" for a histogram any more.
+
+A normalized point carries its temporality, and the conversion into an ingest
+point maps it to the delta kinds. A delta native histogram gets `reset_hint`
+GAUGE twice: in the OTLP normalizer, so that the normalized point is right for a
+reader other than the flush, and at the ingest flush, which also serves callers
+that build a delta histogram without the normalizer.
+
+No caller opens the gate yet: the server and `ravel-cli` use the default.
+#5721 opens it, and until then every shipped process rejects delta.
+
+Refs: #5720

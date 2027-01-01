@@ -23087,6 +23087,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
                             value: 1.0,
                         },
                         is_monotonic_sum: false,
+                        temporality: ravel_otlp::Temporality::Cumulative,
                     }],
                     WriteMode::Buffered,
                     std::time::Duration::from_secs(5),
@@ -24365,6 +24366,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
                     value: 1.0,
                 },
                 is_monotonic_sum: false,
+                temporality: ravel_otlp::Temporality::Cumulative,
             }
         };
         let write = |host: &'static str| {
@@ -24593,6 +24595,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
                 value: 1.0,
             },
             is_monotonic_sum: false,
+            temporality: ravel_otlp::Temporality::Cumulative,
         };
         // One point is tens of object bytes, orders below the floor, so the
         // buffer stays in the sub-floor tier for the whole hold.

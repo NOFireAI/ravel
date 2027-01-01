@@ -427,7 +427,10 @@ A metrics write that holds a delta-temporality point is refused whole, before
 buffering and in both modes, while the `rseg` version this process writes is
 below 8 (ADR-5698 decision 3). The answer is HTTP 400 or `INVALID_ARGUMENT`
 and is not retryable. No wire protocol sends delta points yet: the OTLP and
-OTAP normalizers reject them earlier, as a partial success.
+OTAP normalizers reject them earlier and keep the rest of the request, while the
+delta gate in their limits is closed, and no server opens it yet. OTLP reports
+them as a partial success; OTAP acknowledges the batch and counts them in
+`ravel_admission_rejected_total`.
 
 A value-kind mismatch rejects one shard's whole part of a strict metrics
 write (ADR-0716 decision 5 calls it a whole-request rejection; on a write

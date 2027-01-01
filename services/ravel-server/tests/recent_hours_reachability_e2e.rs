@@ -198,6 +198,7 @@ async fn ingest_hot_segments(
                 value: sample_value(i),
             },
             is_monotonic_sum: false,
+            temporality: ravel_otlp::Temporality::Cumulative,
         };
         let receipt = router
             .write(
