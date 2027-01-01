@@ -1531,8 +1531,9 @@ describe. Each task's issue, opened when the task starts, has its crates,
 files, dependencies and risks, and the full text of an acceptance test that
 the table only names.
 Tasks 1a, 2, 8b, 9a and 13 have landed (#5692, #5967, #5693, #5694, #5695).
-Test A2t of task 2 passed. The first half of task 3 has landed (#5977): the
-refund rule without the server flag. No shipped process sets the new rule.
+Test A2t of task 2 passed. Task 3 has landed (#5977 and #5982), and no default
+has moved: the new rule applies only when the hidden flag
+`--ingest-budget-refund piece` is given.
 
 | # | Task | Acceptance tests |
 |---|---|---|
