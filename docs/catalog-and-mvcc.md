@@ -3721,8 +3721,9 @@ supersession exclusion on the ground-truth side: an L0 commit record named in a
 compaction or rewrite record's `inputs` is folded into an L1 segment and dropped
 from the snapshot, yet its commit record stays on the store until a later sweep,
 so a superseded L0 record is excluded from the ground truth rather than reported
-missing. Level-1 entries are counted but not diffed, since they have no L0
-commit record to match.
+missing. The identity in its key decides that, so the check sends no GET for it
+and does not notice that it is unreadable or corrupt. Level-1 entries are
+counted but not diffed, since they have no L0 commit record to match.
 
 A part header also carries `count_indexes` (`SnapshotPartHeader` field 9,
 ADR-5255 decision 5): one `CountIndexCatalogRef` (shard, ingest hour,

@@ -266,8 +266,8 @@ How to read it:
   run on real S3 has measured it: compaction, folds of sealed hours, deletes,
   scrubbing and the bytes that queries read. Two parts of it, modeled from the
   code for this tenant with 30 days of data, show that it is not small. The
-  hourly check of sealed hours is $8 to $9 per 30 days. With a retention
-  window, the repeated look at expired hours is up to $40.
+  hourly check of sealed hours is about $1.80 per 30 days, and it grows with
+  the hours that are kept. With a retention window, the repeated look at expired hours is up to $40.
 - **A start of the server comes on top**, and it grows with the prefixes in
   the bucket: see
   [What a start of the server costs](cost-measured-run.md#what-a-start-of-the-server-costs).
