@@ -14,8 +14,9 @@
 # part of that. A run therefore does not show what only several processes or
 # tenants cause: the slices of distributed queries, a gateway and a maintain
 # process that each list for themselves, the split of units between maintain
-# processes, or the lists and folds of further tenants. Nor does it show the
-# compaction or the fold of its own rows, whose hour is not sealed yet.
+# processes, or the lists and folds of further tenants. Nor does a run in the
+# mode `short` show the compaction or the fold of its own rows, whose hour is not
+# sealed yet. The mode `sealed-hour` does; see "The sealed hour" below.
 #
 # usage: cost-ledger-run.sh [--out DIR]
 #          a run. DIR [.gate-logs/cost-ledger/<run id>] must not exist yet
@@ -41,6 +42,7 @@
 #                    the store (required); ravel-server and ravel-cli read them
 #   RAVEL_S3_ENDPOINT
 #                    its URL, for a store other than AWS [unset]
+#   COST_LEDGER_MODE short or sealed-hour, of a run and of figures [short]
 #   COST_LEDGER_SERVER, COST_LEDGER_CLI
 #                    the binaries [release/ in the cargo target directory]
 #   COST_LEDGER_COMMIT
@@ -69,6 +71,35 @@
 # What it leaves in DIR: before.prom, after.prom, inventory.json, profile.toml,
 # ledger.json, ledger.md, server.log, judged.md, economics.md, economics.json,
 # and the inputs of the judge: expected.tsv, client.tsv, exits.tsv and run.txt.
+#
+# The sealed hour. With COST_LEDGER_MODE=sealed-hour a run also measures the
+# compaction and the fold of the hour it writes:
+#   - It sends logs and metrics for 10 minutes, all into one ingest hour. With
+#     fewer than 12 minutes left in the hour it waits for the next one, before
+#     the server starts.
+#   - The server maintains and folds at the shipped intervals, 300 s.
+#   - The second scrape follows the last flush and the queries at once. The third,
+#     sealed.prom, follows the merge of the hour for every shard of both signals,
+#     its fold for both, and one more maintenance pass and one more fold of each
+#     signal. An hour can be merged 66 minutes after it ends and is folded from 80
+#     minutes on, so a run takes 1 h 45 min to 2 h 45 min, predicted.
+#   - ledger.json and ledger.md price the first scrape to the second, and
+#     ledger-sealed.json and ledger-sealed.md the second to the third.
+#   - It also leaves fold-before.prom, folded.prom, pass-start.prom and
+#     pass-end.prom, which bound the fold of the hour and one maintenance pass, and
+#     last.prom in place of sealed.prom when the wait gave up. Such a run still
+#     stops the server, lists the tenant, prices the first part and is judged.
+#   - It needs a bucket with the unkeyed tenant hash, and one on which the server
+#     maintains no other tenant: /metrics does not tell the hours of two apart.
+# What it costs at $0.005 per 1,000 PUTs or LISTs and $0.0004 per 1,000 GETs,
+# predicted: about $0.05 to $0.07 of requests. Ingest is about 2 PUTs for each of
+# 1,496 to 2,448 data objects, $0.015 to $0.025; the admission reconcile sends 4
+# PUTs or LISTs every 10 s, $0.02 in 2 h 45 min; the merges send 32 PUTs and 7,000
+# to 11,000 GETs, $0.005; the queries send 20,000 GETs or fewer, $0.008; the folds
+# and passes send about 3,000 LISTs, $0.015. The prefixes of a bucket add to it:
+# each pass and each fold reads the config record of every tenant prefix. What it
+# leaves in the bucket is under 2 GiB: the data objects, which a merge does not
+# delete, and 8 merged ones, with their records.
 #
 # Economics. After the judge, the script derives the figures that a ledger
 # implies and that do not depend on how long the run lasted, each with a band
@@ -107,7 +138,8 @@
 # bill hours cannot be computed, "ended:" is there with no bill lines, and the run
 # exits non-zero.
 #
-# The wait before the second scrape is for two maintenance passes, and two folds
+# In the mode short, the wait before the second scrape is for two maintenance
+# passes, and two folds
 # of this run's tenant for each of logs and metrics. /metrics has neither per
 # tenant: the fold counter rises once for each tenant folded. So on a bucket where
 # the server maintains N tenants the wait is for 3N - 1 folds of each signal, which
@@ -174,6 +206,56 @@ BACKGROUND_TIMEOUT_S=120
 # shellcheck disable=SC2034  # read by spawn in drill-lib.sh
 LIFE=20m
 
+# --- the sealed hour -----------------------------------------------------------
+
+MODE=${COST_LEDGER_MODE:-short}
+# Words of a log body, and hex digits of the label `pod` of a metric series.
+BODY_WORDS=12
+POD_HEX=0
+if [ "$MODE" = sealed-hour ]; then
+  # One request of each signal a second for 10 minutes.
+  #
+  # The 2 s clock. A shard's buffer waits 40 s, not 2 s, for its flush while the
+  # estimate of its bytes is under 256 KiB = 262,144 (min_flush_bytes). Here one
+  # request alone takes every shard above that:
+  #   metrics: a point counts 164 bytes or more: 32 fixed, the labels __name__ 25,
+  #     instance 15, region 9 and pod 67, and 16 for the sample. Of 8,000 series a
+  #     shard gets 2,000 on average and 1,845 at 4 sigma: 1,845 x 164 = 302,580.
+  #   logs: a record counts its body, 670 bytes on average at 80 words, and 48
+  #     fixed, and its attributes on top. Of 1,024 streams a shard gets 256 on
+  #     average and 200 at 4 sigma, with 2 records each: 400 x 718 = 287,200.
+  # A buffer never reaches the 8 MiB of the size trigger in 2 s.
+  #
+  # Below 2 GiB = 2,147,483,648 bytes stored. The same estimate is above what a
+  # flush stores. A record counts under 800 bytes on average and a point under
+  # 200: 600 x (2,048 x 800 + 8,000 x 200) = 1,943,040,000 bytes.
+  REQUESTS=600
+  SEND_INTERVAL_MS=1000
+  SEND_WINDOW_MAX_S=610
+  LOG_RECORDS=2048
+  LOG_SERVICES=1024
+  BODY_WORDS=80
+  METRIC_SERIES=8000
+  POD_HEX=64
+  # Each round reads every data object, so two are enough.
+  QUERY_ROUNDS=2
+  MAINTAIN_INTERVAL_S=300
+  FOLD_INTERVAL_S=300
+  # From the second scrape. With 12 minutes left at the start it comes a minute
+  # or more into the sending; the fold is due 80 minutes after the hour, one interval
+  # and its jitter later at most, and one more pass and fold take as long again:
+  # 60 + 80 + 5.5 + 5.5 = 151 minutes from the start of an hour, 9,060 s, less the
+  # 600 s of the sending = 8,460.
+  SEALED_TIMEOUT_S=9000
+  # 60 s to be ready + 610 + 120 + 9,000 = 9,790 s, and the queries: 2 x 4 of at
+  # most 30 s each. That is 10,030 s of 10,800.
+  # shellcheck disable=SC2034  # read by spawn in drill-lib.sh
+  LIFE=180m
+fi
+# 60 s to be ready, 610 s of sending, and 42 s for the last flush, if it were on
+# the 40 s clock: 712 s.
+HOUR_NEEDS_S=720
+
 usage() {
   sed -n '/^# usage:/,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 64
@@ -182,6 +264,14 @@ usage() {
 # One line per figure: name, low, high, formula, tab-separated.
 figures() {
   local signal rows queries=$((QUERY_ROUNDS * QUERIES_PER_ROUND))
+  local puts_low=$SHARDS puts_high=$((SHARDS * (SEND_WINDOW_MAX_S / MAX_FLUSH_DELAY_S + 1)))
+  local puts_formula="SHARDS to SHARDS x (SEND_WINDOW_MAX_S / MAX_FLUSH_DELAY_S + 1): one object per flush, flushes by age"
+  if [ "$MODE" = sealed-hour ]; then
+    # A buffer opens with a request and is flushed at 2 s and the next 200 ms
+    # tick. The next one opens with the next request, at most 1 s later.
+    puts_low=$((SHARDS * (REQUESTS * SEND_INTERVAL_MS / (MAX_FLUSH_DELAY_S * 1000 + 200 + SEND_INTERVAL_MS))))
+    puts_formula="SHARDS x (600 s / 3.2 s) to ${puts_formula#SHARDS to }"
+  fi
   figure() { printf '%s\t%s\t%s\t%s\n' "$@"; }
   figure send_window_seconds 0 "$SEND_WINDOW_MAX_S" "at most SEND_WINDOW_MAX_S"
   for signal in logs metrics; do
@@ -200,9 +290,7 @@ figures() {
     # flush once its oldest row is MAX_FLUSH_DELAY_S old, so two flushes of a
     # shard are at least that far apart and all but the last open inside the
     # send window. The rows are too few for the 8 MiB size trigger.
-    figure "data_puts_$signal" "$SHARDS" \
-      "$((SHARDS * (SEND_WINDOW_MAX_S / MAX_FLUSH_DELAY_S + 1)))" \
-      "SHARDS to SHARDS x (SEND_WINDOW_MAX_S / MAX_FLUSH_DELAY_S + 1): one object per flush, flushes by age"
+    figure "data_puts_$signal" "$puts_low" "$puts_high" "$puts_formula"
   done
   figure queries_sent "$queries" "$queries" "QUERY_ROUNDS x QUERIES_PER_ROUND"
   figure queries_answered "$queries" "$queries" "queries sent: each with the expected answer"
@@ -215,6 +303,42 @@ figures() {
   figure ledger_exit_json 0 0 "ravel-cli cost ledger --json exits 0"
   figure ledger_exit_markdown 0 0 "ravel-cli cost ledger exits 0"
   figure bill_line 1 1 "the line \"no bill joined\", once"
+  if [ "$MODE" = sealed-hour ]; then sealed_figures "$puts_low" "$puts_high"; fi
+}
+
+# sealed_figures LOW HIGH: the figures of the hour's merge and fold, for LOW to
+# HIGH data objects of each signal. S is SHARDS, M and L the data objects of
+# metrics and logs. The server maintains one tenant.
+sealed_figures() {
+  local low=$1 high=$2 merges=$((2 * SHARDS)) signal
+  # N / D to five decimals: the low end of a band rounded down, the high end up.
+  down() { printf '%d.%05d' $(($1 / $2)) $(($1 % $2 * 100000 / $2)); }
+  up() { printf '%d.%05d' $(($1 / $2)) $((($1 % $2 * 100000 + $2 - 1) / $2)); }
+  for signal in logs metrics; do
+    figure "merges_$signal" "$SHARDS" "$SHARDS" "S: one merge for each shard of the hour"
+  done
+  figure compaction_gets_per_input \
+    "$(down $((6 * low + 3 * high + merges)) $((low + high)))" "$(up $((6 * high + 3 * low + merges + SHARDS)) $((low + high)))" \
+    "(6M + 3L + 2S to 3S) / (M + L)"
+  figure compaction_gets_besides_inputs "$merges" "$((merges + SHARDS))" \
+    "GETs - 6M - 3L = 2S to 3S: the format floor once a merge, and the bloom scope at most once a logs merge"
+  figure compaction_puts_per_merge 4 4 "claim, merged object, compaction record, claim completed"
+  figure compaction_puts_per_input "$(down $((4 * merges)) $((2 * high)))" "$(up $((4 * merges)) $((2 * low)))" \
+    "4 x 2S / (M + L)"
+  figure fold_compaction_records_read "$merges" "$merges" "2S: one compaction record for each shard and signal"
+  figure fold_reads_per_commit_record 1 1 "the fold looks each commit record of the hour up once"
+  figure fold_gets_per_commit_record 0 0 "none: the queries of the run left every commit record in the record cache the fold shares"
+  figure maintenance_pass_delimited_lists "$((3 * SHARDS + 3))" "$((3 * SHARDS + 3))" \
+    "1 + 3S + 2 x (3 - G), G = 2 signals sent"
+  figure maintenance_pass_lists "$((28 + 7 * SHARDS))" "$((28 + 7 * SHARDS))" \
+    "2 + 26 + 7S: 3 for metrics and 4 for logs of each shard of the one hour that holds data"
+  figure compaction_pass_delimited_lists 1 1 "the shards of the query audit"
+  figure compaction_pass_lists "$merges" "$merges" "2S: each shard and signal of the hour is planned again"
+  figure fold_tick_delimited_lists 1 1 "one for each signal and fold"
+  figure fold_tick_lists_metrics 1 1 "the pending erasures, by the metrics fold alone"
+  figure ledger_exit_sealed_json 0 0 "ravel-cli cost ledger --json exits 0, second scrape to third"
+  figure ledger_exit_sealed_markdown 0 0 "ravel-cli cost ledger exits 0, second scrape to third"
+  figure stored_bytes 1 2147483648 "at most 2 GiB in the bucket for the tenant, merged objects included"
 }
 
 refuse() {
@@ -224,7 +348,7 @@ refuse() {
 
 # bill_join DIR FILE...: the join of one delivery with the run in DIR.
 bill_join() {
-  local dir=$1 cli from to profile band1 band2 file line named code=0
+  local dir=$1 cli from to profile band1 band2 file line named after=after.prom code=0
   local -a join=()
   shift
   cli=$(realpath -m "${COST_LEDGER_CLI:-${CARGO_TARGET_DIR:-$ROOT/target}/release/ravel-cli}")
@@ -232,6 +356,10 @@ bill_join() {
   [ -n "${RAVEL_S3_BUCKET:-}" ] || refuse "RAVEL_S3_BUCKET is not set"
   for file in before.prom after.prom inventory.json run.txt; do
     [ -f "$dir/$file" ] || refuse "$dir has no $file: it is not a finished run"
+  done
+  # The hours of a sealed-hour run hold what came after its second scrape too.
+  for file in last.prom sealed.prom; do
+    if [ -f "$dir/$file" ]; then after=$file; fi
   done
   from=${COST_LEDGER_BILL_FROM:-$(sed -n 's/^bill from: //p' "$dir/run.txt")}
   to=${COST_LEDGER_BILL_TO:-$(sed -n 's/^bill to: //p' "$dir/run.txt")}
@@ -250,7 +378,7 @@ bill_join() {
   fi
   band1=${COST_LEDGER_BILL_BAND_TIER1:-$band1}
   band2=${COST_LEDGER_BILL_BAND_TIER2:-$band2}
-  join=(--before "$dir/before.prom" --after "$dir/after.prom" --inventory "$dir/inventory.json"
+  join=(--before "$dir/before.prom" --after "$dir/$after" --inventory "$dir/inventory.json"
     --store-cost-profile "$profile" --bill-bucket "$RAVEL_S3_BUCKET" --bill-from "$from" --bill-to "$to"
     --bill-band-tier1 "$band1" --bill-band-tier2 "$band2")
   for file in "$@"; do
@@ -271,6 +399,11 @@ bill_join() {
   fi
   exit "$code"
 }
+
+case "$MODE" in
+  short | sealed-hour) ;;
+  *) refuse "COST_LEDGER_MODE is short or sealed-hour, not $MODE" ;;
+esac
 
 OUT=
 case "${1:-}" in
@@ -320,6 +453,9 @@ REGION_PROFILE=${COST_LEDGER_REGION_PROFILE:-}
 if [ -n "$REGION_PROFILE" ]; then
   REGION_PROFILE=$(realpath -m "$REGION_PROFILE")
   [ -f "$REGION_PROFILE" ] || refuse "no profile at $REGION_PROFILE"
+fi
+if [ "$MODE" = sealed-hour ] && [ -n "${COST_LEDGER_TENANT_HASH_KEY_FILE:-}" ]; then
+  refuse "the figures of sealed-hour are for a bucket with the unkeyed tenant hash: on a keyed one a merge also writes a count index"
 fi
 [ ! -e "$OUT" ] || refuse "$OUT exists: a run writes to a new directory"
 for port in "$PORT" "$((PORT + 1))"; do
@@ -396,6 +532,7 @@ STARTED=$(utc)
   echo "commit: ${COST_LEDGER_COMMIT:-$(git -C "$ROOT" rev-parse HEAD)}"
   echo "store: ${RAVEL_S3_ENDPOINT:-AWS S3}, region $RAVEL_S3_REGION"
   echo "server: --mode all --shards $SHARDS --metrics-tenant-labels --maintain-interval-secs $MAINTAIN_INTERVAL_S --fold-interval-secs $FOLD_INTERVAL_S"
+  if [ "$MODE" != short ]; then echo "mode: $MODE"; fi
   echo "started: $STARTED"
 } > "$OUT/run.txt"
 cat "$OUT/run.txt"
@@ -431,6 +568,25 @@ if [ "$(python3 -c 'import json, sys; print(json.load(sys.stdin)["total"]["objec
   "$CLI" --store s3 store qualify > "$OUT/qualify.log" 2>&1 || die "store qualify failed (see $OUT/qualify.log)"
 fi
 
+# Sets HOUR_END, the end of an hour that has room for the sending, and returns in
+# that hour.
+wait_for_hour() {
+  local now plan left
+  while true; do
+    now=$(utc)
+    plan=$(python3 "$CLIENT" hour --now "$now" --need "$HOUR_NEEDS_S") || die "could not tell the hour of $now"
+    left=${plan%% *}
+    HOUR_END=${plan#* }
+    if [ "$left" -eq 0 ]; then return 0; fi
+    say "the hour has $left s left at $now, and the sending needs $HOUR_NEEDS_S: waiting for the next hour"
+    sleep "$left"
+  done
+}
+if [ "$MODE" = sealed-hour ]; then
+  wait_for_hour
+  echo "ingest hour ends: $HOUR_END" | tee -a "$OUT/run.txt"
+fi
+
 (
   umask 077
   echo "$(openssl rand -hex 24)=$TENANT" > "$PRIVATE/token"
@@ -448,19 +604,35 @@ echo "first scrape: $(utc)" | tee -a "$OUT/run.txt"
 say "sending $REQUESTS log and $REQUESTS metric requests"
 python3 "$CLIENT" send --url "$URL" --token-file "$PRIVATE/token" --requests "$REQUESTS" --records "$LOG_RECORDS" \
   --services "$LOG_SERVICES" --series "$METRIC_SERIES" --interval-ms "$SEND_INTERVAL_MS" \
-  --window-max "$SEND_WINDOW_MAX_S" --out "$OUT/client.tsv"
+  --window-max "$SEND_WINDOW_MAX_S" --body-words "$BODY_WORDS" --pod-hex "$POD_HEX" --out "$OUT/client.tsv"
 say "waiting for the last flush"
 python3 "$CLIENT" wait --url "$URL" --for flushed --timeout "$FLUSHED_TIMEOUT_S"
+if [ "$MODE" = sealed-hour ] && [[ ! "$(utc)" < "$HOUR_END" ]]; then
+  die "the last flush came after the hour ended at $HOUR_END, so the rows may be in two hours"
+fi
 # The background wait counts from here, so the passes and folds it waits for
 # also come after the last flush, and it overlaps the queries.
 python3 "$CLIENT" scrape --url "$URL" --out "$PRIVATE/flushed.prom"
 say "sending $((QUERY_ROUNDS * QUERIES_PER_ROUND)) queries"
 python3 "$CLIENT" query --url "$URL" --token-file "$PRIVATE/token" --rounds "$QUERY_ROUNDS" \
   --rows "$((REQUESTS * LOG_RECORDS))" --series "$METRIC_SERIES" --out "$OUT/client.tsv"
-say "waiting until the server has run two maintenance passes and two folds of this tenant since the last flush"
-python3 "$CLIENT" wait --url "$URL" --for background --since "$PRIVATE/flushed.prom" --timeout "$BACKGROUND_TIMEOUT_S"
+if [ "$MODE" = short ]; then
+  say "waiting until the server has run two maintenance passes and two folds of this tenant since the last flush"
+  python3 "$CLIENT" wait --url "$URL" --for background --since "$PRIVATE/flushed.prom" --timeout "$BACKGROUND_TIMEOUT_S"
+fi
 python3 "$CLIENT" scrape --url "$URL" --out "$OUT/after.prom"
 echo "second scrape: $(utc)" | tee -a "$OUT/run.txt"
+code=0
+if [ "$MODE" = sealed-hour ]; then
+  say "waiting until the hour that ends at $HOUR_END is merged and folded, and one more pass and fold of each signal ended"
+  # A wait that gives up fails the run at its end: the first part is priced first.
+  if python3 "$CLIENT" wait --url "$URL" --for sealed --since "$OUT/after.prom" --hour-end "$HOUR_END" \
+    --shards "$SHARDS" --out "$OUT" --timeout "$SEALED_TIMEOUT_S"; then
+    echo "third scrape: $(utc)" | tee -a "$OUT/run.txt"
+  else
+    code=1
+  fi
+fi
 
 say "stopping ravel-server"
 stop_server
@@ -472,10 +644,13 @@ echo "tenant prefix: t/$HASHED/" | tee -a "$OUT/run.txt"
   > "$OUT/inventory.json" || die "store inventory failed"
 ended
 
+# The scrapes that `ledger` prices.
+FROM=before.prom
+TO=after.prom
 ledger() {
   local name=$1 out=$2 profile=$3 code=0
   shift 3
-  "$CLI" cost ledger --before "$OUT/before.prom" --after "$OUT/after.prom" --inventory "$OUT/inventory.json" \
+  "$CLI" cost ledger --before "$OUT/$FROM" --after "$OUT/$TO" --inventory "$OUT/inventory.json" \
     --store-cost-profile "$OUT/$profile" "$@" > "$out" || code=$?
   printf '%s\t%s\n' "$name" "$code" >> "$OUT/exits.tsv"
 }
@@ -485,8 +660,17 @@ if [ -f "$OUT/profile-region.toml" ]; then
   ledger ledger_region_json "$OUT/ledger-region.json" profile-region.toml --json
   ledger ledger_region_markdown "$OUT/ledger-region.md" profile-region.toml
 fi
+if [ -f "$OUT/sealed.prom" ]; then
+  FROM=after.prom
+  TO=sealed.prom
+  ledger ledger_sealed_json "$OUT/ledger-sealed.json" profile.toml --json
+  ledger ledger_sealed_markdown "$OUT/ledger-sealed.md" profile.toml
+  if [ -f "$OUT/profile-region.toml" ]; then
+    ledger ledger_sealed_region_json "$OUT/ledger-sealed-region.json" profile-region.toml --json
+    ledger ledger_sealed_region_markdown "$OUT/ledger-sealed-region.md" profile-region.toml
+  fi
+fi
 
-code=0
 python3 "$CLIENT" judge --run "$OUT" || code=1
 python3 "$CLIENT" economics --run "$OUT" || code=1
 exit "$code"
