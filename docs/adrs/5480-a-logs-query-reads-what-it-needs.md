@@ -1,6 +1,7 @@
 # ADR-5480: A logs query reads what it needs, not what object size and partition count dictate
 
-Status: Accepted (2026-12-25); partly implemented (decisions 3, 4, 5 and 7, and the first wave amendment).
+Status: Accepted (2026-12-25); implemented (2026-12-31: decisions 3, 4, 5 and 7, and the first wave amendment).
+Decisions 1, 2 and 8 ask for no code here.
 Decision 6 is withdrawn (block queue withdrawal amendment, 2026-12-27).
 The size order is withdrawn (first wave amendment, 2026-12-28).
 Epic #5480. The number is the epic issue number. It changes no persistent

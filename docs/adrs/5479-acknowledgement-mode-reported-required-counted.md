@@ -1,9 +1,8 @@
 # ADR-5479: The acknowledgement mode is reported, can be required, and its losses are counted
 
-Status: Accepted (2026-12-25); partly implemented (decisions 2 to 6, the
-drill of decision 6 as its correction states; decision 7, #5471, is not
-built). Epic #5479. The number is the epic issue
-number. It changes no persistent format and no flush rule. It amends
+Status: Accepted (2026-12-25); implemented (2026-12-26; the drill of
+decision 6 as its correction states). Epic #5479. The number is the epic
+issue number. It changes no persistent format and no flush rule. It amends
 ADR-5361 decisions 1 and 3 and one of its Consequences.
 
 Amends: ADR-5361 (decisions 1 and 3, one Consequence)
