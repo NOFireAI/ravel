@@ -133,6 +133,7 @@ fn config(args: &Args, fixture_dir: PathBuf) -> anyhow::Result<TrialConfig> {
                 })
             })
             .transpose()?,
+        patience: Duration::from_secs(300),
         min_cores: MIN_HOST_CORES,
     };
     if !args.smoke {
@@ -152,6 +153,8 @@ fn config(args: &Args, fixture_dir: PathBuf) -> anyhow::Result<TrialConfig> {
         warmup: Duration::from_millis(500),
         window: Duration::from_secs(3),
         write_rate: Some(args.write_rate.unwrap_or(5.0)),
+        // Its figures decide nothing, so it does not wait for a quiet host.
+        patience: Duration::ZERO,
         min_cores: 3,
         ..full
     })

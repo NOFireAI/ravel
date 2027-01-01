@@ -23,8 +23,6 @@ const RATE_TOLERANCE: f64 = 0.10;
 const RATE_ATTEMPTS: usize = 6;
 const CALIBRATION_WARMUP: Duration = Duration::from_secs(4);
 const CALIBRATION_WINDOW: Duration = Duration::from_secs(12);
-/// Longest wait for other work on the host to end before a cell.
-const PATIENCE: Duration = Duration::from_secs(300);
 
 struct Trial<'a> {
     config: &'a TrialConfig,
@@ -80,7 +78,7 @@ impl Trial<'_> {
             warmup: CALIBRATION_WARMUP.min(self.config.warmup),
             window: CALIBRATION_WINDOW.min(self.config.window),
             write_rate: rate,
-            patience: PATIENCE,
+            patience: self.config.patience,
         };
         let run = self.cell(cell, &load)?;
         if run.writes_refused + run.writes_failed > 0 {
@@ -300,7 +298,7 @@ pub fn run_trial(
         warmup: config.warmup,
         window: config.window,
         write_rate: rate,
-        patience: PATIENCE,
+        patience: config.patience,
     };
     let mut cells_here = 0;
     loop {

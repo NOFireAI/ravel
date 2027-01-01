@@ -159,6 +159,11 @@ pub fn ensure_fixture(
         return Ok(index);
     }
     std::fs::create_dir_all(dir)?;
+    // The objects of another shape are about to be overwritten.
+    match std::fs::remove_file(dir.join(INDEX_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     runtime.block_on(build(dir, config))
 }
 
