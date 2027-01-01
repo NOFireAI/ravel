@@ -652,6 +652,19 @@ impl Default for RlogChunkOrder {
     }
 }
 
+/// When a request's byte-budget charge comes back ([`crate::IngestByteBudget`],
+/// ADR-5567 decision 1). Either way the request is charged once, whole.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IngestBudgetRefund {
+    /// The whole charge comes back at once, when the last flush holding any of
+    /// the request's rows has ended.
+    #[default]
+    Request,
+    /// Each shard's part of the charge comes back when the flush holding that
+    /// shard's rows ends, by a published commit record or by a failure.
+    ShardPiece,
+}
+
 /// All fields are overridable; defaults match the dev-sizing table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngestConfig {
@@ -879,6 +892,9 @@ pub struct IngestConfig {
     /// process setting, not a persisted record; `--no-declared-stat-aggregates`
     /// sets it on ravel-server's logs pipeline and on `ravel-cli load`.
     pub emit_declared_stat_aggregates: bool,
+    /// When a request's byte-budget charge comes back. Default
+    /// [`IngestBudgetRefund::Request`].
+    pub budget_refund: IngestBudgetRefund,
 }
 
 /// The three `CatalogConfig` values ravel-catalog's `sealed_watermark_hour`
@@ -981,6 +997,7 @@ impl Default for IngestConfig {
             flush_object_backstop_multiple: OBJECT_BACKSTOP_TARGET_MULTIPLE,
             fold_seal: FoldSealMargin::default(),
             emit_declared_stat_aggregates: true,
+            budget_refund: IngestBudgetRefund::Request,
         }
     }
 }

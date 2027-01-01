@@ -1,8 +1,9 @@
-//! What ingest does today while the object store holds PUTs (ADR-5567, issue
-//! #5967): an open-loop load of 128 MiB/s on the columnar logs path, against a
-//! store that holds the PUTs of chosen flushes inside a window. Every wait is
-//! on tokio's paused clock. The figures are exact values of the code as it is,
-//! for a later change of the refund rule or of the permits to be read against.
+//! What ingest does while the object store holds PUTs (ADR-5567, issues #5967
+//! and #5977): an open-loop load of 128 MiB/s on the columnar logs path,
+//! against a store that holds the PUTs of chosen flushes inside a window. Every
+//! wait is on tokio's paused clock. The tests of today's behaviour run the
+//! default refund rule, and their figures are exact values of the code as it
+//! is; the tests of the refund by shard piece set their rule.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
@@ -15,9 +16,9 @@ use common::{FlushPut, Hold, HoldRule, PutClass, TokioClock, WindowFaultStore, t
 use ravel_commit::record;
 use ravel_commit::rng::SeededRng;
 use ravel_ingest::{
-    AckedLossCause, Clock, IndexedFieldsOverlay, IngestByteBudget, IngestByteBudgetLimit,
-    IngestConfig, LogIngestMetricsSnapshot, LogIngestRouter, LogWriteError, NoIndexedFields,
-    PendingAckBudget, WriteMode, est_columnar_log_batch_object_bytes,
+    AckedLossCause, Clock, IndexedFieldsOverlay, IngestBudgetRefund, IngestByteBudget,
+    IngestByteBudgetLimit, IngestConfig, LogIngestMetricsSnapshot, LogIngestRouter, LogWriteError,
+    NoIndexedFields, PendingAckBudget, WriteMode, est_columnar_log_batch_object_bytes,
 };
 use ravel_logseg::{ColumnarLogBatch, LogRecord, stream_attrs_bytes};
 use ravel_object_store::memory::MemoryStore;
@@ -218,8 +219,33 @@ struct Run {
 struct Submitted {
     sent_ns: i64,
     done_ns: i64,
-    /// The budget's gauge right after the admission.
-    outcome: Result<u64, LogWriteError>,
+    /// The budget's gauge right after the admission, or the refusal with what
+    /// was held then.
+    outcome: Result<u64, (LogWriteError, Held)>,
+}
+
+/// The budget's gauge and the acknowledged rows in no commit record, read
+/// together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    gauge: u64,
+    unwritten: u64,
+}
+
+impl Held {
+    fn read(router: &LogIngestRouter, budget: &IngestByteBudget) -> Self {
+        Held {
+            gauge: budget.in_flight_bytes(),
+            unwritten: router.metrics_snapshot().acked_rows.unwritten,
+        }
+    }
+}
+
+/// What a run held at two moments.
+struct Readings {
+    first_refusal: Option<Held>,
+    /// At the time since the window opened that the test asked for.
+    asked: Option<Held>,
 }
 
 /// Sends one request every [`REQUEST_EVERY`], each from a task of its own,
@@ -228,10 +254,29 @@ struct Submitted {
 /// refusal, the gauge returns to 0, no flush is abandoned, and every admitted
 /// row is in a committed object.
 async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> Run {
+    drive_and_read(config, window, rules, None).await.0
+}
+
+/// [`drive`], with what was held at the first refusal and `read_at` after the
+/// window opens.
+async fn drive_and_read(
+    config: IngestConfig,
+    window: Duration,
+    rules: Vec<HoldRule>,
+    read_at: Option<Duration>,
+) -> (Run, Readings) {
     let open = LOAD_START + WARM_UP;
     let rig = Rig::new(config, open, open + window, rules);
     let batch = request();
     let rows = batch.num_rows as u64;
+
+    let asked = read_at.map(|read_at| {
+        let (clock, router, budget) = (rig.clock.clone(), rig.router.clone(), rig.budget.clone());
+        tokio::spawn(async move {
+            clock.sleep(open + read_at).await;
+            Held::read(&router, &budget)
+        })
+    });
 
     let requests = (WARM_UP + LOAD_AFTER_OPEN).as_micros() / REQUEST_EVERY.as_micros();
     let mut submits = JoinSet::new();
@@ -247,7 +292,10 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
             let outcome = submit(&router, batch).await;
             Submitted {
                 sent_ns,
-                outcome: outcome.map(|()| budget.in_flight_bytes()),
+                outcome: match outcome {
+                    Ok(()) => Ok(budget.in_flight_bytes()),
+                    Err(error) => Err((error, Held::read(&router, &budget))),
+                },
                 done_ns: clock.now_ns(),
             }
         });
@@ -256,7 +304,7 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
     let open_ns = rig.clock.at(open);
     let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
     let (mut admitted, mut peak_bytes, mut longest_ns) = (0, 0, 0);
-    let mut first_refusal_ns: Option<i64> = None;
+    let mut first_refusal: Option<(i64, Held)> = None;
     let mut lines_by_second = vec![0; window.as_secs() as usize];
     for submitted in submits.join_all().await {
         longest_ns = longest_ns.max(submitted.done_ns - submitted.sent_ns);
@@ -270,10 +318,11 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
                     *lines += rows;
                 }
             }
-            Err(error) => {
+            Err((error, held)) => {
                 *refusals.entry(format!("{error:?}")).or_insert(0) += 1;
-                let first = first_refusal_ns.get_or_insert(since_open_ns);
-                *first = since_open_ns.min(*first);
+                if first_refusal.is_none_or(|(first_ns, _)| since_open_ns < first_ns) {
+                    first_refusal = Some((since_open_ns, held));
+                }
             }
         }
     }
@@ -292,7 +341,7 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
     let run = Run {
         figures: Figures {
             refused,
-            first_refusal_ms: first_refusal_ns.map(|ns| ns / 1_000_000),
+            first_refusal_ms: first_refusal.map(|(ns, _)| ns / 1_000_000),
             peak_bytes,
             deferred: metrics.flush_trigger_deferred_total,
             holds: puts.holds,
@@ -314,7 +363,45 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
     assert_eq!(abandoned(&metrics), 0);
     assert_eq!(puts.started, puts.finished);
     assert_eq!(rig.committed_rows().await, admitted, "rows in the store");
-    run
+    let readings = Readings {
+        first_refusal: first_refusal.map(|(_, held)| held),
+        asked: match asked {
+            Some(asked) => Some(asked.await.expect("read")),
+            None => None,
+        },
+    };
+    (run, readings)
+}
+
+/// The byte budget's charge for one shard's piece of [`request`]: the four
+/// pieces have the same rows and the same bytes.
+async fn charge_per_piece() -> u64 {
+    let rig = Rig::new(config(8), Duration::ZERO, Duration::ZERO, Vec::new());
+    submit(&rig.router, request()).await.expect("admitted");
+    let charge = rig.budget.in_flight_bytes();
+    assert!(charge.is_multiple_of(u64::from(SHARDS)));
+    charge / u64::from(SHARDS)
+}
+
+/// Whether the gauge is the charge of the rows in no commit record, whose
+/// pieces are buffered and stored whole.
+fn gauge_is_the_unwritten_charge(held: Held, per_piece: u64) -> bool {
+    let rows = ROWS_PER_PIECE as u64;
+    held.unwritten.is_multiple_of(rows) && held.gauge == held.unwritten / rows * per_piece
+}
+
+fn by_shard_piece(permits: u32) -> IngestConfig {
+    IngestConfig {
+        budget_refund: IngestBudgetRefund::ShardPiece,
+        ..config(permits)
+    }
+}
+
+/// `peak` of a run is at full size between 260 and 350 MiB.
+fn assert_peak_in_band(peak: u64) {
+    let (full, mib) = (peak * SCALE as u64, MIB as u64);
+    let band = 260 * mib..=350 * mib;
+    assert!(band.contains(&full), "peak {full} bytes at full size");
 }
 
 const EIGHT_SECONDS: Duration = Duration::from_secs(8);
@@ -472,6 +559,125 @@ async fn one_stalled_shard_refuses_requests_today() {
         lines_by_second: vec![7_040, 7_040, 7_040, 5_280, 0, 0, 0, 0],
     };
     assert_eq!(run, today);
+}
+
+/// The fault of [`one_stalled_shard_refuses_requests_today`]: shard 2 keeps only
+/// its own bytes charged, and no request is refused.
+#[tokio::test(start_paused = true)]
+async fn one_stalled_shard_does_not_refuse_requests() {
+    let rules = hold(Hold::ToWindowEndThenStore, |put| put.shard == 2);
+    let run = drive(by_shard_piece(8), EIGHT_SECONDS, rules).await;
+    assert_eq!(run.figures.refused, 0);
+    assert_eq!(run.figures.holds, 7);
+    assert_peak_in_band(run.figures.peak_bytes);
+    let pinned = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 19_286_144,
+        deferred: 416,
+        holds: 7,
+        put_retries: 0,
+        flushes: 493,
+        data_puts: 493,
+        commit_puts: 493,
+        puts_in_window: 199,
+        most_open: 7,
+    };
+    assert_eq!(run.figures, pinned);
+}
+
+/// The fault of [`held_commit_records_refuse_requests_today`]. The rows whose
+/// data object is stored and whose commit record is not stay charged.
+#[tokio::test(start_paused = true)]
+async fn refund_waits_for_the_commit_record() {
+    let rules = hold(Hold::ToWindowEndThenStore, |put| {
+        put.class == PutClass::Commit && put.shard == 2
+    });
+    let four_seconds = Some(Duration::from_secs(4));
+    let (run, read) = drive_and_read(by_shard_piece(32), EIGHT_SECONDS, rules, four_seconds).await;
+    assert_eq!(run.figures.refused, 0);
+    assert_peak_in_band(run.figures.peak_bytes);
+    let held = read.asked.expect("asked for a reading");
+    let per_piece = charge_per_piece().await;
+    assert!(gauge_is_the_unwritten_charge(held, per_piece), "{held:?}");
+    let pinned = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 19_286_144,
+        deferred: 27,
+        holds: 31,
+        put_retries: 0,
+        flushes: 511,
+        data_puts: 511,
+        commit_puts: 511,
+        puts_in_window: 253,
+        most_open: 31,
+    };
+    assert_eq!(run.figures, pinned);
+    assert_eq!(held.unwritten, 8_800);
+}
+
+/// Every PUT is held for 3, 5 and 8 s. What fills the ceiling is rows that are
+/// not stored, so the refund by shard piece refuses as the refund by request
+/// does. Each run has a thread and a paused runtime of its own.
+#[test]
+fn a_full_outage_refuses_when_unwritten_rows_fill_the_ceiling() {
+    fn paused<T>(run: impl Future<Output = T>) -> T {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().start_paused(true).build();
+        runtime.expect("runtime").block_on(run)
+    }
+    let outage = |config: IngestConfig, seconds: u64| {
+        std::thread::spawn(move || {
+            let rules = hold(Hold::ToWindowEndThenStore, |_| true);
+            let window = Duration::from_secs(seconds);
+            let (run, read) = paused(drive_and_read(config, window, rules, None));
+            (run.figures, read.first_refusal)
+        })
+    };
+    let per_piece = paused(charge_per_piece());
+    let pinned = |refused, peak_bytes, deferred, flushes| Figures {
+        refused,
+        first_refusal_ms: (refused > 0).then_some(3_750),
+        peak_bytes,
+        deferred,
+        holds: 28,
+        put_retries: 0,
+        flushes,
+        data_puts: flushes,
+        commit_puts: flushes,
+        puts_in_window: 28,
+        most_open: 7,
+    };
+    let windows = [
+        (3, pinned(0, 27_671_424, 384, 496)),
+        (5, pinned(104, FULL_GAUGE, 564, 468)),
+        (8, pinned(344, FULL_GAUGE, 624, 420)),
+    ];
+    let runs = windows.map(|(seconds, pinned)| {
+        let by_request = outage(config(8), seconds);
+        let by_piece = outage(by_shard_piece(8), seconds);
+        (seconds, pinned, by_request, by_piece)
+    });
+    for (seconds, pinned, by_request, by_piece) in runs {
+        let (by_request, _) = by_request.join().expect("refund by request");
+        let (by_piece, held) = by_piece.join().expect("refund by shard piece");
+        assert!(by_request.peak_bytes <= BUDGET as u64);
+        assert!(by_piece.peak_bytes <= BUDGET as u64);
+        match (by_request.first_refusal_ms, by_piece.first_refusal_ms) {
+            (Some(request), Some(piece)) => {
+                assert!((request..=request + 500).contains(&piece), "{seconds} s");
+            }
+            (None, None) => {}
+            other => panic!("{seconds} s: only one rule refuses: {other:?}"),
+        }
+        assert_eq!(held.is_some(), by_piece.refused > 0);
+        if let Some(held) = held {
+            assert!(gauge_is_the_unwritten_charge(held, per_piece), "{held:?}");
+        }
+        assert_eq!(by_request, pinned, "{seconds} s, refund by request");
+        assert_eq!(by_piece, pinned, "{seconds} s, refund by shard piece");
+    }
 }
 
 /// Only the commit PUTs of shard 2 are held, with permits to spare.

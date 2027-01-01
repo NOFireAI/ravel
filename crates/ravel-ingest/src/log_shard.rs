@@ -134,6 +134,11 @@ impl ShardRecords {
     pub(crate) fn len(&self) -> usize {
         self.records.len()
     }
+
+    /// The [`est_record_bytes`] sum of the records.
+    pub(crate) fn est_bytes(&self) -> usize {
+        self.est_bytes
+    }
 }
 
 impl From<Vec<NormalizedLogRecord>> for ShardRecords {
