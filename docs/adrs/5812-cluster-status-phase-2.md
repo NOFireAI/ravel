@@ -1,14 +1,13 @@
 # ADR-5812: Cluster status phase 2: version, mode, address, draining, gateways
 
-Status: Accepted (2026-12-31); partly built. Decisions 1 to 6 are built (#5838
-to #5842). The `gateways` section of decision 7 is not (#5843).
+Status: Accepted (2026-12-31); implemented (#5838 to #5843).
 Adds an authenticated information block to the two worker registry records
 with no `format_version` change, a drained stamp for maintain workers, a
 record for gateway processes under a new key prefix, and one new flag.
 Migration class C (ADR-0066 decision 4), additive. Two IAM templates change.
 Epic #5812.
 
-Amends: ADR-0055 (the Gateway and Maintain templates, `sys/gateway/workers/`), ADR-0065 (decision 1, the heartbeat payload and the planned stop), ADR-0066 (a `GatewayHeartbeat` row in the R1 table), ADR-1918 (decision 1, the record object), ADR-3130 (decisions 2 and 4), ADR-5647 (decisions 2, 3, 5, 7 and 8, Consequences, when implemented)
+Amends: ADR-0055 (the Gateway and Maintain templates, `sys/gateway/workers/`), ADR-0065 (decision 1, the heartbeat payload and the planned stop), ADR-0066 (a `GatewayHeartbeat` row in the R1 table), ADR-1918 (decision 1, the record object), ADR-3130 (decisions 2 and 4), ADR-5647 (decisions 2, 3, 5, 7 and 8, Consequences)
 
 ## Context
 
@@ -357,7 +356,8 @@ only tests parse an answer. A field with no value is left out, as today
   `heartbeat_unix_ns`, `last_modified_unix_ns`, `age_ns`, `version`, `mode`
   and `advertised_address`. As in the other two registries, a key whose
   modification time is past the window is not fetched: its row is `stale` and
-  has only `id`, `last_modified_unix_ns` and the age since then. The command
+  has only `id`, `last_modified_unix_ns` and the age since then (as built, a
+  few more fields: see the as-built amendment below). The command
   fills the section. The route returns it `unavailable` with the new reason
   `admin_role_only`.
 - `ownership` gains the reason `cycle_panicked`. Today a discovery cycle that
@@ -451,3 +451,20 @@ only tests parse an answer. A field with no value is left out, as today
   `docs/guides/operations/deployment.md`, `docs/guides/kubernetes.md`,
   `docs/architecture.md`, and the comments on `WorkerHeartbeat` in
   `sys.proto`.
+
+## Amendment (2027-01-01): the as-built amendment, the rows of the gateways section
+
+<!-- amendment-applies: sections="7. The route and the command: additive fields" pointer="as-built amendment" -->
+
+This is the as-built amendment. The decisions stand. It completes the text of
+decision 7 on the `gateways` section (#5843).
+
+- A row of a key that was not fetched also has its `state`, `stale`, and
+  `"verified": false`.
+- A `drained` row has no `heartbeat_unix_ns` and no `age_ns`, as in the other
+  two registries.
+- A row also has `info_rejected`, which is present only when it is true. The
+  MAC of a gateway record covers its information block, so a reader with the
+  key may be unable to check the MAC of a record whose block it cannot decode
+  or whose block has another version. Without the field, such a row looks like
+  one that was read without a key.

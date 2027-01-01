@@ -8,7 +8,7 @@ issue (new heartbeat fields) is out of scope and needs its own ADR.
 Epic #5647.
 
 Amends: none
-Amended-by: ADR-5812 (when implemented)
+Amended-by: ADR-5812
 
 ## Context
 
@@ -114,6 +114,9 @@ The response is one JSON object with `"schema": 1` and these sections:
 | `ownership` | units per worker, largest share over the mean; unit rows on request (decision 5) | a process that runs the maintenance loop |
 | `claims` | compaction claims this process holds now: unit, hour, age, lease, renewals | a process that runs the maintenance loop |
 
+(`schema` is now 2, and there is a sixth section, `gateways`: see the phase 2
+amendment below.)
+
 Each section has a `status`, one of three values:
 
 - `ok`: the content comes from the latest read and that read succeeded.
@@ -124,7 +127,8 @@ Each section has a `status`, one of three values:
 
 `reason` comes from a fixed list: `not_maintaining`,
 `not_distributed_query`, `not_read_yet`, `store_error` (the command adds two:
-see the as-built amendment below). A section that could
+see the as-built amendment below; the phase 2 amendment adds
+`cycle_panicked` and `admin_role_only`). A section that could
 not be read is present and marked. It is never an empty list that reads as
 "none".
 
@@ -193,7 +197,8 @@ A maintain record is reported as:
   `missing_mac`, `malformed`, `oversize`).
 
 `stale_stamp` still counts in `ravel_maintain_worker_record_rejects_total`
-as today. A stale entry leaves the answer when its key is reaped.
+as today. A stale entry leaves the answer when its key is reaped. (A maintain
+record can now be `drained` too: see the phase 2 amendment below.)
 
 A query worker record has the same states, plus `drained` for a record that
 carries the drained stamp: a worker that stopped on purpose. A query worker
@@ -236,7 +241,9 @@ and the skew then cover the enumerated units only, and the section says so.
 A cycle whose `t/` listing failed publishes no enumeration, only the failure.
 The section is then `degraded` on the previous cycle's enumeration, or
 `unavailable` with `store_error` when there is none. `not_read_yet` means no
-cycle has finished since the process started.
+cycle has finished since the process started. (A cycle that panics is
+reported in the same way with its own reason: see the phase 2 amendment
+below.)
 
 The default answer holds per-worker unit counts and the largest share over
 the mean. Unit rows are returned only for `?tenant_hash=<32 hex>`, so one
@@ -302,6 +309,8 @@ amendment below.)
   store.
 - The sections it cannot answer carry their own reasons: see the as-built
   amendment below.
+- It reads the gateway process records too, and verifies them with the key of
+  `--tenant-hash-key-file`: see the phase 2 amendment below.
 
 ### 8. Store requests, pre-registered
 
@@ -314,7 +323,8 @@ amendment below.)
 | `cluster status`, claims | LIST pages up to the page cap, one GET per key with mtime inside 24 h up to the GET cap |
 | `cluster status --tenant` | plus that tenant's shard count reads |
 
-Tests pin each row as an exact count on a recording store.
+Tests pin each row as an exact count on a recording store. (The command's
+workers row now covers a third prefix: see the phase 2 amendment below.)
 
 ## Rejected alternatives
 
@@ -372,7 +382,7 @@ Tests pin each row as an exact count on a recording store.
   it was skipped by mtime. At the default interval a maintaining process
   stopped for more than six minutes is absent, not stale.
 - Gateways appear nowhere: they write no record. That stays a Phase 2 gap
-  and the guide says so.
+  and the guide says so. (No longer true: see the phase 2 amendment below.)
 - The `watch` channel of ids becomes a channel of snapshots; fold, compat
   maintain and the discovery loop read the id list from it.
 - `ravel-fleet` gains three read-only entry points and the key file parser.
@@ -445,3 +455,44 @@ status` (#5652). The decisions stand. These points correct or complete their tex
   without data from one whose signals have no recorded shard count.
 - **Consequences.** An `ok` or `degraded` section carries `age_ns`. An
   `unavailable` section has no content and so no age.
+
+## Amendment (2027-01-01): the phase 2 amendment (ADR-5812, issues #5838 to #5843)
+
+<!-- amendment-applies: sections="2. The answer is made of sections, and each section says whether it is complete|3. The handler issues no store request|5. Ownership comes from the loop's last enumeration|7. `ravel-cli cluster status` reads the bucket and writes nothing|8. Store requests, pre-registered|Consequences" pointer="phase 2 amendment" -->
+
+This is the phase 2 amendment. ADR-5812 adds fields to the records that the
+status reads, and a record for gateway processes. The route still takes no
+credential and still issues no store request.
+
+- **Decision 2.** `schema` is 2. A sixth section, `gateways`, lists the
+  records of processes that serve ingest and run no maintenance loop. The
+  fixed list of reasons gains `cycle_panicked` and `admin_role_only`. The route
+  returns `gateways` as `unavailable` with `admin_role_only` in every mode:
+  of the shipped storage roles only Admin may read those records. The command
+  fills it. A process still answers `responder` in every mode, and `responder`
+  gains `advertised_address`.
+- **Decision 3.** A maintain record can be `drained`, as a query worker record
+  can: the worker stopped on purpose and is in no live set. Its row has no
+  heartbeat time and no age. A worker row also carries `version` and `mode`,
+  and a maintain row `advertised_address`, out of an information block in the
+  record. A block that the reader refuses leaves those fields out, sets
+  `info_rejected` and changes nothing else in the row. The process start of a
+  query worker, which this ADR's Context calls unavailable, comes from the same
+  block.
+- **Decision 5.** A discovery cycle that panics is published as a failure with
+  the reason `cycle_panicked`. The section is then `degraded` on the last
+  enumeration, or `unavailable` when there is none. This replaces the last
+  sentence of the as-built amendment's point on decision 5.
+- **Decision 7.** The command also reads `sys/gateway/workers/`, and verifies
+  those records with the deployment key of its top-level
+  `--tenant-hash-key-file`. It reads that flag without `--tenant` too. Without
+  the key a gateway row is `"verified": false`. A row can be unverified with the
+  key as well: when the information block does not decode or has another
+  version, the record's MAC may not be checkable. The row then has
+  `info_rejected`, which ADR-5812 decision 7 does not list for gateways.
+- **Decision 8.** The workers row of the command covers three prefixes:
+  `sys/gateway/workers/` costs its LIST pages and one range GET per key with a
+  fresh mtime. The two heartbeat ticks and the route are unchanged.
+- **Consequences.** A gateway process is visible to the command, and not to the
+  route of any other process. A process with `--mode query` and without
+  `--distributed-query` still writes no record and appears nowhere.
