@@ -444,8 +444,8 @@ struct TenantState {
     /// The time of the first cycle of the current unbroken run of quiet
     /// reconciliation cycles, or `None` when the last cycle was not quiet
     /// (ADR-0057, 2027-01-01 amendment). A cycle is quiet when the tenant has
-    /// no active series or stream, no unreported flow and a byte-rate share
-    /// above zero, and every snapshot PUT of the cycle succeeded.
+    /// no active series or stream, no unreported flow and no rate share
+    /// of zero, and every snapshot PUT of the cycle succeeded.
     quiet_since_ns: Option<i64>,
 }
 
@@ -887,9 +887,13 @@ impl AdmissionController {
                 && byte_delta == 0
                 && creation_delta == 0
                 // A rate share of zero refills nothing, and only a cycle can
-                // raise it: a tenant left out with one would be rejected until
-                // the process restarts.
-                && state.byte_rate.is_none_or(|bucket| bucket.rate_per_sec > 0);
+                // raise it. A tenant left out with one for bytes would be
+                // rejected until the process restarts, and with one for new
+                // identities it would lose them until the next cycle.
+                && [state.byte_rate, state.creation_rate]
+                    .iter()
+                    .flatten()
+                    .all(|bucket| bucket.rate_per_sec > 0);
             if quiet {
                 let since_ns = *state.quiet_since_ns.get_or_insert(now_ns);
                 // Signed, so a clock that stepped back behind the start of the

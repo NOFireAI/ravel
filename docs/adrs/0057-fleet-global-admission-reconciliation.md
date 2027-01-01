@@ -480,7 +480,8 @@ Built in #5890. The tests are in `crates/ravel-ingest/src/reconcile.rs`:
 `one_process_that_resumes_beside_an_active_one_stays_within_twice_the_cap`,
 `two_processes_idle_since_the_same_cycle_resume_with_equal_shares`,
 `a_tenant_with_only_rejected_requests_becomes_idle`,
-`a_tenant_with_a_rate_share_of_zero_does_not_become_idle` and
+`a_tenant_with_a_rate_share_of_zero_does_not_become_idle`,
+`a_tenant_with_a_creation_share_of_zero_does_not_become_idle` and
 `the_first_cycle_after_a_resume_reports_each_byte_once`.
 
 ### Why
@@ -502,9 +503,9 @@ cycle of the last hour:
 - its active series and active streams are zero;
 - no byte was admitted and no identity created since the cycle before;
 - the last snapshot PUT of each of its signals succeeded, and carried zeros;
-- its byte-rate share is above zero. A cap below `N` bytes per second gives a
-  share of zero, which refills nothing. Only a cycle can raise it, and a
-  rejected request does not start one.
+- none of its rate shares is zero. A cap below `N` per second gives a share of
+  zero, which refills nothing. Only a cycle can raise it, and a rejected
+  request does not start one.
 
 For such a tenant the cycle sends no PUT and no LIST. The first cycle after an
 admitted byte reconciles it again. The process keeps the tenant's state, so
