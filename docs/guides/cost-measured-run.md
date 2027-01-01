@@ -271,7 +271,9 @@ replaces those without arithmetic by hand. Five things above are not in
    The other bands are wider: one more GET for each query, or one more request
    for each data object, stays inside them. The other tables are requests by
    task, the unit costs, the background share, and the requests before the
-   first scrape.
+   first scrape. To put the run's figures on this page, commit its
+   `economics.json` as `scripts/bench/cost-runs/<run id>.json`:
+   `scripts/guards/check-cost-figures.py` compares the two.
 4. Price with the region's rates. The script prices a second time when
    `COST_LEDGER_REGION_PROFILE` names a
    [store cost profile](operations/configuration.md); the workflow passes

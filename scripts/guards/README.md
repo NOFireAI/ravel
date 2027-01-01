@@ -521,6 +521,21 @@ than passing for "no pull request open".
   `gates.sh` and CI's doc-scripts job, cases first; cases in
   `scripts/guards/check-rust-image-versions.test.sh`, which reads
   `RUST_IMAGE_GUARD` to pick the script under test.
+- `scripts/guards/check-cost-figures.py [repo-root]`: exits non-zero when an
+  amount of the cost guides does not follow from what it cites (issue #5969).
+  It evaluates each formula of the worked example in
+  `docs/guides/cost-model.md` with the inputs on the page, and compares the
+  30-day amounts, the sum, the amounts of "To scale it" and those of "Rows per
+  object". It compares the request table, the unit costs, the background share
+  and the start of the server in `docs/guides/cost-measured-run.md`, and the
+  query price in `README.md`, with `scripts/bench/cost-runs/<run id>.json`:
+  the `economics.json` of the run that the page names. It does not show that a
+  formula is right; `services/ravel-server/tests/cost_example_scaling.rs`
+  counts requests for that. To cite a new run, commit its `economics.json`
+  under the run's id and change the run id on the page. Exit 1 is a figure
+  that differs or is missing, 2 is a page, table, input or run file that is
+  missing or has another shape, 64 is bad usage. There is no suppression
+  marker. Cases: `scripts/guards/check-cost-figures.test.sh`.
 - `scripts/guards/check-quick-xml-entry-points.sh [Cargo.lock] [deny.toml]`:
   exits non-zero unless deny.toml's RUSTSEC-2026-0194/-0195 ignore comment
   names every direct Cargo.lock parent of an affected quick-xml version,
