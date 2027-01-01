@@ -668,7 +668,7 @@ esac
 
         saved = {"run": cli.run, "mcp_call": cli.mcp_call, "fresh_main": cli.fresh_main}
         cli.run, cli.mcp_call, cli.fresh_main = fake_run, fake_mcp, lambda: "a" * 40
-        env ={"PATH": f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        env = {"PATH": f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}",
                "STUB_DIR": str(self.dir), "RAVEL_EPIC_STATE_DIR": str(self.dir / "state")}
         saved_env = {k: os.environ.get(k) for k in list(env) + ["RAVEL_EPIC_NO_REMOTE"]}
         os.environ.update(env)
@@ -701,6 +701,10 @@ esac
                               ("Measured bottleneck: the catalog looks slow\n" + reduced,
                                ("Measured bottleneck",)),
                               ("Measured bottleneck: none\n", ("Measured bottleneck", "Reduced by")),
+                              ("Measured bottleneck: none measured yet\n" + reduced,
+                               ("Measured bottleneck",)),
+                              ("Measured bottleneck: decode, see #4821 of 2026-12-30, v0.41.0\n" + reduced,
+                               ("Measured bottleneck",)),
                               ("Measured bottleneck: catalog decode, 99.7 % of 47.7 s (#4821)\n",
                                ("Reduced by",)),
                               ("Measured bottleneck: decode, 99.7 %\nReduced by:\n", ("Reduced by",))):
@@ -719,6 +723,8 @@ esac
         for created, body in (
                 ("2027-01-03T00:00:00Z", "**Measured bottleneck:** decode, 99.7 % of 47.7 s (#4821)\n"
                                          "- **Reduced by:** decoding them in parallel\n"),
+                ("2027-01-03T00:00:00Z", "**Measured bottleneck**: 1,842 GETs a query (#4821)\n"
+                                         "**Reduced by**: one range read per part\n"),
                 ("2027-01-03T00:00:00Z", "Measured bottleneck: none, a documentation epic\n"),
                 ("2027-01-02T23:59:59Z", "Epic body\n")):
             self.epic(created, body)
