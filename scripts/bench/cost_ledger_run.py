@@ -6,11 +6,15 @@ usage:
   cost_ledger_run.py send    --url U --token-file F --requests N --records N
                              --services N --series N --interval-ms N
                              --window-max S --out client.tsv
+                             [--body-words N] [--pod-hex N]
   cost_ledger_run.py query   --url U --token-file F --rounds N --rows N
                              --series N --out client.tsv
   cost_ledger_run.py scrape  --url U --out F
   cost_ledger_run.py wait    --url U --for flushed --timeout S
   cost_ledger_run.py wait    --url U --for background --since F --timeout S
+  cost_ledger_run.py wait    --url U --for sealed --since F --hour-end T
+                             --shards N --out DIR --timeout S
+  cost_ledger_run.py hour    --now T --need S
   cost_ledger_run.py bill    --started T --ended T
   cost_ledger_run.py tenant  --scrape F
   cost_ledger_run.py judge   --run DIR
@@ -20,13 +24,20 @@ usage:
 
 send    N OTLP log requests and N OTLP metric requests, in turn, one pair every
          interval-ms, with no ingest-mode header. Stops at the first request
-         that is not acknowledged in full.
+         that is not acknowledged in full. --body-words is the length of a log
+         body, --pod-hex the length of a further label of each metric series.
 query    the queries of QUERIES, N rounds, each checked against its answer.
 wait     flushed: until no acknowledged log or metric row is only in memory.
          background: until two maintenance passes, and two catalog folds each of
          the logs and the metrics of this run's tenant, ended after the scrape F.
          The first of two may have been running at that scrape; the second was
          not. The class Background says how /metrics shows it.
+         sealed: until the ingest hour that ended at T is merged and folded, and
+         one more maintenance pass and one more fold of each signal have ended.
+         The class SealedHour says how /metrics shows it. Writes the scrapes the
+         judge reads to DIR, and last.prom when it gives up.
+hour     "WAIT END": the seconds to wait from T until an hour has S seconds left,
+         0 when this one has, and the end of the hour that then runs.
 bill     the lines "bill from:" and "bill to:" of run.txt: the whole UTC hours
          that hold both times, the end exclusive.
 tenant   the one tenant hash in the admission counters of a scrape.
@@ -50,7 +61,9 @@ Exit: 0 done, 1 refused or failed, 2 or 64 bad usage.
 
 import argparse
 import datetime
+import hashlib
 import http.client
+import itertools
 import json
 import os
 import random
@@ -80,6 +93,21 @@ CALLS = "ravel_store_calls_total"
 ADMITTED = "ravel_admission_admitted_total"
 # Every op of the store families; a scrape has a series for each, zeros included.
 OPS = ("put", "get", "head", "list", "list_delimited", "delete")
+# The signals that have a maintenance unit and a fold loop, sent or not.
+LOOPS = (*SIGNALS, "spans")
+MERGED = "ravel_maintain_hour_publish_lag_seconds_count"
+DISCOVERED = "ravel_maintain_tenants_discovered"
+CACHE_HITS = "ravel_catalog_record_cache_hits_total"
+CACHE_MISSES = "ravel_catalog_record_cache_misses_total"
+STORE_BYTES = "ravel_store_bytes_total"
+SEALED_MODE = "sealed-hour"
+# The shipped interval of maintenance and fold, the least time between the end of
+# a pass and the start of the next full one.
+INTERVAL_S = 300
+# An hour is sealed for the fold this long after its end: max_flush_lifetime 1 h,
+# clock_skew_allowance 5 min and fold_safety_margin 15 min (sealed_watermark_hour
+# in crates/ravel-catalog/src/fold.rs).
+FOLD_SEALED_S = 4800
 
 SCOPE = f_bytes(1, f_str(1, "ravel-cost-ledger-run"))
 WORDS = (
@@ -98,7 +126,7 @@ def die(message):
 # --- payloads ----------------------------------------------------------------
 
 
-def logs_body(seq, records, services, now_ns, rng):
+def logs_body(seq, records, services, now_ns, rng, words=12):
     """One export: `records` records spread over `services` resources, so over
     as many log streams. Every record has a timestamp of its own."""
     out = []
@@ -107,7 +135,7 @@ def logs_body(seq, records, services, now_ns, rng):
         for n in range(service, records, services):
             ts = now_ns + n
             text = "%s id=%016x took=%dms" % (
-                " ".join(rng.choices(WORDS, k=12)),
+                " ".join(rng.choices(WORDS, k=words)),
                 rng.getrandbits(64),
                 rng.randrange(5000),
             )
@@ -127,13 +155,20 @@ def logs_body(seq, records, services, now_ns, rng):
     return b"".join(out)
 
 
-def metrics_body(series, now_ns, rng):
-    """One export: one gauge, one point for each of `series` label sets."""
+def metrics_body(series, now_ns, rng, pod_hex=0):
+    """One export: one gauge, one point for each of `series` label sets. With
+    `pod_hex`, each set has a label `pod` of that many hex digits, at most 64."""
+
+    def pod(n):
+        digits = hashlib.sha256(b"%d" % n).hexdigest()[:pod_hex]
+        return f_bytes(7, kv("pod", digits)) if pod_hex else b""
+
     points = b"".join(
         f_bytes(
             1,
             f_bytes(7, kv("instance", "i-%05d" % n))
             + f_bytes(7, kv("region", "r-%d" % (n % REGIONS)))
+            + pod(n)
             + f_fixed64(3, now_ns)
             + f_double(4, round(rng.uniform(0, 1000), 3)),
         )
@@ -183,8 +218,8 @@ def send(args):
         time.sleep(max(0.0, start + seq * args.interval_ms / 1000 - time.monotonic()))
         now = time.time_ns()
         bodies = {
-            "logs": logs_body(seq, args.records, args.services, now, rng),
-            "metrics": metrics_body(args.series, now, rng),
+            "logs": logs_body(seq, args.records, args.services, now, rng, args.body_words),
+            "metrics": metrics_body(args.series, now, rng, args.pod_hex),
         }
         for signal in SIGNALS:
             sent[signal] += 1
@@ -374,7 +409,7 @@ class Background:
     def see(self, text):
         """(done, state) after the next scrape."""
         stamp = one(text, LAST_PASS)
-        not_scanned = sum(one(text, NOT_SCANNED, signal=s) for s in (*SIGNALS, "spans"))
+        not_scanned = sum(one(text, NOT_SCANNED, signal=s) for s in LOOPS)
         if stamp != self.stamp:
             self.stamp = stamp
             self.passes += not_scanned == 0
@@ -407,7 +442,168 @@ class Background:
         )
 
 
+class SealedHour:
+    """Whether the ingest hour of the run is merged for every shard of both
+    signals and folded for both, and one more maintenance pass and one more fold
+    of each signal ended after that. `see` takes each scrape with its time, and
+    `scrapes` has the ones the judge reads, by file name.
+
+    No series names a tenant or an hour, so this needs a server that maintains one
+    tenant, whose rows are all in one hour. It gives up when there are more.
+
+    Merged: MERGED counts one observation for each shard and hour whose
+    compaction record this process published, by signal.
+
+    Folded: the fold of the hour looks up each of its compaction records, one a
+    shard and signal, in the record cache of the catalog. Nothing else does
+    between the second and the third scrape: no query runs then. The cache has no
+    signal label, so the records of both signals are counted together. The
+    spans loop advances over the same hour and reads no record, so the folds of
+    all three signals are also counted, from the first scrape after the hour was
+    sealed in which no fold was running.
+
+    The fold reads commit records by the same cache. Such a lookup before every
+    shard is merged means the fold came first, and a later merge would not be in
+    that fold: the run has no figure then, so the wait gives up.
+
+    A loop is at rest when its store calls did not change between two scrapes in a
+    row. A scrape that bounds a window is one at rest, so no window holds a part
+    of a pass or a fold.
+
+    The pass that is judged lies between two LAST_PASS stamps an interval or more
+    apart. The pass that follows a compacting one at once looks at less than a
+    full pass does, and its stamp comes sooner. The pass starts an interval after
+    the first stamp at the earliest, and that has to be after the fold."""
+
+    def __init__(self, first, hour_end, shards):
+        self.first = self.previous = first
+        self.sealed_at = hour_end + FOLD_SEALED_S
+        self.shards = shards
+        self.stamp = one(first, LAST_PASS)
+        self.failed_passes = Background.passes_failed(first)
+        self.merged = self.folded = False
+        self.folded_at = None
+        self.since_sealed = self.since_folded = None
+        self.pass_start = None
+        self.scrapes = {}
+
+    @staticmethod
+    def calls(text, *tasks):
+        return [one(text, CALLS, task=task, op=op) for task in tasks for op in OPS]
+
+    @staticmethod
+    def folds(text):
+        return {s: one(text, FOLDS, signal=s) for s in LOOPS}
+
+    def lookups(self, text, cache):
+        return sum(one(text, m, cache=cache) - one(self.first, m, cache=cache) for m in (CACHE_HITS, CACHE_MISSES))
+
+    def at_rest(self, text, *tasks):
+        return self.calls(self.previous, *tasks) == self.calls(text, *tasks)
+
+    def rises(self, text, since):
+        now = self.folds(text)
+        return {s: int(now[s] - since[s]) if since else 0 for s in LOOPS}
+
+    def see_passes(self, text):
+        stamp = one(text, LAST_PASS)
+        if stamp == self.stamp:
+            return
+        failures = Background.passes_failed(text)
+        whole = failures == self.failed_passes and not any(one(text, NOT_SCANNED, signal=s) for s in LOOPS)
+        if self.folded and self.pass_start and "pass-end" not in self.scrapes:
+            first, scrape_then = self.pass_start
+            if whole and stamp - first >= INTERVAL_S and first + INTERVAL_S >= self.folded_at:
+                self.scrapes.update({"pass-start": scrape_then, "pass-end": text})
+        self.stamp, self.failed_passes = stamp, failures
+        self.pass_start = (stamp, text) if self.merged else None
+
+    def see(self, text, now):
+        """(done, state) after the next scrape, taken at the unix time `now`."""
+        tenants = one(text, MAINTAINED)
+        if tenants > 1:
+            die("the server maintains %d tenants: no series tells their hours apart" % tenants)
+        merges = {s: int(one(text, MERGED, signal=s) - one(self.first, MERGED, signal=s)) for s in SIGNALS}
+        self.merged = min(merges.values()) >= self.shards
+        commits, compactions = (int(self.lookups(text, cache)) for cache in ("commit", "compaction"))
+        if commits and not self.merged:
+            die("the hour was folded before it was merged: merged shards %s of %d each" % (merges, self.shards))
+        fold_rests = self.at_rest(text, "fold")
+        if fold_rests and (now < self.sealed_at or "fold-before" not in self.scrapes):
+            self.scrapes["fold-before"] = text
+        if fold_rests and now >= self.sealed_at and not self.since_sealed:
+            self.since_sealed = self.folds(text)
+        since_sealed = self.rises(text, self.since_sealed)
+        records = len(SIGNALS) * self.shards
+        if not self.folded and self.merged and fold_rests and compactions >= records and min(since_sealed.values()) >= 1:
+            self.folded, self.folded_at, self.since_folded = True, now, self.folds(text)
+            self.scrapes["folded"] = text
+        self.see_passes(text)
+        since_folded = self.rises(text, self.since_folded)
+        rests = self.at_rest(text, "fold", "maintenance", "compaction")
+        self.previous = text
+        missing = []
+        if not self.merged:
+            missing.append("the merge of every shard, merged so far %s of %d each" % (merges, self.shards))
+        if not self.folded:
+            missing.append(
+                "the fold of the hour, compaction records read %d of %d, folds since the hour was sealed %s"
+                % (compactions, records, since_sealed)
+            )
+        if "pass-end" not in self.scrapes:
+            missing.append("one more maintenance pass after the fold")
+        if min(since_folded.values()) < 1:
+            missing.append("one more fold of each signal, so far %s" % since_folded)
+        if not missing and not rests:
+            missing.append("a moment in which neither loop runs")
+        if not missing:
+            self.scrapes["sealed"] = text
+            return True, "the hour is merged and folded, and one more pass and one more fold of each signal ended"
+        failed = {s: int(one(text, FOLDS_FAILED, signal=s) - one(self.first, FOLDS_FAILED, signal=s)) for s in SIGNALS}
+        return False, "still missing: %s; failed folds %s, units the last pass did not scan %d" % (
+            "; ".join(missing), failed, sum(one(text, NOT_SCANNED, signal=s) for s in LOOPS)
+        )
+
+
+def wait_sealed(args):
+    client = Client(args.url)
+    deadline = time.monotonic() + args.timeout
+    with open(args.since, encoding="utf-8") as f:
+        text = first = f.read()
+    hour_end = datetime.datetime.strptime(args.hour_end, UTC).replace(tzinfo=datetime.timezone.utc).timestamp()
+    hour = SealedHour(first, hour_end, args.shards)
+    done, steps, unanswered = False, None, 0
+    try:
+        while True:
+            try:
+                text = metrics_text(client)
+                unanswered = 0
+            except (OSError, http.client.HTTPException) as error:
+                # A scrape changes nothing, so it can be asked for again.
+                unanswered += 1
+                if unanswered == 12:
+                    die("/metrics did not answer %d times in a row: %r" % (unanswered, error))
+                client = Client(args.url)
+            if not unanswered:
+                done, state = hour.see(text, time.time())
+                if done:
+                    print(state)
+                    return
+                if (hour.merged, sorted(hour.scrapes)) != steps:
+                    steps = (hour.merged, sorted(hour.scrapes))
+                    print("%s %s" % (time.strftime(UTC, time.gmtime()), state), flush=True)
+                if time.monotonic() > deadline:
+                    die("no sealed hour after %d s; %s" % (args.timeout, state))
+            time.sleep(5)
+    finally:
+        for name, scraped in dict(hour.scrapes, **({} if done else {"last": text})).items():
+            with open(os.path.join(args.out, name + ".prom"), "w", encoding="utf-8") as f:
+                f.write(scraped)
+
+
 def wait(args):
+    if args.what == "sealed":
+        return wait_sealed(args)
     client = Client(args.url)
     deadline = time.monotonic() + args.timeout
     text = metrics_text(client)
@@ -433,6 +629,16 @@ def wait(args):
 
 
 UTC = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def hour(args):
+    now = datetime.datetime.strptime(args.now, UTC)
+    end = now.replace(minute=0, second=0) + datetime.timedelta(hours=1)
+    left = int((end - now).total_seconds())
+    if left >= args.need:
+        print("0 " + end.strftime(UTC))
+    else:
+        print("%d %s" % (left, (end + datetime.timedelta(hours=1)).strftime(UTC)))
 
 
 def bill(args):
@@ -564,7 +770,122 @@ def measure(run):
     found["ledger_exit_json"] = exits.get("ledger_json", [])
     found["ledger_exit_markdown"] = exits.get("ledger_markdown", [])
     found["bill_line"] = [1 for line in markdown if line == "no bill joined"]
+    if sealed_mode(run):
+        found.update(measure_sealed(run, [found["data_puts_" + s] for s in SIGNALS], exits))
     return found, ledger
+
+
+def sealed_mode(run):
+    return "mode: " + SEALED_MODE in text_of(run, "run.txt").splitlines()
+
+
+def combine(formula, *figures):
+    """The formula over figures that each have to be there once: none when one is
+    absent, more than one value when one is repeated, none for a division by 0."""
+    found = []
+    for values in itertools.product(*figures):
+        try:
+            found.append(formula(*values))
+        except ZeroDivisionError:
+            return []
+    return found
+
+
+class Window:
+    """The rises between two scrapes of a run."""
+
+    def __init__(self, run, first, last):
+        self.ends = text_of(run, first + ".prom"), text_of(run, last + ".prom")
+
+    def rise(self, metric, labels, vary=None, values=(None,)):
+        return rise(*self.ends, metric, labels, vary, values)
+
+    def calls(self, task, op):
+        return self.rise(CALLS, {"task": task, "op": op})
+
+    def lookups(self, cache):
+        return total([self.rise(metric, {"cache": cache}) for metric in (CACHE_HITS, CACHE_MISSES)])
+
+
+def sealed_windows(run):
+    """From the second scrape to the third, the fold of the hour, the maintenance
+    pass after it, and the folds after it."""
+    return (
+        Window(run, "after", "sealed"),
+        Window(run, "fold-before", "folded"),
+        Window(run, "pass-start", "pass-end"),
+        Window(run, "folded", "sealed"),
+    )
+
+
+def measure_sealed(run, objects, exits):
+    """The figures of the sealed hour. `objects` is the figure of the data objects
+    of each of SIGNALS, which are the inputs of the merges."""
+    whole, fold, one_pass, ticks = sealed_windows(run)
+    found = {"merges_" + s: whole.rise(MERGED, {"signal": s}) for s in SIGNALS}
+    merges = total([found["merges_" + s] for s in SIGNALS])
+    inputs = total(objects)
+    # Each full pass also lists and reads the query audit's shard once, under the
+    # same task, and no merge sends a delimited LIST.
+    gets = combine(lambda all_gets, audits: all_gets - audits,
+                   whole.calls("compaction", "get"), whole.calls("compaction", "list_delimited"))
+    puts = whole.calls("compaction", "put")
+    found["compaction_gets_per_input"] = combine(lambda n, d: n / d, gets, inputs)
+    found["compaction_gets_besides_inputs"] = combine(
+        lambda n, logs, metrics: n - LOG_INPUT_GETS * logs - METRIC_INPUT_GETS * metrics, gets, *objects
+    )
+    found["compaction_puts_per_merge"] = combine(lambda n, d: n / d, puts, merges)
+    found["compaction_puts_per_input"] = combine(lambda n, d: n / d, puts, inputs)
+    found["fold_compaction_records_read"] = fold.lookups("compaction")
+    found["fold_reads_per_commit_record"] = combine(lambda n, d: n / d, fold.lookups("commit"), inputs)
+    found["fold_gets_per_commit_record"] = combine(
+        lambda n, d: n / d, fold.rise(CACHE_MISSES, {"cache": "commit"}), inputs
+    )
+    found["maintenance_pass_delimited_lists"] = one_pass.calls("maintenance", "list_delimited")
+    found["maintenance_pass_lists"] = one_pass.calls("maintenance", "list")
+    found["compaction_pass_delimited_lists"] = one_pass.calls("compaction", "list_delimited")
+    found["compaction_pass_lists"] = one_pass.calls("compaction", "list")
+    found["fold_tick_delimited_lists"] = combine(
+        lambda n, d: n / d, ticks.calls("fold", "list_delimited"), ticks.rise(FOLDS, {}, "signal", LOOPS)
+    )
+    found["fold_tick_lists_metrics"] = combine(
+        lambda n, d: n / d, ticks.calls("fold", "list"), ticks.rise(FOLDS, {"signal": "metrics"})
+    )
+    found["ledger_exit_sealed_json"] = exits.get("ledger_sealed_json", [])
+    found["ledger_exit_sealed_markdown"] = exits.get("ledger_sealed_markdown", [])
+    found["stored_bytes"] = at(load_ledger(run, "inventory.json"), "total", "bytes")
+    return found
+
+
+# GETs of one input of a merge: the commit record, the footer, and for metrics
+# three sections and one range of pages, for logs one range of blocks.
+METRIC_INPUT_GETS = 6
+LOG_INPUT_GETS = 3
+
+
+def recorded_sealed(run):
+    """[(name, values)] of what the sealed hour sent and nobody predicted."""
+    whole, fold, one_pass, _ = sealed_windows(run)
+    ledger = load_ledger(run, "ledger-sealed.json")
+    tenants = [v for _, v in samples(text_of(run, "folded.prom"), DISCOVERED)]
+    # A fold that finds nothing reads the config record of each tenant prefix and
+    # four objects more.
+    others = combine(
+        lambda gets, folds, t, commits, compactions: gets - folds * (t + 4) - commits - compactions,
+        fold.calls("fold", "get"), fold.rise(FOLDS, {}, "signal", LOOPS), tenants,
+        *(fold.rise(CACHE_MISSES, {"cache": cache}) for cache in ("commit", "compaction")),
+    )
+    rows = [
+        ("GETs of the maintenance pass", one_pass.calls("maintenance", "get")),
+        ("GETs of the fold of the hour besides its records and the idle folds", others),
+        ("plain LISTs of the fold in the same window", fold.calls("fold", "list")),
+        ("bytes the merges read", whole.rise(STORE_BYTES, {"task": "compaction", "op": "get"})),
+        ("bytes the merges wrote", whole.rise(STORE_BYTES, {"task": "compaction", "op": "put"})),
+        ("cost of all requests, nanodollars", at(ledger, "requests", "total", "nanodollars")),
+    ]
+    return rows + [
+        ("attempts, %s %s" % (row.get("task"), row.get("op")), at(row, "attempts")) for row in request_rows(ledger)
+    ]
 
 
 def recorded(run, ledger):
@@ -588,6 +909,8 @@ def recorded(run, ledger):
         inventory = {}
     add("stored objects", at(inventory, "total", "objects"))
     add("stored bytes", at(inventory, "total", "bytes"))
+    for name, values in recorded_sealed(run) if sealed_mode(run) else ():
+        add("sealed hour, not predicted: " + name, [number(v) for v in values])
     return rows
 
 
@@ -756,19 +1079,22 @@ def economics_figures(run):
     )
     known = len(put) == 1 and len(get) == 1 and len(shards) == 1
     low = 1000 * lists * put[0] if known else float("nan")
-    figure(
-        "query_nanodollars_per_1000", low, low + 1000 * QUERY_GETS_MAX * get[0] if known else float("nan"),
-        at(ledger, "unit_costs", "per_thousand_queries", "nanodollars"),
-        "1,000 x (--shards + 1) listings at the profile's price, to that plus 1,000 x %d GETs (predicted)" % QUERY_GETS_MAX,
-    )
-    figure(
-        "list_percent_of_query_cost", *LIST_SHARE,
-        ratio(
-            summed(rows, "request_nanodollars", ("resolve",), ("LIST",)),
-            at(ledger, "unit_costs", "per_thousand_queries", "of", "nanodollars"), 100,
-        ),
-        "the listings of resolve over the request cost of resolve, plan, probe and scan (predicted)",
-    )
+    # Both bands are for a few dozen data objects. A query of the sealed hour reads
+    # a thousand or more, whose GETs nobody predicted.
+    if not sealed_mode(run):
+        figure(
+            "query_nanodollars_per_1000", low, low + 1000 * QUERY_GETS_MAX * get[0] if known else float("nan"),
+            at(ledger, "unit_costs", "per_thousand_queries", "nanodollars"),
+            "1,000 x (--shards + 1) listings at the profile's price, to that plus 1,000 x %d GETs (predicted)" % QUERY_GETS_MAX,
+        )
+        figure(
+            "list_percent_of_query_cost", *LIST_SHARE,
+            ratio(
+                summed(rows, "request_nanodollars", ("resolve",), ("LIST",)),
+                at(ledger, "unit_costs", "per_thousand_queries", "of", "nanodollars"), 100,
+            ),
+            "the listings of resolve over the request cost of resolve, plan, probe and scan (predicted)",
+        )
     figure(
         "ingest_attempts_per_data_put", *INGEST_PER_DATA_PUT,
         ratio(summed(rows, "attempts", ("ingest",)), at(ledger, "ingest_data_puts", "data_puts")),
@@ -780,7 +1106,10 @@ def economics_figures(run):
         for line in text_of(run, "exits.tsv").splitlines():
             name, value = line.split("\t")
             exits.setdefault(name, []).append(float(value))
-        for name in ("ledger_region_json", "ledger_region_markdown"):
+        names = ["ledger_region_json", "ledger_region_markdown"]
+        if sealed_mode(run):
+            names += ["ledger_sealed_region_json", "ledger_sealed_region_markdown"]
+        for name in names:
             figure(name.replace("ledger_", "ledger_exit_"), 0, 0, exits.get(name, []), "ravel-cli cost ledger exits 0")
         both = [at(doc, "requests", "total", "attempts") for doc in (ledger, region)]
         figure(
@@ -925,16 +1254,19 @@ def main():
         for flag in flags:
             sub.add_argument("--" + flag, required=True, type=int)
 
-    numbers(
-        command("send", send, "url", "token-file", "out"),
-        "requests", "records", "services", "series", "interval-ms", "window-max",
-    )
+    sending = command("send", send, "url", "token-file", "out")
+    numbers(sending, "requests", "records", "services", "series", "interval-ms", "window-max")
+    sending.add_argument("--body-words", type=int, default=12)
+    sending.add_argument("--pod-hex", type=int, default=0, choices=range(65), metavar="N")
     numbers(command("query", query, "url", "token-file", "out"), "rounds", "rows", "series")
     command("scrape", scrape, "url", "out")
     waiting = command("wait", wait, "url")
-    waiting.add_argument("--for", dest="what", required=True, choices=("flushed", "background"))
-    waiting.add_argument("--since")
+    waiting.add_argument("--for", dest="what", required=True, choices=("flushed", "background", "sealed"))
+    for flag in ("--since", "--hour-end", "--out"):
+        waiting.add_argument(flag)
+    waiting.add_argument("--shards", type=int)
     numbers(waiting, "timeout")
+    numbers(command("hour", hour, "now"), "need")
     command("bill", bill, "started", "ended")
     command("tenant", tenant, "scrape")
     judging = commands.add_parser("judge")
@@ -944,6 +1276,8 @@ def main():
     command("contributors", contributors, "run")
     command("periods", periods, "from", "to")
     args = parser.parse_args()
+    if getattr(args, "what", "") == "sealed" and not (args.since and args.hour_end and args.out and args.shards):
+        parser.error("wait --for sealed needs --since, --hour-end, --out and --shards")
     return args.run_command(args) or 0
 
 
