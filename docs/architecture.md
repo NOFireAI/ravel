@@ -309,15 +309,18 @@ order:
 2. It signals the listeners closed.
 3. It attempts to flush every ingest shard actor (metrics, logs, and spans)
    before it waits on those sockets.
-4. It stops the background tasks. The scheduled fold, maintenance and scrub
-   tasks see the stop between two cycles, so a cycle that runs too long is
-   abandoned with a warning. A process that runs the maintenance loop then stops
-   its heartbeats and overwrites its `sys/maintain/workers/` record with a
-   drained stamp, so the other maintaining processes drop it on their next
-   registry read. A process that serves ingest and runs no maintenance loop does
+4. It stops the background tasks: scheduled fold, maintenance, scrub, alert
+   evaluation, JWKS refresh, store probe, both admission reconciles and
+   lifecycle refresh. It signals them together. Each sees the stop between two
+   cycles, so a cycle that runs too long is abandoned with a warning. Once the
+   fold, maintenance and scrub tasks have stopped or are abandoned, a process
+   that runs the maintenance loop stops its heartbeats and overwrites its
+   `sys/maintain/workers/` record with a drained stamp, so the other maintaining
+   processes drop it on their next registry read. That write does not wait for
+   the other tasks. A process that serves ingest and runs no maintenance loop does
    the same with its `sys/gateway/workers/` record, once step 3 and the wait for
-   the listeners are over. The final metadata flush and the query-audit drain
-   do not wait for either write.
+   the listeners are over. The final metadata flush and then the query-audit
+   drain follow the background tasks and do not wait for either write.
 5. With `--listen-health` set, it stops that listener.
 6. After the drain returns, `main` flushes the OTLP trace exporter and writes
    out the [diagnostic log queue](guides/observability.md#diagnostic-log-ravel_log_lines_dropped_total),
@@ -329,8 +332,8 @@ Each step has a bound:
 |---|---|
 | Heartbeat drain write, which runs ahead of the drain | A tenth of `--shutdown-timeout` (2.5s at the default) |
 | Drain, from the close signal onwards | `--shutdown-timeout` (default 25s) |
-| Joins of the scheduled fold, maintenance and scrub tasks, inside the drain | Nine tenths of `--shutdown-timeout` after the drain started (22.5s at the default) |
-| Maintain drained stamp, inside the drain and after those joins | A tenth of `--shutdown-timeout` (2.5s at the default), and not past the end of the drain |
+| Joins of the background tasks of step 4, inside the drain | Nine tenths of `--shutdown-timeout` after the drain started (22.5s at the default) |
+| Maintain drained stamp, inside the drain and after the fold, maintenance and scrub joins | A tenth of `--shutdown-timeout` (2.5s at the default), and not past the end of the drain |
 | Gateway drained stamp, inside the drain and after the ingest shard actors | The same |
 | Stop of the `--listen-health` listener, when that flag is set | Up to 6s (a 5s shutdown deadline plus a 1s join margin) |
 | Trace exporter flush | Provider shutdown is hard-capped at 5s |

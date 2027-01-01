@@ -366,6 +366,10 @@ impl AlertEvalTasks {
         }
     }
 
+    /// Signal every evaluator at once, then join each. An evaluator sees the
+    /// signal between two ticks and nothing bounds a tick, so the caller puts a
+    /// deadline on this. Dropping the future there leaves a running tick to run
+    /// on.
     pub async fn shutdown(self) {
         for tx in self.shutdown {
             let _ = tx.send(());

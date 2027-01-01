@@ -2206,8 +2206,8 @@ impl Running {
             // `AuditPipeline::submit` has a stopped fast path that returns an
             // error rather than panicking, and in the required audit mode the
             // late query fails closed on that error instead of answering
-            // unaudited. The same holds for an alert tick whose join was given
-            // up: in that mode its rule is refused and writes no transition.
+            // unaudited. So does a rule of an alert tick whose join was given
+            // up: refused on that error, it writes no transition.
             //
             // Doubly bounded: the drain awaits a flush that ends in object-store
             // calls, and an unreachable store would otherwise hold the process
