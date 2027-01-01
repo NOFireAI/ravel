@@ -810,6 +810,11 @@ row with `too_few_points: true` and null figures; the call does not fail.
 The figures follow the precision rule: `NaN`, `+Inf` and `-Inf` as
 strings, the sign of zero kept.
 
+`warnings` carries what the PromQL evaluator raised for `query`, its warnings
+and then its infos, as on `ravel_query_promql`. An example is the warning that
+a series has no value in a window that holds both cumulative and delta samples.
+Such a warning leaves `coverage` complete.
+
 `max_rows` counts series, as on `ravel_query_promql`: past it the first
 `max_rows` rows are returned, `data.row_count` is the number of series
 analyzed, and the status is `ok_bounded` with no cursor.

@@ -275,8 +275,23 @@ gives the field list.
 
 `partial` and `warnings` sit beside `data` too, on every response, complete
 or not. `partial` is `true` only when the query federated across a remote
-that `skip_unavailable` let it skip; `warnings` names which one. See
-"Partial federated coverage" below.
+that `skip_unavailable` let it skip. See "Partial federated coverage" below.
+
+`warnings` holds the warnings that `/api/v1/query_range` returns for the same
+query, range and step, in the same order: those of the PromQL evaluator first,
+then those of the federated read, which name each skipped remote. An evaluator
+warning does not set `partial`.
+Read it before you act on a result, because the analytic sees only the values
+that the evaluation produced. For example, when a series switches between
+cumulative and delta samples, `increase` has no value for it while a window
+holds both. `change_point` then treats the two sides of the gap as adjacent,
+and a `sum` over several series is too low in the gap. The warning names the
+series
+([query-engine.md](query-engine.md#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)).
+
+`infos` is an array of the evaluator's informational notes, such as an `increase`
+over a metric whose name does not end as a counter's does. It is present only
+when there is one.
 
 ### Partial federated coverage
 
@@ -287,8 +302,8 @@ fails with a `503`/`unavailable` naming the degraded cluster, and names
 `allow_partial` as the remedy in the message itself. Setting
 `allow_partial: true` in the request body opts in; the response is then a
 normal `200` with `partial: true` and `warnings` naming the skipped
-cluster(s). This mirrors the consent gate `/api/v1/query` and
-`/api/v1/query_range` apply to the same situation.
+cluster(s), after any warning of the evaluator. This mirrors the consent gate
+`/api/v1/query` and `/api/v1/query_range` apply to the same situation.
 
 `change_point` result:
 
