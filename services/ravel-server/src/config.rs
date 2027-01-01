@@ -6744,10 +6744,10 @@ impl Default for CpuGatePermits {
 }
 
 /// The resolved ADR-3718 head hold settings, the flush retry count and the
-/// byte budget's refund rule, from [`Cli::resolve_ingest_hold`]. `Default` has `max_wait: 0` (off), the
-/// posture a test building a `ServerConfig` by hand gets, matching the stock
-/// no-shedding posture of every other admission ceiling's `Default` in this
-/// crate.
+/// byte budget's refund rule, from [`Cli::resolve_ingest_hold`]. `Default` has
+/// `max_wait: 0` (off), the posture a test building a `ServerConfig` by hand
+/// gets, matching the stock no-shedding posture of every other admission
+/// ceiling's `Default` in this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngestHoldConfig {
     /// `--ingest-hold-queued-flushes`: when set, the queued-flush bound every
