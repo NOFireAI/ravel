@@ -392,6 +392,7 @@ impl ClusterState {
             responder,
             maintain_workers,
             query_workers,
+            gateways: unavailable(Reason::AdminRoleOnly),
             ownership,
             claims,
         }
