@@ -963,10 +963,12 @@ read it.
 
 A process that serves ingest and runs no maintenance loop (`--mode gateway`, and
 `--mode all` with `--disable-maintenance`) writes the address, with its release
-and mode, into its record under `sys/gateway/workers/`. No process and no command
-shows that record yet, but any principal that can read the prefix can read it. Of
-the shipped roles only Admin can: the Gateway role writes the record and cannot
-read it, and the Maintain role lists and deletes the keys. When you upgrade
+and mode, into its record under `sys/gateway/workers/`. `ravel-cli cluster status`
+shows that record, and no server does: the `gateways` section of the route is
+`unavailable` with the reason `admin_role_only`. Any principal that can read the
+prefix can read the record. Of the shipped roles only Admin can: the Gateway role
+writes the record and cannot read it, and the Maintain role lists and deletes the
+keys. When you upgrade
 gateways from a release that writes no such record under policies of your own,
 [add its three grants](../../../deploy/iam/README.md#gateway-process-records-sysgatewayworkers)
 first.

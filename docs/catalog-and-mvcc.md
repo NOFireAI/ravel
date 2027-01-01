@@ -208,8 +208,9 @@ record. A drained record can carry the block too.
 `sys/gateway/workers/<process_id>` (ADR-5812 decision 4) is the record of a
 process that serves ingest and runs no maintenance loop: `--mode gateway`, and
 `--mode all` with `--disable-maintenance`. The process writes it at start and
-every 60 s, and overwrites it with the drained stamp on a planned stop. No
-process and no command reads it yet. It is a protobuf `GatewayHeartbeat`, written
+every 60 s, and overwrites it with the drained stamp on a planned stop.
+`ravel-cli cluster status` reads it, under the Admin storage role, and no server
+does. It is a protobuf `GatewayHeartbeat`, written
 with a plain `Overwrite`: `format_version` 1, `process_id`, `heartbeat_unix_ns`, `info` (the
 `WorkerInfo` block of the maintain heartbeat, with the same caps) and `mac`. On
 a bucket with a deployment key, `mac` is `blake3::keyed_hash(record_key, claim)`

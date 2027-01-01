@@ -931,13 +931,14 @@ shard of a tenant, and which compactions hold a claim. It reads the bucket and
 needs no running server.
 
 ```sh
-ravel-cli --store s3 cluster status --tenant acme \
+ravel-cli --store s3 --tenant-hash-key-file deployment.key \
+  cluster status --tenant acme \
   --maintain-key-file maintain.keys --fragment-key-file fragment.keys
 ```
 
 ```
 now=2027-01-15T08:30:00.000Z now_unix_ns=1800001800000000000 (this host's clock; liveness is judged against it)
-liveness_window maintain=3m query=3m
+liveness_window maintain=3m query=3m gateway=3m
 tenant_hash=3f2a...
 
 responder: unavailable reason=no_server
@@ -951,6 +952,9 @@ maintain_workers: ok
 
 query_workers: ok
   worker 5c1e... state=live verified=true age=1s heartbeat=2027-01-15T08:29:59.000Z started=2027-01-15T06:31:00.000Z last_modified=- fragment_endpoint=10.0.0.1:9443 protocol_version=3 version=0.42.0 mode=query info_rejected=-
+
+gateways: ok
+  gateway 7d20... state=live verified=true age=20s heartbeat=2027-01-15T08:29:40.000Z started=2027-01-15T06:29:40.000Z last_modified=- version=0.42.0 mode=gateway advertised_address=gateway-0.internal:4320 info_rejected=-
 
 ownership: ok
   scope=(tenant, signal, shard) units of the discovery loop
@@ -980,6 +984,7 @@ these prefixes:
 
 - `sys/maintain/workers/`
 - `sys/query/workers/`
+- `sys/gateway/workers/`
 - `sys/maintain/claims/compaction/`
 
 With `--tenant` it also reads:
@@ -1019,8 +1024,8 @@ The exit codes are:
 - 0: every section that was attempted was read.
 - 3: the report was printed, and the store failed at least one read. A section is
   `unavailable` with `store_error`, or `ownership` lists `unread_signals`.
-- 1: any other error, such as a `--tenant-hash-key-file` that does not match the
-  bucket.
+- 1: any other error, such as a key file that cannot be read, or with `--tenant`
+  a `--tenant-hash-key-file` that does not match the bucket.
 - 2: a usage error.
 
 ### Workers
@@ -1064,6 +1069,42 @@ A `reject` line names a record that was not accepted and the reason. The reason
 server started with `--mode all` and no `--maintain-key-file` always looks like
 this when you pass a key file, because it signs with a key it makes at start. Run
 the command without `--maintain-key-file` to see such a server, unverified.
+
+### Gateways
+
+`gateways` lists the processes that serve ingest and run no maintenance loop:
+`--mode gateway`, and `--mode all` with `--disable-maintenance`. A process that
+runs the maintenance loop is under `maintain_workers` instead. So a deployment of
+`--mode all` servers normally has no gateway record. The section is then `ok` and
+says `no gateway records`, and the exit code is not affected. A gateway owns no
+unit.
+
+The states, the liveness window and the fields mean the same as for a worker.
+`started`, `version`, `mode` and `advertised_address` come from the information
+block. Such a process writes its record at start and every 60 s, and marks it as
+drained on a planned stop.
+
+The records are verified with the bucket's deployment key, the file the servers
+take as `--tenant-hash-key-file`. It is a top-level flag of `ravel-cli`, so it
+comes before `cluster`. Without `--tenant` the command does not compare the key
+with the bucket. With a wrong key, a signed record that it reads and can check is
+then a `bad_mac` reject, and the exit code stays 0. On a bucket without a
+deployment key the gateways write no MAC. Run the command without the flag there;
+with a key, such a record is a `missing_mac` reject once it is read.
+
+An unverified gateway row is a claim and not a fact. Any holder of the gateway
+storage role can write one, on every bucket:
+
+- Without the key, or on a bucket that has none, nothing is checked. Each record
+  that decodes is a row with `verified=false`.
+- With the right key, a record whose information block does not decode or has
+  another version can still be a row with `verified=false` and
+  `info_rejected=true`, because the command has nothing to check its MAC against.
+  The row can be `live`, `drained` or `stale`, and shows no version, mode or
+  address. Another version alone does not prove a forgery: a release with another
+  block version would look the same.
+
+A row with `last_modified` is unverified because the record was not read.
 
 ### Ownership
 
