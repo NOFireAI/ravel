@@ -848,15 +848,16 @@ enum Command {
         /// come out much smaller than the target.
         /// `0` is rejected.
         ///
-        /// On the ClickBench corpus the logs estimate counts about 7.4 KB per
-        /// row and a stored object holds about 102 bytes per row, so stored
-        /// objects are about 65 to 75 times below the target (375,000,000
-        /// gave 5.7 MB objects, 66x; 1,650,000,000 about 22 MB, 75x;
-        /// 1,850,000,000 25.1 MB mean, 74x). That ratio is a property of that
-        /// corpus, not of the format. The summary, the stderr geometry line
-        /// and the JSON load report print the derived target and the bytes
-        /// per row it came from. Rows wider than the first batch's reach the
-        /// target sooner, so only they move the size trigger.
+        /// To get objects of a given number of rows, set the target to that
+        /// number times the estimated bytes per row the load prints. On the
+        /// ClickBench corpus the estimate is 2,177 bytes, and 980,000,000 gave
+        /// objects of about 450,000 rows. A logs target tuned on a release
+        /// before 0.39.0 has to be set again (issue #5835): the buffer was then
+        /// charged more than three times as much per row, so the same value now
+        /// writes larger objects. The summary, the stderr geometry line and the
+        /// JSON load report print the derived target and the bytes per row it
+        /// came from. Rows wider than the first batch's reach the target
+        /// sooner, so only they move the size trigger.
         ///
         /// `--target-bytes 1 --batch-rows N` restores the layout every load
         /// had before issue #2753, when `1` was the default: every batch
@@ -867,13 +868,13 @@ enum Command {
         /// for the flush of its own batch, so a buffer merges at most
         /// `--pipeline-depth` batches' slices.
         ///
-        /// Measured on ClickBench before the derived default existed (issue
-        /// #2627), `--batch-rows 100000 --target-bytes 1850000000
-        /// --max-flush-delay 30s --pipeline-depth 32 --load-memory-bytes
-        /// 6500000000` stored objects of 25.1 MB (mean) and loaded in 896 s at
-        /// a 7.03 GB peak loader RSS on a 16-vCPU 128 GB host. A
-        /// 1,650,000,000 target at the then-default 2s delay closed 798 of
-        /// its 916 objects on age (10.2 MB median).
+        /// Measured on ClickBench before release 0.39.0 (issue #2627), so with
+        /// targets in the old charge, `--batch-rows 100000 --target-bytes
+        /// 1850000000 --max-flush-delay 30s --pipeline-depth 32
+        /// --load-memory-bytes 6500000000` stored objects of 25.1 MB (mean) and
+        /// loaded in 896 s at a 7.03 GB peak loader RSS on a 16-vCPU 128 GB
+        /// host. A 1,650,000,000 target at the then-default 2s delay closed 798
+        /// of its 916 objects on age (10.2 MB median).
         ///
         /// The logs estimate sums body, severity text, stream attributes,
         /// attribute names and values, and fixed per-row fields over the rows
