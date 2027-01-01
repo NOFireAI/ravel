@@ -10575,7 +10575,7 @@ fn render_admission_family(out: &mut String, mode: Mode, snapshot: &AdmissionCou
 
     // The cycle itself, beside the failure counter above. `mode` alone, no
     // {tenant_hash, signal}: one cycle reconciles every tenant this process
-    // tracks, so there is no per-tenant figure to label. The failure counter
+    // tracks and that is not idle on it, so there is no per-tenant figure to label. The failure counter
     // keeps its tenant dimension because a read failure is per (tenant,
     // signal); nothing here is.
     //

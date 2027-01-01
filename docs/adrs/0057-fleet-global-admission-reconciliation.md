@@ -544,7 +544,9 @@ today.
   has seen the others' snapshots, two cycles at most.
 - **Every process resumes at once.** Each starts with the rate it kept.
   When they went idle within the same `2 * R`, those are the equal shares and
-  add up to the cap. When they went idle one after another, a later one kept
+  add up to the cap. The first to cycle then sees only stale snapshots and
+  takes the whole cap until its next cycle: 1.5 times the cap for two
+  processes. When they went idle one after another, a later one kept
   a larger share, and the sum is at most `N` times the cap. It lasts until
   each has seen the others' snapshots, two cycles at most.
 - **Count caps.** The process enforces the configured cap, which the siblings

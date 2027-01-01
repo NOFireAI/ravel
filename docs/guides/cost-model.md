@@ -269,6 +269,9 @@ How to read it:
   and the worker record at one and three processes. A tenant that sends one
   signal was not counted. The maintenance and fold rows are for one process,
   and what more processes add to them is not in the table.
+- **An idle tenant adds nothing to the admission reconcile row.** A process
+  stops sending those requests after the tenant was idle on it for an hour, as
+  [Admission limits](admission-limits.md) says.
 - **It is not a total.** Work that grows with the data is left out because no
   run on real S3 has measured it: compaction, folds of sealed hours, deletes,
   scrubbing and the bytes that queries read. It is not always small: with a
@@ -369,6 +372,5 @@ The read-side request budget derived from shard count and cadence: ADR-0075.
 The current whole-versus-ranged ratio of a read: ADR-1196. The cost ledger and
 the task that each store request is counted under: ADR-5559. The marker lookup
 of a keyed request: ADR-0051. Tickets that would lower a row of the worked
-example: admission reconcile, issue #5890; the listings of a maintenance pass,
-issues #5892 and #5893. Tickets on the work it leaves out: the check of sealed
+example: the listings of a maintenance pass, issues #5892 and #5893. Tickets on the work it leaves out: the check of sealed
 hours, issue #5889; the look at expired hours, issue #5891.

@@ -2675,11 +2675,15 @@ shows as a failure, because the listings and reads all succeed.
   reconciliation interval, and on a sustained nonzero
   `rate(ravel_admission_reconciliation_failures_total[5m])`. Use the siblings
   gauge to diagnose either alert.
+- **Failed snapshot writes.** Neither alert covers them. When a process cannot
+  write its snapshots but can still list and read, no failure is counted and
+  the duration stays normal, and the processes that do not see it enforce a
+  larger share than they should. Look for the log line `admission
+  reconciliation: snapshot write failed`.
 - **Alert scope.** Scope both alerts to `mode="all"` and `mode="gateway"`.
-  The four series render on every replica, but only those two modes run the
-  reconciliation loop. A `query` or `maintain` replica reports
-  `ravel_admission_reconciliation_siblings_observed` as zero for its whole
-  life.
+  The series render on every replica, but only those two modes run the
+  reconciliation loop. On a `query` or `maintain` replica they stay at zero for
+  its whole life.
 - **Stale keys.** Growth in
   `ravel_admission_reconciliation_stale_keys_skipped` while the siblings
   gauge is flat means that the control-plane prefix fills with the keys of
