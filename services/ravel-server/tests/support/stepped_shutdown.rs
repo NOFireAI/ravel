@@ -18,7 +18,7 @@ use super::stepped_clock::{self, POLL_PAUSE, T0_NS};
 
 /// `--shutdown-timeout` of every server here. Ten times the default, so a
 /// stall of the test process does not use up a deadline, and shorter than a
-/// heartbeat interval, so no tick falls due inside a shutdown.
+/// heartbeat interval, so no heartbeat falls due inside a shutdown.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(250);
 /// A second past the instant the joins of the background tasks are given up: nine
 /// tenths of [`SHUTDOWN_TIMEOUT`].
