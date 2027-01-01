@@ -10223,8 +10223,8 @@ pub struct ReconcileCycleSnapshot {
     /// Last cycle's duration in nanoseconds, measured on the controller's
     /// injected clock. Rendered in seconds.
     pub cycle_duration_ns: i64,
-    /// Distinct non-stale sibling processes the last cycle saw, which is the
-    /// live fleet size this process reconciled against.
+    /// Distinct non-stale sibling processes the last cycle saw on the tenants
+    /// it reconciled.
     pub siblings_observed: u64,
     /// Listed keys the last cycle did not GET because the LIST already showed
     /// them past the staleness window.
@@ -10606,9 +10606,9 @@ fn render_admission_family(out: &mut String, mode: Mode, snapshot: &AdmissionCou
     write_header(
         out,
         "ravel_admission_reconciliation_siblings_observed",
-        "Distinct non-stale sibling processes the last completed reconciliation cycle saw, the \
-         live fleet size this process reconciled its share of each tenant's cap against. It \
-         falling to 0 while replicas are up means this process is reading no sibling as live.",
+        "Distinct non-stale sibling processes the last completed reconciliation cycle saw on the \
+         tenants that this process reconciled. 0 is normal when every tenant is idle or when each \
+         tenant's traffic stays on one process.",
         "gauge",
     );
     write_sample(

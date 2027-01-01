@@ -2650,12 +2650,12 @@ operational depth.
 
 Four more series report the reconciliation cycle. They carry `mode` alone,
 with no `tenant_hash` or `signal`, because one cycle reconciles every tenant
-that the process tracks.
+that the process tracks and that is not idle on it.
 
 | Metric | Meaning |
 |---|---|
 | `ravel_admission_reconciliation_cycle_duration_seconds` | Gauge. Duration of the last completed reconciliation cycle. |
-| `ravel_admission_reconciliation_siblings_observed` | Gauge. Distinct non-stale sibling processes the last cycle saw, the live fleet size this process reconciled against. |
+| `ravel_admission_reconciliation_siblings_observed` | Gauge. Distinct non-stale sibling processes the last cycle saw on the tenants that this process reconciled. A sibling that is idle on all of those tenants is not counted. |
 | `ravel_admission_reconciliation_stale_keys_skipped` | Gauge. Snapshot keys the last cycle skipped reading because the listing already showed them past the staleness window. |
 | `ravel_admission_reconciliation_keys_reaped_total` | Snapshot keys past the reap horizon deleted by reconciliation cycles since process start. |
 
@@ -2667,9 +2667,14 @@ shows as a failure, because the listings and reads all succeed.
   window before it is read. Each process then reads the fleet as empty and
   starts to enforce the whole tenant cap alone. Alert on the duration against
   your configured interval.
-- **Siblings observed.** Alert on
-  `ravel_admission_reconciliation_siblings_observed` falling to zero while
-  replicas are up.
+- **Siblings observed.** Do not alert on
+  `ravel_admission_reconciliation_siblings_observed` at zero alone. It reads 0
+  on a healthy fleet when every tenant is idle, and when each tenant's traffic
+  stays on one process. Alert on
+  `ravel_admission_reconciliation_cycle_duration_seconds` approaching twice the
+  reconciliation interval, and on a sustained nonzero
+  `rate(ravel_admission_reconciliation_failures_total[5m])`. Use the siblings
+  gauge to diagnose either alert.
 - **Alert scope.** Scope both alerts to `mode="all"` and `mode="gateway"`.
   The four series render on every replica, but only those two modes run the
   reconciliation loop. A `query` or `maintain` replica reports
