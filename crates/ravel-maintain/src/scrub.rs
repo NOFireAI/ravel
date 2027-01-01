@@ -1130,13 +1130,14 @@ mod tests {
     /// the object's true whole-object blake3, so an unmodified object scrubs
     /// clean.
     async fn publish_span_segment(store: &MemoryStore, writer_id: Uuid, seq: u64) -> CommitRecord {
-        publish_span_segment_with_input_set_hash(store, writer_id, seq, Vec::new()).await
+        publish_span_segment_with_input_set_hash(store, writer_id, seq, 0, Vec::new()).await
     }
 
     async fn publish_span_segment_with_input_set_hash(
         store: &MemoryStore,
         writer_id: Uuid,
         seq: u64,
+        level: u32,
         input_set_hash: Vec<u8>,
     ) -> CommitRecord {
         use ravel_rspan::{ObjectIdentity, RspanConfig, RspanWriter, SpanRecord, StatusCode};
@@ -1166,7 +1167,7 @@ mod tests {
         });
         let bytes = Bytes::from(
             writer
-                .finish_compacted(1, input_set_hash, 0)
+                .finish_compacted(level, input_set_hash, 0)
                 .expect("finish rspan"),
         );
         let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
@@ -1221,6 +1222,7 @@ mod tests {
             &store,
             Uuid::new_v4(),
             1,
+            1,
             vec![0xab; FOOTER_PROBE_BYTES as usize + 4096],
         )
         .await;
@@ -1232,7 +1234,7 @@ mod tests {
         let footer_len = u32::from_le_bytes(
             bytes[bytes.len() - 16..bytes.len() - 12]
                 .try_into()
-                .unwrap(),
+                .expect("trailer footer_len is 4 bytes"),
         );
         assert!(
             (footer_len as u64) > FOOTER_PROBE_BYTES,
