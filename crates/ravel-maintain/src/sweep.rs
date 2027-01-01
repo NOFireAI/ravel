@@ -1978,6 +1978,20 @@ pub(crate) async fn gather_superseded_groups(
     // (`SweepMode::GateOnly`) applies neither: see [`SweepMode`].
     let deleting = mode.gathers_only_deletable();
     let entries = list_commit_entries_scoped(store, tenant, signal, shard, hours).await?;
+    // The raw L0 commit records this pass's LIST saw. A record outlives the
+    // inputs it names, so a deleting pass asks only for inputs still listed.
+    // That misses none it may delete: an input is committed before the record
+    // naming it, and a deleting pass reads the inputs of records past the
+    // protection horizon only, so each was there before the LIST began. An
+    // input is in its record's ingest hour, so an hour-scoped LIST covers it.
+    // An observing pass has no horizon to rest that on, and asks for all.
+    let listed_l0: Option<HashSet<&str>> = deleting.then(|| {
+        entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry, BucketEntry::CommitRecord(_)))
+            .map(|(key, _)| key.as_str())
+            .collect()
+    });
     // Every rewrite record in scope, read once for the pass, plus the set of
     // record keys those rewrites supersede. In a deleting pass a record another
     // present rewrite supersedes is not processed from its own listing entry:
@@ -2081,8 +2095,15 @@ pub(crate) async fn gather_superseded_groups(
                     continue;
                 }
                 let superseded = authoritative.superseded_view(record);
-                let mut gathered =
-                    gather_l0_inputs(store, tenant, signal, shard, &superseded).await?;
+                let mut gathered = gather_l0_inputs(
+                    store,
+                    tenant,
+                    signal,
+                    shard,
+                    &superseded,
+                    listed_l0.as_ref(),
+                )
+                .await?;
                 // A version 2 record also supersedes the record it names, and
                 // that record's own predecessors down a version 2 chain: one
                 // group, gated on this record's horizon. Only a deleting pass
@@ -2145,7 +2166,9 @@ pub(crate) async fn gather_superseded_groups(
                     // RawL0 rewrite: the same L0 commit records + data objects
                     // a compaction over the same inputs would supersede. With a
                     // dominated version 1 record they are one group with it.
-                    let inputs = gather_l0_inputs(store, tenant, signal, shard, record).await?;
+                    let inputs =
+                        gather_l0_inputs(store, tenant, signal, shard, record, listed_l0.as_ref())
+                            .await?;
                     match version_2
                         .version_1_by_rewrite
                         .get(key)
@@ -3130,6 +3153,9 @@ impl SupersededGroup {
 /// gone (a crash-interrupted prior pass) yields no group and its data object,
 /// if any, is collected by orphan GC (row 8).
 ///
+/// With `listed`, an input whose commit key is not in it counts as gone and is
+/// not asked for. `None` asks the store for every input.
+///
 /// One group per input, not one for the whole record: a lease or legal hold,
 /// or a refused delete, on one input's group holds only that group. The HEAD
 /// gate does not split them: every group a record's entry gathers shares that
@@ -3146,9 +3172,13 @@ async fn gather_l0_inputs(
     // and unspawnable from the server's maintain loop. A concrete `&R` over the
     // two `Sync` proto record types is `Send`.
     record: &impl SupersededInputs,
+    listed: Option<&HashSet<&str>>,
 ) -> Result<Vec<SupersededGroup>> {
     let mut groups: Vec<SupersededGroup> = Vec::new();
     for commit_key in superseded_input_commit_keys(tenant, signal, shard, record)? {
+        if listed.is_some_and(|listed| !listed.contains(commit_key.as_str())) {
+            continue;
+        }
         match store.get(&commit_key, GetRange::Full).await {
             Ok(got) => {
                 let rec = record::decode(&got.data)?;
@@ -3379,9 +3409,11 @@ impl ChainLink {
         shard: u32,
     ) -> Result<Vec<SupersededGroup>> {
         match self {
-            ChainLink::Compaction(r) => gather_l0_inputs(store, tenant, signal, shard, r).await,
+            ChainLink::Compaction(r) => {
+                gather_l0_inputs(store, tenant, signal, shard, r, None).await
+            }
             ChainLink::Rewrite(r) if !r.inputs.is_empty() => {
-                gather_l0_inputs(store, tenant, signal, shard, r).await
+                gather_l0_inputs(store, tenant, signal, shard, r, None).await
             }
             ChainLink::Rewrite(_) => Ok(Vec::new()),
         }
