@@ -229,13 +229,15 @@ pub struct LogQuery {
     pub ts_max_ns: i64,
     pub stream_attrs: Vec<StreamAttrEquals>,
     pub content: Vec<Predicate>,
-    /// Prune-only predicates (today: `Equals` on `FieldSel::Attr`, from
+    /// Prune-only predicates (`Equals`, `NumRange` and `NumNotEq` on
+    /// `FieldSel::Attr` or `FieldSel::BodyPath`, and `TraceIdPresent`, from
     /// `ravel_sql::LogsPushdown::prune`). These narrow which blocks the fetch
     /// decodes and nothing else: the reader never evaluates them per row, so
     /// adding an arm can only reduce work, never rows. An arm whose field the
     /// object's POSTINGS index does not cover prunes nothing at all
     /// (docs/adrs/0049-rlog-postings.md decision 5, ADR-0013's widen-only
-    /// rule).
+    /// rule), and so does an arm on a body path in an object that does not list
+    /// the path at the arm's type (ADR-5699).
     ///
     /// A caller that needs the predicate to actually filter must evaluate it
     /// itself (in SQL: DataFusion's `Inexact` residual over the merged `attrs`
@@ -464,15 +466,15 @@ impl LogQuery {
     /// prune-only arm is one the skip index, PAGE_DIR or POSTINGS decides (a
     /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`], a
     /// [`Predicate::TraceIdPresent`] or an [`Predicate::Equals`] on an
-    /// attribute: a declared `Str`/`Bytes` column's equality, or `attrs['k'] =
-    /// 'v'`), and the query carries at least one block-decision arm: a
+    /// attribute or a body path: a declared `Str`/`Bytes` column's equality, or
+    /// `attrs['k'] = 'v'`), and the query carries at least one block-decision arm: a
     /// `has_word` content arm, a prune-only arm, a stream-attribute arm
     /// (resolved through STREAM_DIR) or a KEY_IDX arm. The content list may be
     /// empty.
     ///
     /// For such a query `RlogReader::scan_blocks` reads SKIP_IDX, PAGE_DIR,
     /// STREAM_DIR and FIELD_DIR, BLOOM only for a `has_word` content arm,
-    /// POSTINGS only for an attribute equality, and no BLOCKS byte, so the
+    /// POSTINGS only for an attribute or body-path equality, and no BLOCKS byte, so the
     /// plan places those sections ([`FilterSections::for_query`]) and runs
     /// that prune on them. A content arm of any other kind (a `Contains`, an
     /// `Equals` on the body) keeps the whole-object plan. A query with no
@@ -491,7 +493,7 @@ impl LogQuery {
                     | Predicate::NumNotEq { .. }
                     | Predicate::TraceIdPresent
                     | Predicate::Equals {
-                        field: FieldSel::Attr(_),
+                        field: FieldSel::Attr(_) | FieldSel::BodyPath(_),
                         ..
                     }
             )
@@ -542,7 +544,7 @@ fn has_word_only(p: &Predicate) -> bool {
 /// Whether every prune-only arm is decided by the decoded directories alone: a
 /// [`Predicate::NumRange`] or a [`Predicate::NumNotEq`] by the skip index's
 /// numeric stats, a [`Predicate::TraceIdPresent`] by PAGE_DIR. An
-/// attribute-equality `Equals` prunes only through POSTINGS.
+/// `Equals` on an attribute or a body path prunes only through POSTINGS.
 fn prune_arms_skip_decidable(prune: &[Predicate]) -> bool {
     prune.iter().all(|p| {
         matches!(

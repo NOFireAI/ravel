@@ -20,6 +20,7 @@ use crate::block::{
     read_block_pages_with_shared_dicts,
 };
 use crate::body_match::{BodyMatch, PageScratch, WordPrecheck};
+use crate::body_path::{BodyPathType, BodyPathValue, body_path_value};
 use crate::columnar::ColumnarBlockView;
 use crate::columns::ColumnSelection;
 use crate::decoded_cache::{DecodedCacheAttach, DecodedEntry};
@@ -897,17 +898,26 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let compiled = compile_arms(&self.stream_dir, &self.field_dir, &arms);
         let deferred = contains_columns(&compiled);
         // A body arm reads an undecoded body as empty, so the body is always
-        // decoded for one.
-        let body_arm = compiled.iter().any(|a| matches!(a, Arm::Body(_)));
+        // decoded for one, and so is what answers a body-path arm here.
+        let mut read_by_arms: Vec<u32> = arms
+            .iter()
+            .filter_map(|a| body_path_read(a))
+            .filter_map(|(field, ty)| self.field_dir.selected_column(field, ty))
+            .map(|e| e.column_id)
+            .collect();
+        if compiled
+            .iter()
+            .any(|a| matches!(a, Arm::Body(_) | Arm::BodyText(_)))
+        {
+            read_by_arms.push(COL_BODY);
+        }
         Ok(BlockScan {
             stream_dir: self.stream_dir.clone(),
             field_dir: self.field_dir.clone(),
             plans: self.plans(),
             columns: columns.resolve(&self.field_dir).map(|s| {
                 let mut set: ColumnIdSet = s.into_iter().collect();
-                if body_arm {
-                    set.insert(COL_BODY);
-                }
+                set.extend(read_by_arms);
                 Arc::new(set)
             }),
             arms: compiled,
@@ -1121,8 +1131,8 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         out
     }
 
-    /// The postings-eligible arms: `Equals` on an attribute field that has a
-    /// dynamic column, paired with its term-key bytes. A field with no such
+    /// The postings-eligible arms: `Equals` on an attribute or body path that has
+    /// a dynamic column, paired with its term-key bytes. A field with no such
     /// column (unindexed, overflowed, or not yet seen by FIELD_DIR) is
     /// omitted; [`PostingsSection::probe`] separately reports "not indexed or
     /// capped" for a column that has no POSTINGS entry, so both cases fall
@@ -1130,13 +1140,9 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
     fn postings_arms(&self, arms: &[&Predicate]) -> Vec<(u32, Vec<u8>)> {
         let mut out = Vec::new();
         for a in arms {
-            if let Predicate::Equals {
-                field: FieldSel::Attr(name),
-                value,
-            } = a
-            {
+            if let Predicate::Equals { field, value } = a {
                 let (ty, cv) = resolve_value(value);
-                if let Some(entry) = self.field_dir.column(name, ty) {
+                if let Some(entry) = self.field_dir.selected_column(field, ty) {
                     out.push((entry.column_id, term_key(&cv)));
                 }
             }
@@ -1164,19 +1170,24 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
     /// Declining is widen-only; the exact SQL residual still filters. This is a
     /// distinct hazard from the duplicate-occurrence fold order (issue #333):
     /// the term written is right, the column probed is wrong.
+    ///
+    /// A body path is not declined for it (ADR-5699). Its literal is compared
+    /// with a typed SQL column, in which a value of another type is null, and no
+    /// SQL surface shows body values as text beside it. So the `(path, Str)`
+    /// column holds every row the equality can keep, whatever other types the
+    /// object lists the path at.
     fn prune_postings_arms(&self, arms: &[&Predicate]) -> Vec<(u32, Vec<u8>)> {
         let mut out = Vec::new();
         for a in arms {
-            if let Predicate::Equals {
-                field: FieldSel::Attr(name),
-                value,
-            } = a
-            {
+            if let Predicate::Equals { field, value } = a {
                 let (ty, cv) = resolve_value(value);
-                if ty == FieldType::Str && self.name_has_non_str_column(name) {
+                if let FieldSel::Attr(name) = field
+                    && ty == FieldType::Str
+                    && self.name_has_non_str_column(name)
+                {
                     continue;
                 }
-                if let Some(entry) = self.field_dir.column(name, ty) {
+                if let Some(entry) = self.field_dir.selected_column(field, ty) {
                     out.push((entry.column_id, term_key(&cv)));
                 }
             }
@@ -1187,10 +1198,10 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
     /// Resolves the prune-only `NumRange` arms to [`NumRangeArm`] inputs for
     /// [`SkipIndex::candidate_blocks`].
     ///
-    /// Each arm names an attribute and its exact column type; it resolves to the
-    /// dynamic column [`FieldDir::column`] returns for that `(name, type)`. An
-    /// arm whose field does not resolve to such a column -- an unknown name, a
-    /// name stored only under other types, or a non-attribute selector -- yields
+    /// Each arm names an attribute or a body path and its exact column type; it
+    /// resolves to the column [`FieldDir::selected_column`] returns. An
+    /// arm whose field does not resolve to such a column -- an unknown name or
+    /// path, one stored only under other types, or a fixed column -- yields
     /// no [`NumRangeArm`] and so prunes nothing, matching the degrade-safe
     /// fallthrough the unindexed POSTINGS field takes. The bounds pass straight
     /// through as bit patterns; the range is prune-only, so the exact residual
@@ -1215,9 +1226,9 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         match field {
             FieldSel::Body => Some(COL_BODY),
             FieldSel::SeverityText => Some(COL_SEVERITY_TEXT),
-            FieldSel::Attr(name) => self
+            FieldSel::Attr(_) | FieldSel::BodyPath(_) => self
                 .field_dir
-                .column(name, FieldType::Str)
+                .selected_column(field, FieldType::Str)
                 .map(|e| e.column_id),
         }
     }
@@ -1313,12 +1324,13 @@ fn source_extent<'s, S: ByteSource + ?Sized>(
 ///
 /// BLOOM is read when a `content` arm is [`bloom_shaped`]; a `prune` arm
 /// never reads it. POSTINGS is read when a `content` or `prune` arm is an
-/// `Equals` on an attribute, the shape [`RlogReader::postings_arms`] and
-/// [`RlogReader::prune_postings_arms`] probe. Both are upper bounds, so a
+/// `Equals` on an attribute or a body path, the shape
+/// [`RlogReader::postings_arms`] and [`RlogReader::prune_postings_arms`] probe.
+/// Both are upper bounds, so a
 /// `true` here can place a section the scan then prunes nothing with: a BLOOM
 /// arm is dropped when its field resolves to no column the section covers.
-/// A POSTINGS arm prunes nothing when its attribute resolves to no dynamic
-/// column, when the object holds no POSTINGS section, when that section is
+/// A POSTINGS arm prunes nothing when its attribute or body path resolves to no
+/// dynamic column, when the object holds no POSTINGS section, when that section is
 /// the v1 layout (on which the scan declines equality pruning), when the
 /// section holds no entry for the column (an unindexed or capped field), when
 /// a `prune` arm's `Str` literal names an attribute that also has a non-`Str`
@@ -1372,12 +1384,13 @@ impl FilterSectionReads {
 }
 
 /// Whether `arm` has the shape [`RlogReader::postings_arms`] and
-/// [`RlogReader::prune_postings_arms`] probe: `Equals` on an attribute.
+/// [`RlogReader::prune_postings_arms`] probe: `Equals` on an attribute or a
+/// body path.
 fn postings_shaped(arm: &Predicate) -> bool {
     matches!(
         arm,
         Predicate::Equals {
-            field: FieldSel::Attr(_),
+            field: FieldSel::Attr(_) | FieldSel::BodyPath(_),
             ..
         }
     )
@@ -2499,11 +2512,35 @@ enum Arm {
         name: String,
         matcher: WordQuery,
     },
+    /// A body-path arm on an object without the column of its path and type:
+    /// evaluated per row against the body text.
+    BodyText(Predicate),
+}
+
+/// The body path an exact arm reads and the type it reads it at, `None` for an
+/// arm on any other field.
+fn body_path_read(arm: &Predicate) -> Option<(&FieldSel, FieldType)> {
+    let (field, ty) = match arm {
+        Predicate::HasWord { field, .. }
+        | Predicate::AnyHasWord { field, .. }
+        | Predicate::HasWordTree { field, .. } => (field, FieldType::Str),
+        Predicate::Equals { field, value } => (field, resolve_value(value).0),
+        Predicate::And(_)
+        | Predicate::TsRange { .. }
+        | Predicate::StreamIn(_)
+        | Predicate::BodyMatch(_)
+        | Predicate::Contains { .. }
+        | Predicate::NumRange { .. }
+        | Predicate::NumNotEq { .. }
+        | Predicate::TraceIdPresent => return None,
+    };
+    matches!(field, FieldSel::BodyPath(_)).then_some((field, ty))
 }
 
 /// The arm for a word query on `field`: its string column, or the attribute's
-/// `attrs_raw` overflow when FIELD_DIR has no `Str` column for it.
-fn word_arm(field_dir: &FieldDir, field: &FieldSel, matcher: WordQuery) -> Arm {
+/// `attrs_raw` overflow, or for a body path the body text, when FIELD_DIR has no
+/// `Str` column for it. `pred` is the arm's own predicate.
+fn word_arm(field_dir: &FieldDir, pred: &Predicate, field: &FieldSel, matcher: WordQuery) -> Arm {
     let column = |col: u32, matcher: WordQuery| Arm::Word {
         col,
         precheck: word_precheck(&matcher),
@@ -2518,6 +2555,10 @@ fn word_arm(field_dir: &FieldDir, field: &FieldSel, matcher: WordQuery) -> Arm {
                 name: name.clone(),
                 matcher,
             },
+        },
+        FieldSel::BodyPath(_) => match field_dir.selected_column(field, FieldType::Str) {
+            Some(e) => column(e.column_id, matcher),
+            None => Arm::BodyText(pred.clone()),
         },
     }
 }
@@ -2563,16 +2604,21 @@ fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate
                 refs.dedup();
                 Arm::Stream { refs }
             }
-            Predicate::HasWord { field, word } => {
-                word_arm(field_dir, field, WordQuery::One(PhraseMatcher::new(word)))
-            }
+            Predicate::HasWord { field, word } => word_arm(
+                field_dir,
+                p,
+                field,
+                WordQuery::One(PhraseMatcher::new(word)),
+            ),
             Predicate::AnyHasWord { field, words } => word_arm(
                 field_dir,
+                p,
                 field,
                 WordQuery::Any(AnyPhraseMatcher::new(words)),
             ),
             Predicate::HasWordTree { field, tree } => word_arm(
                 field_dir,
+                p,
                 field,
                 WordQuery::Tree(WordTreeMatcher::new(tree)),
             ),
@@ -2597,6 +2643,12 @@ fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate
                     match field_dir.column(name, ty) {
                         Some(e) => column_eq_arm(e.column_id, value),
                         None => Arm::Overflow(p.clone()),
+                    }
+                }
+                FieldSel::BodyPath(_) => {
+                    match field_dir.selected_column(field, resolve_value(value).0) {
+                        Some(e) => column_eq_arm(e.column_id, value),
+                        None => Arm::BodyText(p.clone()),
                     }
                 }
             },
@@ -2847,7 +2899,7 @@ fn block_survivors(
         match arm {
             Arm::Overflow(_) | Arm::OverflowWord { .. } if attrs_raw => deferred.push((i, arm)),
             // The costliest kernel runs on what every cheaper arm kept.
-            Arm::Body(_) => deferred.push((i, arm)),
+            Arm::Body(_) | Arm::BodyText(_) => deferred.push((i, arm)),
             _ => {
                 if sel.is_empty() {
                     break;
@@ -2868,7 +2920,9 @@ fn block_survivors(
                     |v| matches!(v, AttrValue::Str(s) if matcher.matches(s.as_bytes())),
                 ))
             })?,
-            Arm::Overflow(p) => sel.retain(|row| eval(stream_dir, field_dir, p, block, row))?,
+            Arm::Overflow(p) | Arm::BodyText(p) => {
+                sel.retain(|row| eval(stream_dir, field_dir, p, block, row))?
+            }
             // Any other deferred arm filters through its block kernel.
             Arm::Body(_)
             | Arm::Ts { .. }
@@ -3004,6 +3058,10 @@ fn apply_arm(
             sel.clear();
             Ok(())
         }
+        // `block_survivors` defers every such arm and runs it per row.
+        Arm::BodyText(_) => Err(LogSegError::Corrupted(
+            "a body-text arm has no block kernel".into(),
+        )),
     }
 }
 
@@ -4250,6 +4308,31 @@ fn field_text(
                 }),
             }
         }
+        FieldSel::BodyPath(path) => match field_dir.selected_column(field, FieldType::Str) {
+            Some(e) => str_at(block, e.column_id, row),
+            None => match body_text_value(block, row, path, FieldType::Str) {
+                Some(AttrValue::Str(s)) => Some(s.into_bytes()),
+                _ => None,
+            },
+        },
+    })
+}
+
+/// The value of type `ty` at `path` in a row's body text, by the function that
+/// extracts it at ingest. `None` for a type no body path has.
+fn body_text_value(
+    block: &DecodedBlock,
+    row: usize,
+    path: &[String],
+    ty: FieldType,
+) -> Option<AttrValue> {
+    let body = str_at(block, COL_BODY, row)?;
+    let text = std::str::from_utf8(&body).ok()?;
+    let value = body_path_value(text, path, BodyPathType::from_field_type(ty)?)?;
+    Some(match value {
+        BodyPathValue::Str(s) => AttrValue::Str(s.into_owned()),
+        BodyPathValue::I64(v) => AttrValue::I64(v),
+        BodyPathValue::Bool(v) => AttrValue::Bool(v),
     })
 }
 
@@ -4283,6 +4366,15 @@ fn equals(
                     .as_ref()
                     .is_some_and(|v| attr_value_eq(v, value)))
             }
+        }
+        FieldSel::BodyPath(path) => {
+            let (ty, _) = resolve_value(value);
+            Ok(match field_dir.selected_column(field, ty) {
+                Some(entry) => attr_equals(block, entry.column_id, ty, value, row),
+                None => {
+                    body_text_value(block, row, path, ty).is_some_and(|v| attr_value_eq(&v, value))
+                }
+            })
         }
     }
 }

@@ -20,6 +20,7 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use proptest::prelude::*;
+use ravel_cache::{Cache, CacheLimits};
 use ravel_catalog::{
     Catalog, CatalogConfig, DeclaredColumnStats, LoadedColumnStats, SegmentLevel, SegmentRef,
     Snapshot,
@@ -30,6 +31,7 @@ use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
 use ravel_logseg::field_dir::{FieldDir, FieldOrigin};
 use ravel_logseg::footer::{self, VERSION, VERSION_6, WriteVersion, kind};
+use ravel_logseg::key_index::KeyType;
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS};
 use ravel_logseg::{
@@ -43,13 +45,15 @@ use ravel_object_store::{
 };
 use ravel_proto::catalog::v1::{ColumnStat, ColumnStatsSegment, ColumnValue, column_value::Kind};
 use ravel_query::{
-    BlockRangeFetcher, EngineConfig, LogSegmentFetcher, PhaseAccounting, SegmentFetcher,
+    BlockRangeFetcher, CacheFetchError, EngineConfig, LogSegmentFetcher, PhaseAccounting,
+    SegmentFetcher,
 };
-use ravel_sql::esql::{self, EsqlRequest, PrepareContext};
+use ravel_sql::esql::{self, EsqlError, EsqlRequest, PrepareContext};
 use ravel_sql::{
-    BodyPathFallbackStats, DeclaredColumn, DeclaredType, LiveAccounting, LogsTableProvider,
-    SessionTable, SpanSegmentFetcher, SpillDecision, SqlConfig, SqlError, SqlExecutor, SqlRequest,
-    SqlStats, StaticDeclaredColumns, TenantMemoryAccountant, ValidationError, build_session,
+    BodyPathFallbackStats, DeclaredColumn, DeclaredType, KeyIndexDeclaration, LiveAccounting,
+    LogsTableProvider, SessionTable, SpanSegmentFetcher, SpillDecision, SqlConfig, SqlError,
+    SqlExecutor, SqlRequest, SqlStats, StaticDeclaredColumns, TenantMemoryAccountant,
+    ValidationError, build_session,
 };
 use ravel_types::accounting::QueryAccounting;
 use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, DeclaredStatValue};
@@ -70,6 +74,16 @@ enum Form {
     V5,
     /// RLOG 6 listing these `(path, type)` pairs.
     V6(Vec<(Vec<String>, BodyPathType)>),
+    /// Either version with the indexes it asks for.
+    Indexed {
+        six: bool,
+        /// The listed paths, none at RLOG 5.
+        columns: Vec<BodyPathColumn>,
+        /// Attributes in POSTINGS.
+        postings: Vec<String>,
+        /// Attributes in KEY_IDX.
+        key_index: Vec<(String, KeyType)>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -163,24 +177,42 @@ fn encode(object: &Object, seq: u64) -> (Vec<u8>, u16) {
             writer_seq: seq,
         },
     );
+    let v6 = |writer: RlogWriter, columns: Vec<BodyPathColumn>| {
+        let writer = writer
+            .with_write_version(WriteVersion::new(VERSION_6).expect("v6 in window"))
+            .with_body_paths(columns);
+        (writer, VERSION_6)
+    };
     let (mut writer, version) = match &object.form {
         Form::V5 => (writer, VERSION),
-        Form::V6(listed) => (
-            writer
-                .with_write_version(WriteVersion::new(VERSION_6).expect("v6 in window"))
-                .with_body_paths(
-                    listed
-                        .iter()
-                        .map(|(path, ty)| BodyPathColumn {
-                            path: path.clone(),
-                            ty: *ty,
-                            postings: false,
-                            key_index: false,
-                        })
-                        .collect(),
-                ),
-            VERSION_6,
+        Form::V6(listed) => v6(
+            writer,
+            listed
+                .iter()
+                .map(|(path, ty)| BodyPathColumn {
+                    path: path.clone(),
+                    ty: *ty,
+                    postings: false,
+                    key_index: false,
+                })
+                .collect(),
         ),
+        Form::Indexed {
+            six,
+            columns,
+            postings,
+            key_index,
+        } => {
+            let writer = writer
+                .with_indexed_fields(postings.clone())
+                .with_key_index_fields(key_index.clone());
+            if *six {
+                v6(writer, columns.clone())
+            } else {
+                assert!(columns.is_empty(), "RLOG 5 lists no path");
+                (writer, VERSION)
+            }
+        }
     };
     for r in &object.records {
         writer.push(r.clone()).expect("push");
@@ -224,6 +256,8 @@ struct Table {
     segments: Vec<SegmentRef>,
     /// `.cstat` entries for the attribute `num`.
     cstat: Arc<LoadedColumnStats>,
+    /// The scan's partition count, the engine's own choice when `None`.
+    partitions: Option<usize>,
 }
 
 fn span(records: &[LogRecord]) -> (i64, i64) {
@@ -305,6 +339,7 @@ async fn table(objects: &[Object]) -> Table {
         store,
         segments,
         cstat: Arc::new(LoadedColumnStats::from_maps(entries, HashMap::new())),
+        partitions: None,
     }
 }
 
@@ -362,6 +397,23 @@ impl Ran {
         walk(&self.plan, name)
     }
 
+    /// How many partitions of the scan counted `name` above 0.
+    fn partitions_of(&self, name: &str) -> usize {
+        fn walk(plan: &Arc<dyn ExecutionPlan>, name: &str, out: &mut BTreeSet<Option<usize>>) {
+            for m in plan.metrics().iter().flat_map(|set| set.iter()) {
+                if m.value().name() == name && m.value().as_usize() > 0 {
+                    out.insert(m.partition());
+                }
+            }
+            for child in plan.children() {
+                walk(child, name, out);
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&self.plan, name, &mut out);
+        out.len()
+    }
+
     /// `(objects, rows, body bytes)` read from body text.
     fn fallback(&self) -> (usize, usize, usize) {
         (
@@ -377,7 +429,29 @@ impl Ran {
 }
 
 impl Table {
+    /// With a read cache and no whole-object bound when the partition count is
+    /// pinned: a scan splits the row groups of an object over its partitions
+    /// only under both, and probes KEY_IDX only above the bound.
+    fn fetcher(&self) -> LogSegmentFetcher {
+        let fetcher = LogSegmentFetcher::new(Arc::clone(&self.store));
+        match self.partitions {
+            None => fetcher,
+            Some(_) => {
+                let limits = CacheLimits::new(1 << 26, 1 << 20, 1 << 26);
+                let cache: Cache<CacheFetchError> = Cache::new(limits);
+                fetcher
+                    .with_cache(Arc::new(cache))
+                    .with_block_range_threshold(0)
+            }
+        }
+    }
+
     fn session(&self, declared: Vec<DeclaredColumn>) -> SessionContext {
+        // Every name, so an equality that could probe KEY_IDX does.
+        let key_index = KeyIndexDeclaration {
+            columns: declared.iter().map(|d| d.name().to_string()).collect(),
+            trace_id: false,
+        };
         let provider = LogsTableProvider::new(
             Snapshot {
                 segments: self.segments.clone(),
@@ -385,14 +459,19 @@ impl Table {
                 pending_erasure: Vec::new(),
             },
             tenant().hash(),
-            LogSegmentFetcher::new(Arc::clone(&self.store)),
+            self.fetcher(),
             PhaseAccounting::new(),
         )
         .with_declared_columns(declared)
+        .with_key_index(key_index)
         .with_column_stats(Some(Arc::clone(&self.cstat)));
         let config = SqlConfig {
             // Narrow statements qualify for a late row fetch too.
             late_materialization_extra_columns: Some(1),
+            engine: EngineConfig {
+                sql_partition_count: self.partitions,
+                ..EngineConfig::default()
+            },
             ..SqlConfig::default()
         };
         let (pool, _breach) =
@@ -680,11 +759,12 @@ async fn attrs_lookup_does_not_return_a_body_column() {
     }
 }
 
-/// A predicate on a body column prunes nothing, and a conjunct on another
-/// column still does. Nothing answers from metadata, and no row ref is
-/// fetched later. Each has the attribute's own statement as its control.
+/// A predicate on a body column drops no object before its footer is read, and
+/// a conjunct on another column still does. Nothing answers from metadata, and
+/// no row ref is fetched later. Each has the attribute's own statement as its
+/// control.
 #[tokio::test]
-async fn a_body_column_prunes_nothing_and_is_read_by_the_scan() {
+async fn a_body_column_skips_no_object_and_is_read_by_the_scan() {
     let objects = mixed();
     let table = table(&objects).await;
     let attribute = || vec![DeclaredColumn::new("num", DeclaredType::I64)];
@@ -693,7 +773,12 @@ async fn a_body_column_prunes_nothing_and_is_read_by_the_scan() {
     let sql = "SELECT body FROM logs WHERE num = 1000002";
     let ran = table.run(sql).await;
     assert_eq!(ran.sum("segments_opened"), 3, "{}", ran.text());
-    assert!(ran.text().contains("content=0, prune=0"), "{}", ran.text());
+    assert!(ran.text().contains("content=0, prune=1"), "{}", ran.text());
+    assert!(
+        ran.text().contains(r#", body_path_prune=[["n"] i64]"#),
+        "{}",
+        ran.text()
+    );
     assert!(ran.text().contains("FilterExec: num"), "{}", ran.text());
     let control = table.run_with(attribute(), sql).await;
     assert_eq!(control.rows, expect(&[&[A[1].1]]));
@@ -905,16 +990,18 @@ async fn a_duplicate_sql_name_is_a_typed_error() {
                 end: None,
             },
         );
-        if let Ok(prepared) = prepared {
-            let refused = esql::execute(
-                &fx.executor,
-                tenant().hash(),
-                &prepared,
-                &esql_request(),
-                &LiveAccounting::new(),
-            )
-            .await;
-            assert!(refused.is_err(), "ES|QL plans over the same list");
+        let refused = esql::execute(
+            &fx.executor,
+            tenant().hash(),
+            &prepared.expect("the statement names neither column"),
+            &esql_request(),
+            &LiveAccounting::new(),
+        )
+        .await;
+        match refused {
+            Err(EsqlError::Execution(SqlError::Validation(got))) => assert_eq!(got, want),
+            Err(other) => panic!("ES|QL: {other:?}"),
+            Ok(_) => panic!("ES|QL ran over a table of two columns of one name"),
         }
     }
     let differ = vec![DeclaredColumn::new("y", DeclaredType::I64), body("x")];
@@ -924,6 +1011,7 @@ async fn a_duplicate_sql_name_is_a_typed_error() {
 // --- published objects and the executor -------------------------------------
 
 struct Published {
+    store: Arc<dyn ObjectStoreBackend>,
     executor: SqlExecutor,
     catalog: Arc<Catalog>,
     /// Data object keys, in `objects`' order.
@@ -970,6 +1058,16 @@ async fn publish_all(objects: &[Object], declared: Vec<DeclaredColumn>) -> Publi
             .expect("publish");
         data_keys.push(key);
     }
+    over(store, data_keys, declared, SqlConfig::default())
+}
+
+/// An executor with a catalog of its own over what `store` holds.
+fn over(
+    store: Arc<dyn ObjectStoreBackend>,
+    keys: Vec<String>,
+    declared: Vec<DeclaredColumn>,
+    config: SqlConfig,
+) -> Published {
     let catalog =
         Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
     let executor = SqlExecutor::new(
@@ -977,14 +1075,15 @@ async fn publish_all(objects: &[Object], declared: Vec<DeclaredColumn>) -> Publi
         SegmentFetcher::new(Arc::clone(&store)),
         LogSegmentFetcher::new(Arc::clone(&store)),
         SpanSegmentFetcher::new(Arc::clone(&store)),
-        SqlConfig::default(),
+        config,
         1 << 30,
     )
     .with_declared_column_source(Arc::new(StaticDeclaredColumns::new(declared)));
     Published {
+        store,
         executor,
         catalog,
-        keys: data_keys,
+        keys,
     }
 }
 
@@ -1114,6 +1213,140 @@ async fn fallback_rows_and_bytes_are_reported() {
             BodyPathFallbackStats::default(),
             "{sql}"
         );
+    }
+}
+
+/// A filter on a declared attribute that the scan evaluates itself, beside a
+/// body column read from text. The columnar path builds the column before it
+/// filters, so its figures hold the rows the filter drops; the row path filters
+/// first, so its figures do not. The rows are the same.
+#[tokio::test]
+async fn an_attribute_row_filter_beside_a_fallback_column_has_exact_figures() {
+    let mut objects = mixed();
+    for r in objects.iter_mut().flat_map(|o| &mut o.records) {
+        if r.ts_ns == 2 {
+            r.attrs[1].1 = AttrValue::Str("dropped".to_string());
+        }
+    }
+    let declared = vec![
+        DeclaredColumn::from_body_path("num", path(&["n"]), BodyPathType::I64),
+        DeclaredColumn::new("s", DeclaredType::Str),
+        DeclaredColumn::new("dur", DeclaredType::I64),
+    ];
+    let table = table(&objects).await;
+    let every = (2, 7, A_BYTES + B_BYTES);
+    for (filter, rows, row_path) in [
+        (
+            "s <> 'dropped'",
+            &[
+                "5",
+                "-",
+                "-",
+                "1",
+                "-",
+                "9007199254740993",
+                "-3",
+                "7",
+                "-",
+                "-",
+            ][..],
+            (2, 6, A_BYTES + B_BYTES - A[1].1.len()),
+        ),
+        // `dur` is `ts % 3`: rows 1 and 4 of `a`, and 13 of `b`.
+        (
+            "dur = 1",
+            &["5", "-", "9007199254740993", "7"],
+            (2, 3, A[0].1.len() + A[3].1.len() + B[2].1.len()),
+        ),
+    ] {
+        let want: Vec<Option<String>> = rows
+            .iter()
+            .map(|v| (*v != "-").then(|| v.to_string()))
+            .collect();
+        for (projection, path, figures) in [
+            ("num", "columnar_batches", every),
+            ("num, attrs", "rowpath_batches", row_path),
+        ] {
+            let sql = format!("SELECT {projection} FROM logs WHERE {filter} ORDER BY ts");
+            let ran = table.run_with(declared.clone(), &sql).await;
+            let got: Vec<_> = ran.rows.iter().map(|r| r[0].clone()).collect();
+            assert_eq!(got, want, "{sql}\n{}", ran.text());
+            assert!(
+                ran.text().contains("row_filters=["),
+                "{sql}\n{}",
+                ran.text()
+            );
+            let other = ["columnar_batches", "rowpath_batches"]
+                .into_iter()
+                .find(|p| *p != path)
+                .expect("the other path");
+            assert!(ran.sum(path) > 0, "{sql}: {path}");
+            assert_eq!(ran.sum(other), 0, "{sql}: {other}");
+            assert_eq!(ran.fallback(), figures, "{sql}");
+        }
+    }
+}
+
+/// An object several partitions read from body text is one fallback object,
+/// and its rows are counted once each.
+#[tokio::test]
+async fn a_fallback_object_split_over_partitions_counts_once() {
+    const ROWS: i64 = 64;
+    let make = |name: &str, form: Form, base: i64| Object {
+        name: name.to_string(),
+        form,
+        records: (0..ROWS).map(|i| rec(base + i, r#"{"n":1}"#)).collect(),
+        cfg: RlogConfig {
+            block_target_records: 4,
+            group_target_blocks: 1,
+            ..RlogConfig::default()
+        },
+    };
+    let mut table = table(&[
+        make("logs/a.rlog", Form::V5, 0),
+        make("logs/b.rlog", Form::V6(Vec::new()), 1_000),
+        make("logs/c.rlog", Form::V6(pairs()), 2_000),
+    ])
+    .await;
+    for partitions in [1, 4] {
+        table.partitions = Some(partitions);
+        let ctx = table.session(declared());
+        let plan = ctx
+            .sql("SELECT num FROM logs")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        assert_eq!(plan.properties().partitioning.partition_count(), partitions);
+        // One batch of each partition in turn: a partition polled alone takes
+        // the units of all.
+        let mut streams: Vec<_> = (0..partitions)
+            .map(|p| plan.execute(p, ctx.task_ctx()).expect("execute"))
+            .collect();
+        let mut batches = Vec::new();
+        while !streams.is_empty() {
+            let mut open = Vec::new();
+            for mut stream in streams {
+                if let Some(batch) = futures::StreamExt::next(&mut stream).await {
+                    batches.push(batch.expect("batch"));
+                    open.push(stream);
+                }
+            }
+            streams = open;
+        }
+        let ran = Ran {
+            rows: rows_of(&batches),
+            plan,
+        };
+        assert_eq!(ran.rows, vec![vec![Some("1".to_string())]; 192]);
+        assert_eq!(
+            ran.partitions_of("body_path_fallback_rows"),
+            partitions,
+            "{}",
+            ran.text()
+        );
+        assert_eq!(ran.fallback(), (2, 128, 128 * 7), "{partitions}");
     }
 }
 
@@ -1479,6 +1712,10 @@ async fn body_is_not_fetched_for_an_object_that_lists_the_path() {
 }
 
 // --- the property ------------------------------------------------------------
+
+/// Pruning on a body column's predicate.
+#[path = "logs_body_columns/prune.rs"]
+mod prune;
 
 const KEYS: &[&str] = &["n", "s", "o", "b"];
 

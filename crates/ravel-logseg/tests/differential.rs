@@ -5,13 +5,15 @@
 //! pruning is both sound and precise-enough not to drop matches.
 #![allow(clippy::expect_used)]
 
+use std::borrow::Cow;
+
 use proptest::prelude::*;
 use proptest::sample::Index;
 use ravel_logseg::tokenizer::tokens;
 use ravel_logseg::{
-    AttrValue, BodyMatch, BodyPattern, ColumnSelection, ColumnarLogBatch, FieldSel, FieldType,
-    LogRecord, LogStreamId, ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader,
-    RlogWriter, WordTree, stream_attrs_bytes,
+    AttrValue, BodyMatch, BodyPathType, BodyPathValue, BodyPattern, ColumnSelection,
+    ColumnarLogBatch, FieldSel, FieldType, LogRecord, LogStreamId, ObjectIdentity, PageChoice,
+    Predicate, RlogConfig, RlogReader, RlogWriter, WordTree, body_path_value, stream_attrs_bytes,
 };
 
 #[path = "../benches/common/ingest_shape.rs"]
@@ -294,14 +296,18 @@ fn arb_predicate() -> impl Strategy<Value = Predicate> {
 
 // --- independent naive evaluator ------------------------------------------
 
-fn field_text<'a>(rec: &'a LogRecord, field: &FieldSel) -> Option<&'a str> {
+fn field_text<'a>(rec: &'a LogRecord, field: &FieldSel) -> Option<Cow<'a, str>> {
     match field {
-        FieldSel::Body => Some(&rec.body),
-        FieldSel::SeverityText => Some(&rec.severity_text),
+        FieldSel::Body => Some(rec.body.as_str().into()),
+        FieldSel::SeverityText => Some(rec.severity_text.as_str().into()),
         FieldSel::Attr(name) => rec.attrs.iter().find_map(|(k, v)| match v {
-            AttrValue::Str(s) if k == name => Some(s.as_str()),
+            AttrValue::Str(s) if k == name => Some(s.as_str().into()),
             _ => None,
         }),
+        FieldSel::BodyPath(path) => match body_path_value(&rec.body, path, BodyPathType::Str) {
+            Some(BodyPathValue::Str(s)) => Some(s),
+            _ => None,
+        },
     }
 }
 
@@ -336,13 +342,13 @@ fn eval(rec: &LogRecord, pred: &Predicate) -> bool {
         Predicate::TsRange { min_ns, max_ns } => rec.ts_ns >= *min_ns && rec.ts_ns <= *max_ns,
         Predicate::StreamIn(ids) => ids.contains(&rec.stream_id),
         Predicate::HasWord { field, word } => {
-            field_text(rec, field).is_some_and(|t| phrase_match(t, word))
+            field_text(rec, field).is_some_and(|t| phrase_match(&t, word))
         }
         Predicate::AnyHasWord { field, words } => {
-            field_text(rec, field).is_some_and(|t| words.iter().any(|w| phrase_match(t, w)))
+            field_text(rec, field).is_some_and(|t| words.iter().any(|w| phrase_match(&t, w)))
         }
         Predicate::HasWordTree { field, tree } => {
-            field_text(rec, field).is_some_and(|t| tree_match(t, tree))
+            field_text(rec, field).is_some_and(|t| tree_match(&t, tree))
         }
         Predicate::Equals { field, value } => match field {
             FieldSel::Body => matches!(value, AttrValue::Str(s) if *s == rec.body),
@@ -353,6 +359,18 @@ fn eval(rec: &LogRecord, pred: &Predicate) -> bool {
                 .attrs
                 .iter()
                 .any(|(k, v)| k == name && value_eq(v, value)),
+            FieldSel::BodyPath(path) => {
+                let at = |ty| body_path_value(&rec.body, path, ty);
+                match value {
+                    AttrValue::Str(s) => matches!(
+                        at(BodyPathType::Str),
+                        Some(BodyPathValue::Str(got)) if got == *s
+                    ),
+                    AttrValue::I64(v) => at(BodyPathType::I64) == Some(BodyPathValue::I64(*v)),
+                    AttrValue::Bool(v) => at(BodyPathType::Bool) == Some(BodyPathValue::Bool(*v)),
+                    _ => false,
+                }
+            }
         },
         // Prune-only (ADR-0095 decision 6): never an exact per-row filter, and
         // `arb_predicate` never generates it. Mirror the reader's exact channel

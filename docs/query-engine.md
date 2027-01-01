@@ -4415,7 +4415,7 @@ alter it without the slice key (`crates/ravel-sql/src/flight_ticket.rs`,
 | Table | Carried | Not carried |
 |---|---|---|
 | `spans` | `ts_lo`, `ts_hi`, `trace_id`, the `trace_id IN` list (16-byte ids) | `duration_ns` window, `status_code` mask, `service_name`, `name` |
-| `logs` | `ts_lo`, `ts_hi`, prune predicates: attribute or declared-column string/bytes equality, I64/F64/Bool range; exact-key equalities (field, key type, 8-byte key) for the KEY_IDX probe; the exact-key `IN` set (field, key type, sorted 8-byte keys) | the content channel (`has_word`, a pushed `LIKE '%literal%'`); `trace_id IS NOT NULL`, which the ticket layout has no field for, so a worker also reads the blocks with no `trace_id` page |
+| `logs` | `ts_lo`, `ts_hi`, prune predicates: attribute or declared-column string/bytes equality, I64/F64/Bool range; exact-key equalities (field, key type, 8-byte key) for the KEY_IDX probe; the exact-key `IN` set (field, key type, sorted 8-byte keys) | the content channel (`has_word`, a pushed `LIKE '%literal%'`); `trace_id IS NOT NULL` and a prune predicate on a declared body column, which the ticket layout has no field for, so a worker also reads the blocks with no `trace_id` page and the blocks such a predicate excludes |
 
 The pushdown-aware fragment is built by the provider's
 `worker_fragment_with_pushdown`. No production `DoGet` calls it yet: the Flight
@@ -8238,12 +8238,62 @@ included, make a `logs` statement fail with
 `ValidationError::DuplicateLogsColumn`. ES|QL binds the same list, so a body
 column has its SQL name there too.
 
-**What a body column does not have yet.** A predicate on one is a residual
-filter: it is not pushed into the reader, prunes no segment and no block, and
-gives no key to the KEY_IDX probe. A conjunct on another column of the same
-statement still prunes. No statistic describes a body column, so `MIN`,
-`MAX` and `COUNT` over one scan
-(`a_body_column_prunes_nothing_and_is_read_by_the_scan`).
+**What a predicate prunes.** A predicate on a body column drops blocks of an
+object that lists the column's `(path, type)` pair, and no block of any other
+object (`predicate_on_a_body_column_prunes_blocks_on_the_column_route_only`). An
+object that lists the path at another type only is such another object
+(`a_path_listed_at_another_type_prunes_nothing`). The arms are those of a
+declared attribute (ADR-0093) with the path in them, so an attribute that has the
+column's SQL name, or the encoded name of its path, answers for none of them
+(`an_attribute_of_either_name_prunes_nothing`). The filter itself stays above the
+scan: no conjunct on a body column is reported `Exact`.
+
+| Predicate | Attribute column | Body column |
+|---|---|---|
+| `i64` `=` | skip index, KEY_IDX; also a row filter in the scan | skip index |
+| `i64` `<`, `<=`, `>`, `>=`, `BETWEEN` | skip index | skip index |
+| `i64` `IN`, or an `OR` of `=` on the one column | skip index, one range over the values; KEY_IDX | skip index, one range over the values |
+| `i64` `<>` | skip index: a block in which every value is the literal | the same |
+| `bool` `<`, `<=`, `>`, `>=` | skip index | skip index |
+| `bool` `=`, or `BETWEEN` two equal values | nothing: DataFusion rewrites `b = true` to `b` before the pushdown, and a bare column has no arm | nothing, for the same reason |
+| `bool` `<>`, `IN` | nothing | nothing |
+| `str` `=` | POSTINGS where the field is indexed; KEY_IDX | POSTINGS where the path is indexed |
+| `str` `IN` | KEY_IDX | nothing |
+| `str` `<>` | nothing; a row filter in the scan | nothing |
+| `str` `LIKE '%x%'` | nothing; the reader tests each row | nothing |
+| `IS [NOT] NULL`, `COALESCE`, any other `OR`, a `NOT` that DataFusion does not rewrite to a comparison above | nothing | nothing |
+
+A conjunct on another column of the same statement prunes as it does without the
+body column. The pushdown's half of the table is
+`body_columns_reach_the_prune_channel_only`. A value of another type is null in
+the column and no comparison keeps a null, so the blocks a pair's own values
+exclude hold no row the predicate keeps. That is also why a string equality on a
+body column prunes in an object that lists the path as an integer too, where one
+on an attribute declines: `attrs` shows an integer as text beside the strings,
+and nothing shows a body value so.
+
+The block fetcher and the reader resolve an arm through one function,
+`FieldDir::selected_column`. On a ranged read a numeric arm fetches only the
+pages of the blocks it keeps
+(`a_numeric_body_path_arm_fetches_the_kept_blocks_of_a_listing_object_only`). A
+POSTINGS arm does so when the scan planned the object before it fetched blocks,
+and otherwise narrows the decode only. In an object that is read whole, an arm
+saves decoding and no bytes.
+
+**What a body column does not have yet.** No stamp, `.cstat` entry, `.npost`
+posting or key index field is read for one. So a predicate on it drops no object
+before its footer is read, gives no key to the KEY_IDX probe, and `MIN`, `MAX`
+and `COUNT` over it scan (`a_body_column_skips_no_object_and_is_read_by_the_scan`,
+`stamps_and_statistics_of_either_name_are_unused`,
+`a_key_indexed_body_path_is_not_probed`). A distributed slice's ticket has no
+field for an arm on a body path: a worker reads the blocks the arm would have
+dropped, and the ticket keeps its version and its bytes
+(`body_path_prune_arms_are_dropped_from_the_ticket`).
+
+**Seeing the arm.** `LogsScanExec` counts an arm on a body column in `prune=N`,
+as it does an attribute's, and names the path and type of each:
+`body_path_prune=[["user", "id"] i64]`
+(`the_plan_names_the_path_of_a_pushed_body_arm`).
 
 **Seeing the fallback.** The three `bodyPathFallback` figures of
 `stats.pruning` count its objects, rows and body bytes. A plan shown after it

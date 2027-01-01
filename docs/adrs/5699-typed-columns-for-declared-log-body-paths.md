@@ -3,8 +3,9 @@
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
 decision 9, the function of decision 3, the RLOG 6 object of decision 5,
 extraction at ingest flush, decision 7 with the backfill in every rewrite and
-the operator job, and the columns of decision 6 in the SQL engine library, which
-no server exposes yet; not their pruning). Epic #5699.
+the operator job, and the columns of decision 6 with block pruning in the SQL
+engine library, which no server exposes yet; not their statistics or key index).
+Epic #5699.
 The number is the epic issue number. It bumps the RLOG trailer to version 6
 (class A, family `rlog`) and adds a version-stamped member to the tenant
 configuration record.
@@ -195,7 +196,8 @@ flowchart LR
    through the existing declared-column overlay. For an object whose
    BODY_PATHS lists the path, the reader reads the column, and skip
    index, statistics, postings and key index apply as they do to a
-   declared attribute. For any other object (RLOG 5, or RLOG 6 written
+   declared attribute (see the pruning amendment below: statistics and
+   key index do not yet). For any other object (RLOG 5, or RLOG 6 written
    before the declaration or before activation) the reader parses that
    object's body text with the function of decision 3. Both routes call
    one function over the same bytes, so they agree by construction, and a
@@ -695,7 +697,8 @@ Nothing gives it such a list in production. Part two is the server: the
 declared-column overlay, the describe route and the tools that read the list.
 Part three is pruning: skip index, statistics, postings and key index for a
 body column. Until part three, a predicate on a body column is a residual
-filter and no aggregate over one is answered from metadata.
+filter (see the pruning amendment below) and no aggregate over one is answered
+from metadata.
 
 Two sentences of decision 6 are corrected:
 
@@ -737,3 +740,41 @@ Seven points the decision left open are settled:
    counts a body column as one column, for a fallback object too, so it
    understates what a fallback object needs. It decides how the bytes are
    fetched and not which.
+
+## Amendment (2027-01-01): a predicate on a body column prunes blocks (issue #5763)
+
+<!-- amendment-applies: sections="Decision" pointer="pruning amendment" -->
+<!-- amendment-supersedes: phrase="index, statistics, postings and key index apply as they do to a" pointer="pruning amendment" -->
+<!-- amendment-supersedes: phrase="Until part three, a predicate on a body column is a residual" pointer="pruning amendment" -->
+
+Part three of decision 6 is built for what an object says about itself: its skip
+index and its postings. The predicate table is in docs/query-engine.md, "Declared
+body columns". Three points the decision left open are settled.
+
+1. **An object prunes by the pair it lists, or not at all.** A predicate carries
+   the path and the type of its value, in a selector of its own
+   (`FieldSel::BodyPath`). It is resolved against the body paths in FIELD_DIR, in
+   one function that the reader and the block fetcher share. An object without
+   the pair, one that lists the path at another type included, keeps every block:
+   its bodies may hold what its directory does not name. A name does not resolve
+   a body path, so neither an attribute of the SQL name nor one of the reserved
+   encoded name prunes for it. The predicate is prune-only in every object and its
+   filter stays above the scan, because the objects on the fallback route are not
+   filtered by it.
+2. **What describes an object from outside stays unused.** Commit stamps,
+   `.cstat` entries, `.npost` postings, `.kidx` leaves and the object's own
+   KEY_IDX section are read for no body column. No object is dropped for such a
+   predicate before its footer is read, and no aggregate over a body column is
+   answered from metadata.
+   These records know a column by name, and one written before the reserved prefix
+   was reserved can hold an attribute under it, so using one needs the object's
+   own list first, which is what opening the footer gives. A distributed slice's
+   ticket does not carry the predicate either: a field for it would be a new ticket
+   version, and without it a worker reads more blocks and returns the same rows.
+3. **The merged-view rule does not apply.** A string equality on an attribute
+   prunes nothing in an object that also has a column of that name at another
+   type, because `attrs[...]` compares every type as text. A body column has one
+   type, a value of another type is null in it, and no SQL surface shows a body
+   value as text. So the `(path, str)` column holds every row a string equality
+   can keep, whatever else the object lists the path at, and it prunes
+   (`a_path_listed_at_another_type_prunes_nothing`, its last part).

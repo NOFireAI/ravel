@@ -486,6 +486,7 @@ use ravel_cpu_gate::{CpuGateError, JobSize, ReadGate, ReadSite};
 use ravel_logseg::body_path::BodyPathType;
 use ravel_logseg::footer::LogFooter;
 use ravel_logseg::page_dir::PageDir;
+use ravel_logseg::record::resolve_value;
 use ravel_logseg::{
     AttrColumn, BoolCursor, BytesCursor, ColumnSelection, ColumnarBlockView, DictValues,
     F64BitsCursor, FieldSel, FieldType, I64Cursor, LogRecord, LogSegError, Predicate, RowBlock,
@@ -741,7 +742,7 @@ impl ResolvedColumns {
 ///   a `WHERE` clause is still decoded. This adds the declared key to the
 ///   selection exactly like the content- and erasure-predicate contributors do.
 ///   Since #278/ADR-0093, an I64/Bool comparison or a Str/Bytes equality on a
-///   declared column IS extracted into the prune-only channel
+///   declared column of either source IS extracted into the prune-only channel
 ///   (`crate::logs_pushdown::extract_logs`) -- see that module's doc for the
 ///   exact allowlist. The declared column is still, separately, added to the
 ///   selection here regardless, because the prune channel narrows candidate
@@ -836,7 +837,7 @@ fn resolve_columns(
         }
     }
     for p in content {
-        content_columns(p, &mut fixed, &mut attrs);
+        content_columns(p, &mut fixed, &mut attrs, &mut body_paths);
     }
     for p in erasure {
         for (key, _) in p.matchers() {
@@ -882,11 +883,16 @@ fn resolve_columns(
 
 /// Add every column an exact content predicate reads. `TsRange` and `StreamIn`
 /// need only the two always-decoded fixed columns.
-fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BTreeSet<String>) {
+fn content_columns(
+    pred: &Predicate,
+    fixed: &mut BTreeSet<usize>,
+    attrs: &mut BTreeSet<String>,
+    body_paths: &mut BTreeSet<(Vec<String>, BodyPathType)>,
+) {
     match pred {
         Predicate::And(arms) => {
             for a in arms {
-                content_columns(a, fixed, attrs);
+                content_columns(a, fixed, attrs, body_paths);
             }
         }
         // `NumRange` is prune-only (ADR-0095 decision 6): it never reaches the
@@ -911,6 +917,17 @@ fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BT
             FieldSel::Attr(name) => {
                 attrs.insert(name.clone());
             }
+            // The pushdown builds no content arm on a body path. One would read
+            // what the column itself reads, at the type of its value.
+            FieldSel::BodyPath(path) => {
+                let ty = match pred {
+                    Predicate::Equals { value, .. } => resolve_value(value).0,
+                    _ => FieldType::Str,
+                };
+                if let Some(ty) = BodyPathType::from_field_type(ty) {
+                    body_paths.insert((path.clone(), ty));
+                }
+            }
         },
         Predicate::Contains { key, .. } => {
             attrs.insert(key.clone());
@@ -919,6 +936,26 @@ fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BT
             fixed.insert(LOG_COL_BODY);
         }
     }
+}
+
+/// A prune arm on a body path as the plan line shows it, its path and type
+/// (`["user", "id"] i64`), or `None` for an arm on any other field.
+fn body_path_arm(arm: &Predicate) -> Option<String> {
+    let (field, ty) = match arm {
+        Predicate::Equals { field, value } => (field, resolve_value(value).0),
+        Predicate::NumRange { field, ty, .. } => (field, *ty),
+        Predicate::NumNotEq { field, .. } => (field, FieldType::I64),
+        _ => return None,
+    };
+    let FieldSel::BodyPath(path) = field else {
+        return None;
+    };
+    let ty = match BodyPathType::from_field_type(ty)? {
+        BodyPathType::Str => "str",
+        BodyPathType::I64 => "i64",
+        BodyPathType::Bool => "bool",
+    };
+    Some(format!("{path:?} {ty}"))
 }
 
 /// The query-shape half of the columnar fast-path eligibility rule (ADR-0099
@@ -4043,6 +4080,10 @@ impl DisplayAs for LogsScanExec {
                 .collect::<Vec<_>>()
                 .join(", ")
         )?;
+        let body_paths: Vec<String> = self.prune.iter().filter_map(body_path_arm).collect();
+        if !body_paths.is_empty() {
+            write!(f, ", body_path_prune=[{}]", body_paths.join(", "))?;
+        }
         if !self.row_filters.is_empty() {
             write!(f, ", row_filters=[{}]", self.row_filters)?;
         }

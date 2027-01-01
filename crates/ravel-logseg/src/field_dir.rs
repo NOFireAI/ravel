@@ -127,6 +127,21 @@ impl FieldDir {
         )
     }
 
+    /// The dynamic column of `field`'s values of type `ty`, if this object has
+    /// one. The one place a predicate's selector becomes a column: an attribute
+    /// is looked up among the attributes and a body path among the body paths, by
+    /// its full `(path, type)` pair, so neither answers for the other. `None` for
+    /// the fixed columns, and for a body path at a type no body path has.
+    pub fn selected_column(&self, field: &FieldSel, ty: FieldType) -> Option<&FieldEntry> {
+        match field {
+            FieldSel::Body | FieldSel::SeverityText => None,
+            FieldSel::Attr(name) => self.column(name, ty),
+            FieldSel::BodyPath(path) => {
+                self.body_path_column(path, BodyPathType::from_field_type(ty)?)
+            }
+        }
+    }
+
     /// The entry with the given column id, if present, whatever its origin.
     pub fn by_column_id(&self, column_id: u32) -> Option<&FieldEntry> {
         self.entries.iter().find(|e| e.column_id == column_id)
@@ -136,11 +151,10 @@ impl FieldDir {
     /// [`SkipIndex::candidate_blocks`](crate::skip_index::SkipIndex::
     /// candidate_blocks) inputs, using this object's own column ids.
     ///
-    /// Each arm names an attribute and its exact column type; it resolves to the
-    /// dynamic column [`FieldDir::column`] returns for that `(name, type)`, never
-    /// to a body path's. An
-    /// arm whose field does not resolve to such a column -- an unknown name, a
-    /// name stored only under other types, or a non-attribute selector -- yields
+    /// Each arm names an attribute or a body path and its exact column type; it
+    /// resolves to the column [`FieldDir::selected_column`] returns. An
+    /// arm whose field does not resolve to such a column -- an unknown name or
+    /// path, one stored only under other types, or a fixed column -- yields
     /// no [`NumArm`] and so prunes nothing, the same degrade-safe
     /// fallthrough the unindexed POSTINGS field takes (ADR-0013). The bounds pass
     /// straight through as bit patterns; the range is prune-only, so the exact
@@ -158,12 +172,12 @@ impl FieldDir {
         for a in prune {
             match a {
                 Predicate::NumRange {
-                    field: FieldSel::Attr(name),
+                    field,
                     ty,
                     min,
                     max,
                 } => {
-                    if let Some(entry) = self.column(name, *ty) {
+                    if let Some(entry) = self.selected_column(field, *ty) {
                         out.push(NumArm::Range(NumRangeArm {
                             column_id: entry.column_id,
                             ty: *ty,
@@ -172,11 +186,8 @@ impl FieldDir {
                         }));
                     }
                 }
-                Predicate::NumNotEq {
-                    field: FieldSel::Attr(name),
-                    value,
-                } => {
-                    if let Some(entry) = self.column(name, FieldType::I64) {
+                Predicate::NumNotEq { field, value } => {
+                    if let Some(entry) = self.selected_column(field, FieldType::I64) {
                         out.push(NumArm::NotEq {
                             column_id: entry.column_id,
                             value: *value,

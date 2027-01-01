@@ -540,7 +540,14 @@ attribute and a rebuilt record see origin 0 entries only
 (`attribute_user_dot_id_and_body_path_user_id_are_two_columns`); a body-path
 column is reached through `FieldDir::body_path_column`,
 `ColumnSelection::with_body_path` and `ColumnarBlockView::resolve_body_path`, by
-path and type.
+path and type. A predicate reaches it through a selector of its own,
+`FieldSel::BodyPath`, and the type of the predicate's value. In an object that
+lists the pair it prunes by SKIP_IDX and POSTINGS as an attribute's predicate
+does, except that a string equality also prunes when the path has a column of
+another type. BLOOM applies to a content predicate only, where its scope covers
+the column. In any other object it prunes nothing: the missing column says
+nothing about the bodies (`a_body_path_arm_prunes_only_the_object_that_lists_the_pair`,
+`a_body_path_content_arm_keeps_the_same_rows_in_every_object`).
 
 The writer gives body-path columns the first dynamic ids, in the order the paths
 were declared, before any attribute, so they meet the 1000-column cap first. A
