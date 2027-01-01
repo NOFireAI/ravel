@@ -31,8 +31,9 @@ construct visible as an actionable miss.
 
 ## The `samples` table
 
-The `samples` table exposes exactly four columns -- `ts`, `value`, `series_id`,
-and `labels` -- where `value` is a single `Float64`
+The `samples` table exposes exactly five columns -- `ts`, `value`, `series_id`,
+`labels`, and `temporality` -- where `value` is a single `Float64` and
+`temporality` is `cumulative` or `delta`
 (`crates/ravel-sql/src/schema.rs`, `public_fields`). It has no column that can
 represent a native histogram. Native-histogram samples are excluded from the
 `samples` table entirely: a histogram sample carries no scalar float `value`,

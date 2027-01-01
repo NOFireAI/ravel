@@ -219,7 +219,9 @@ is also in the 0.42.0 image the quickstart pins. Query surfaces serve in
 `--mode all` and `--mode query`.
 
 - SQL tables: `samples` (metrics, without native histograms, which PromQL
-  serves), `exemplars`, `logs`, `spans`, `alerts`, and `audit`. A join of
+  serves; its `temporality` column is `cumulative` in every row, because no
+  server accepts delta points yet), `exemplars`, `logs`, `spans`, `alerts`, and
+  `audit`. A join of
   `exemplars` and `spans` goes from a metric to its traces
   ([correlation guide](docs/guides/correlation.md#from-a-metric-to-its-traces-in-sql)):
 

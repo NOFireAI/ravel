@@ -27,6 +27,13 @@
 //! `EXPLAIN ANALYZE` and a test can see which one ran instead of inferring it
 //! from output that is identical by construction.
 //!
+//! The `temporality` column names the kind the row's own run is stored under
+//! (ADR-5698 decision 9). It is a fact of the run, so a series that changed
+//! from one temporality to the other between two flushes reads as rows of both.
+//! It takes no part in the declared ordering: inside one `(series_id, ts)` the
+//! rows of the two temporalities may interleave, and [`crate::dedup`] tells
+//! them apart.
+//!
 //! The four provenance columns are each sample's ADR-0010 §5 dedup key, the
 //! same key the PromQL merge resolves duplicates by. For an ordinary run the
 //! three columns `created_unix_ns`, `writer_epoch`, and `writer_seq` are
@@ -71,8 +78,10 @@
 //! nothing: the batch charge therefore sums the batch's columns and skips
 //! exactly those two on the adoption path, because the fetch/decode phase has
 //! already charged those bytes and charging them again per batch would count
-//! one buffer once per batch that reads it. Every other column, on either
-//! path, is freshly allocated and charged in full. What the reservation
+//! one buffer once per batch that reads it. A constant `temporality` column is
+//! charged when its array is built and not for the later batches that slice
+//! it. Every other column, on either path, is freshly allocated and charged in
+//! full. What the reservation
 //! tracks is concurrently-held scan memory, never cumulative output; the
 //! per-query and per-tenant ceilings it is checked against are in
 //! docs/query-engine.md's "Budgets" section.
@@ -108,8 +117,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeBinaryArray, Float64Array, Int64Array, TimestampNanosecondArray,
-    UInt32Array, UInt64Array,
+    Array, ArrayRef, FixedSizeBinaryArray, Float64Array, Int64Array, StringBuilder,
+    TimestampNanosecondArray, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::SortOptions;
@@ -135,12 +144,15 @@ use ravel_catalog::SegmentRef;
 use ravel_promql::LabelMatcher;
 use ravel_query::erasure::{ErasurePredicate, retain_series_soa};
 use ravel_query::{FetchedSeriesSoa, PhaseAccounting, SamplePriority, SegmentFetcher};
+use ravel_segment::merge::{Temporality, temporality_of};
 use ravel_types::{LabelSet, TenantHash};
 
 use crate::error::SqlError;
 use crate::labels::build_labels_dict;
 use crate::scan_budget::ScanBudget;
-use crate::schema::{COL_SERIES_ID, COL_TS, COL_VALUE, internal_schema};
+use crate::schema::{
+    COL_SERIES_ID, COL_TEMPORALITY, COL_TS, COL_VALUE, internal_schema, temporality_name,
+};
 
 /// Rows accumulated into one output batch before it is emitted. Bounds the
 /// per-batch working set and gives the memory reservation a per-batch
@@ -186,6 +198,9 @@ struct Run {
     ts: ScalarBuffer<i64>,
     values: ScalarBuffer<f64>,
     keys: RunKeys,
+    /// The temporality the segment stores this run's samples under. Constant
+    /// across a run, never across a series: one series can have runs of both.
+    temporality: Temporality,
 }
 
 impl Run {
@@ -214,8 +229,10 @@ impl Run {
             writer_epoch,
             writer_seq,
             per_sample_priorities,
+            value_kind,
             ..
         } = fs;
+        let temporality = temporality_of(value_kind);
         if let Some(column) = &per_sample_priorities
             && column.len() != timestamps.len()
         {
@@ -245,6 +262,7 @@ impl Run {
                         writer_seq,
                         in_page: None,
                     },
+                    temporality,
                 });
             }
             let mut order: Vec<usize> = (0..timestamps.len()).collect();
@@ -264,6 +282,7 @@ impl Run {
                             .collect(),
                     ),
                 },
+                temporality,
             });
         };
         column.truncate(n);
@@ -274,6 +293,7 @@ impl Run {
                 ts: timestamps.into(),
                 values: values.into(),
                 keys: RunKeys::PerSample(column),
+                temporality,
             });
         }
         let mut order: Vec<usize> = (0..n).collect();
@@ -283,6 +303,7 @@ impl Run {
             ts: gather(&timestamps, &order).into(),
             values: gather(&values, &order).into(),
             keys: RunKeys::PerSample(gather(&column, &order)),
+            temporality,
         })
     }
 
@@ -385,7 +406,7 @@ pub struct RsegScanExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     /// This query's phase-split accounting handle (ADR-0044, issue #796),
-    /// cloned into every partition's `fetch_soa_phase_accounted` call.
+    /// cloned into every partition's `fetch_soa_with_delta_phase_accounted` call.
     phase_accounting: PhaseAccounting,
     /// Per-partition batch-path counters (ADR-0099 decision 6), published so
     /// `EXPLAIN ANALYZE` and tests can see which batch-building path ran.
@@ -625,7 +646,7 @@ async fn prepare_partition(
 
     for seg in &segs {
         let (mut series, stats) = fetcher
-            .fetch_soa_phase_accounted(tenant, seg, &matchers, &phase_accounting)
+            .fetch_soa_with_delta_phase_accounted(tenant, seg, &matchers, &phase_accounting)
             .await
             .map_err(SqlError::from)?;
         // Histogram-kind series this segment matched and the scalar-only fetch
@@ -636,7 +657,7 @@ async fn prepare_partition(
             .add(usize::try_from(stats.histogram_series_skipped).unwrap_or(usize::MAX));
         // Selective-erasure exclusion (ADR-0064 decision 2):
         // applied to the decoded series immediately after fetch, after the
-        // ADR-0046 read cache `fetch_soa_phase_accounted` routes through,
+        // ADR-0046 read cache `fetch_soa_with_delta_phase_accounted` routes through,
         // before any row below reaches DataFusion. A no-op when `erasure` is
         // empty.
         retain_series_soa(&mut series, &erasure);
@@ -700,6 +721,9 @@ struct Merger {
     /// The current batch's cursors, in emitted order. Reused across batches,
     /// so a batch costs no cursor allocation.
     batch: Vec<Cursor>,
+    /// The last constant `temporality` array built, and its value. See
+    /// [`Merger::temporality_column`].
+    uniform_temporality: Option<(Temporality, ArrayRef)>,
 }
 
 impl Merger {
@@ -718,6 +742,7 @@ impl Merger {
             heap,
             labels,
             batch: Vec::with_capacity(BATCH_ROWS),
+            uniform_temporality: None,
         }
     }
 
@@ -753,6 +778,43 @@ impl Merger {
             }
         }
         Some((run, start))
+    }
+
+    /// The current batch's `temporality` column, and the bytes it allocated.
+    ///
+    /// A batch whose rows share one temporality is a constant column, so it is
+    /// a slice, at no charge, of the last such array built when that one has
+    /// the same value and is long enough. A scan over cumulative data then
+    /// holds one array of a full batch's length instead of one per batch.
+    fn temporality_column(&mut self) -> (ArrayRef, usize) {
+        let rows = self.batch.len();
+        let of = |&(run, _): &Cursor| self.runs[run].temporality;
+        let first = self.batch.first().map_or(Temporality::Cumulative, of);
+        if !self.batch.iter().all(|cursor| of(cursor) == first) {
+            let bytes = self.batch.iter().map(|c| temporality_name(of(c)).len());
+            let mut column = StringBuilder::with_capacity(rows, bytes.sum());
+            for cursor in &self.batch {
+                column.append_value(temporality_name(of(cursor)));
+            }
+            let column: ArrayRef = Arc::new(column.finish());
+            let bytes = column.get_array_memory_size();
+            return (column, bytes);
+        }
+        if let Some((temporality, column)) = &self.uniform_temporality
+            && *temporality == first
+            && column.len() >= rows
+        {
+            return (column.slice(0, rows), 0);
+        }
+        let name = temporality_name(first);
+        let mut column = StringBuilder::with_capacity(rows, rows.saturating_mul(name.len()));
+        for _ in 0..rows {
+            column.append_value(name);
+        }
+        let column: ArrayRef = Arc::new(column.finish());
+        let bytes = column.get_array_memory_size();
+        self.uniform_temporality = Some((first, Arc::clone(&column)));
+        (column, bytes)
     }
 }
 
@@ -842,10 +904,11 @@ impl RecordBatchStream for ScanStream {
 /// per-sample run's are read per row from its key column. `in_page_index`,
 /// `series_id`, and the labels dictionary key are per row.
 fn build_batch(
-    merger: &Merger,
+    merger: &mut Merger,
     schema: SchemaRef,
     metrics: &ScanMetrics,
 ) -> DFResult<(RecordBatch, usize)> {
+    let (temporality, temporality_bytes) = merger.temporality_column();
     let cursors = &merger.batch;
     let rows = cursors.len();
     let adopted = merger.contiguous_run();
@@ -944,6 +1007,7 @@ fn build_batch(
         value,
         Arc::new(series_id),
         labels,
+        temporality,
         Arc::new(Int64Array::from(created)),
         Arc::new(UInt64Array::from(epoch)),
         Arc::new(UInt64Array::from(seq)),
@@ -956,10 +1020,11 @@ fn build_batch(
     // The batch-phase charge: every column this batch allocated. An adopted
     // ts/value column is a slice of a run's buffer, already charged by the
     // fetch/decode phase, so it is skipped here rather than counted once per
-    // batch that reads it.
-    let mut batch_bytes = 0usize;
+    // batch that reads it. The temporality column's charge comes from its
+    // builder, which may have returned a slice of an earlier batch's array.
+    let mut batch_bytes = temporality_bytes;
     for (i, column) in columns.iter().enumerate() {
-        if adopted.is_some() && (i == COL_TS || i == COL_VALUE) {
+        if i == COL_TEMPORALITY || (adopted.is_some() && (i == COL_TS || i == COL_VALUE)) {
             continue;
         }
         batch_bytes = batch_bytes.saturating_add(column.get_array_memory_size());
@@ -1071,6 +1136,7 @@ mod tests {
             ts: vec![10, 10].into(),
             values: vec![1.0, 2.0].into(),
             keys: RunKeys::PerSample(vec![priority(5, 1, 1, 0)]),
+            temporality: Temporality::Cumulative,
         };
         assert_eq!(run.priority_at(1), (i64::MIN, 0, 0, 0));
         assert!(run.priority_at(1) < run.priority_at(0));
@@ -1091,6 +1157,7 @@ mod tests {
                 writer_seq: 1,
                 in_page: Some(vec![1]),
             },
+            temporality: Temporality::Cumulative,
         };
         assert_eq!(run.priority_at(1), (5, 1, 1, 0));
         assert!(run.priority_at(1) < run.priority_at(0));
@@ -1127,7 +1194,8 @@ mod tests {
         assert_eq!(merger.fill(BATCH_ROWS), 7);
         let metrics_set = ExecutionPlanMetricsSet::new();
         let metrics = ScanMetrics::new(&metrics_set, 0);
-        let (batch, _) = build_batch(&merger, internal_schema(), &metrics).expect("build batch");
+        let (batch, _) =
+            build_batch(&mut merger, internal_schema(), &metrics).expect("build batch");
 
         fn column<T: 'static>(batch: &RecordBatch, idx: usize) -> &T {
             batch

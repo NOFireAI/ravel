@@ -3396,6 +3396,7 @@ impl SegmentFetcher {
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         count_stats: bool,
         accounting: &PhaseAccounting,
     ) -> Result<(Vec<RunDecode>, FetchStats), FetchError> {
@@ -3406,7 +3407,7 @@ impl SegmentFetcher {
                 seg_ref,
                 matchers,
                 PageKinds::Scalar,
-                DeltaSeries::Refuse,
+                delta,
                 count_stats,
                 accounting,
                 |scalar, _| {
@@ -3919,7 +3920,14 @@ impl SegmentFetcher {
     ) -> Result<Vec<FetchedSeries>, FetchError> {
         let phase = PhaseAccounting::pooled_over(accounting);
         let result = self
-            .fetch_runs(tenant_hash, seg_ref, matchers, false, &phase)
+            .fetch_runs(
+                tenant_hash,
+                seg_ref,
+                matchers,
+                DeltaSeries::Refuse,
+                false,
+                &phase,
+            )
             .await;
         let (runs, _stats) = result?;
         Ok(runs.into_iter().map(RunDecode::into_aos).collect())
@@ -3952,7 +3960,14 @@ impl SegmentFetcher {
     ) -> Result<(Vec<FetchedSeriesSoa>, FetchStats), FetchError> {
         let phase = PhaseAccounting::pooled_over(accounting);
         let result = self
-            .fetch_runs(tenant_hash, seg_ref, matchers, true, &phase)
+            .fetch_runs(
+                tenant_hash,
+                seg_ref,
+                matchers,
+                DeltaSeries::Refuse,
+                true,
+                &phase,
+            )
             .await;
         let (runs, stats) = result?;
         Ok((runs.into_iter().map(RunDecode::into_soa).collect(), stats))
@@ -3961,11 +3976,10 @@ impl SegmentFetcher {
     /// Phase-split counterpart of [`fetch_soa_accounted`](Self::fetch_soa_accounted)
     /// (issue #1367): the scalar-only sibling of
     /// [`fetch_soa_and_histograms_phase_accounted`](Self::fetch_soa_and_histograms_phase_accounted),
-    /// for a caller (`ravel-sql`'s metrics table scan) with no use for
-    /// histogram series that would otherwise pay their decode for nothing.
-    /// `pub`, unlike its histogram-carrying sibling, because `ravel-sql` calls
-    /// it directly with a real, persistent `PhaseAccounting` for per-phase
-    /// visibility, the same way `engine.rs` calls the sibling.
+    /// for a caller with no use for histogram series that would otherwise pay
+    /// their decode for nothing. Refuses a delta series; the caller that can
+    /// say which samples are delta uses
+    /// [`fetch_soa_with_delta_phase_accounted`](Self::fetch_soa_with_delta_phase_accounted).
     pub async fn fetch_soa_phase_accounted(
         &self,
         tenant_hash: TenantHash,
@@ -3973,8 +3987,54 @@ impl SegmentFetcher {
         matchers: &[LabelMatcher],
         accounting: &PhaseAccounting,
     ) -> Result<(Vec<FetchedSeriesSoa>, FetchStats), FetchError> {
+        self.fetch_soa_runs(
+            tenant_hash,
+            seg_ref,
+            matchers,
+            DeltaSeries::Refuse,
+            accounting,
+        )
+        .await
+    }
+
+    /// [`fetch_soa_phase_accounted`](Self::fetch_soa_phase_accounted) with
+    /// matched delta scalar series returned instead of refused: the fetch
+    /// under the SQL `samples` table, whose `temporality` column names each
+    /// row's kind (ADR-5698 decision 9).
+    ///
+    /// Each returned series holds samples of one temporality, the one of its
+    /// [`value_kind`](FetchedSeriesSoa::value_kind), and a series stored under
+    /// both comes back as two entries with one `series_id`. The caller must
+    /// keep the tag beside the samples and merge per temporality. A delta
+    /// histogram series is skipped and counted on
+    /// [`FetchStats::histogram_series_skipped`], as a cumulative one is.
+    pub async fn fetch_soa_with_delta_phase_accounted(
+        &self,
+        tenant_hash: TenantHash,
+        seg_ref: &SegmentRef,
+        matchers: &[LabelMatcher],
+        accounting: &PhaseAccounting,
+    ) -> Result<(Vec<FetchedSeriesSoa>, FetchStats), FetchError> {
+        self.fetch_soa_runs(
+            tenant_hash,
+            seg_ref,
+            matchers,
+            DeltaSeries::Return,
+            accounting,
+        )
+        .await
+    }
+
+    async fn fetch_soa_runs(
+        &self,
+        tenant_hash: TenantHash,
+        seg_ref: &SegmentRef,
+        matchers: &[LabelMatcher],
+        delta: DeltaSeries,
+        accounting: &PhaseAccounting,
+    ) -> Result<(Vec<FetchedSeriesSoa>, FetchStats), FetchError> {
         let (runs, stats) = self
-            .fetch_runs(tenant_hash, seg_ref, matchers, true, accounting)
+            .fetch_runs(tenant_hash, seg_ref, matchers, delta, true, accounting)
             .await?;
         Ok((runs.into_iter().map(RunDecode::into_soa).collect(), stats))
     }
@@ -4089,9 +4149,9 @@ impl SegmentFetcher {
     /// handle (live, as it is issued) and its callers (`ravel-sql`'s direct
     /// calls included) see unchanged pooled numbers.
     ///
-    /// Crate-internal, as is the streaming form, because only the PromQL path
-    /// may ask for [`DeltaSeries::Return`]: every public sample fetch refuses
-    /// delta series.
+    /// Crate-internal, as is the streaming form, because both take the
+    /// caller's [`DeltaSeries`]. The public sample fetches refuse delta series,
+    /// except [`fetch_soa_with_delta_phase_accounted`](Self::fetch_soa_with_delta_phase_accounted).
     pub(crate) async fn fetch_soa_and_histograms_phase_accounted(
         &self,
         tenant_hash: TenantHash,
@@ -4346,8 +4406,8 @@ fn verify_l1_identity(
 }
 
 /// What a sample fetch does when its matchers select a series stored under a
-/// delta kind (ADR-5698). Every fetch names its choice; the public ones all
-/// refuse.
+/// delta kind (ADR-5698). Every fetch names its choice; the public ones refuse,
+/// except [`SegmentFetcher::fetch_soa_with_delta_phase_accounted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeltaSeries {
     /// Fail with [`FetchError::UnsupportedValueKind`].

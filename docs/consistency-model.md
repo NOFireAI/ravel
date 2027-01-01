@@ -574,9 +574,8 @@ durable-sibling count at `warn` with the tenant hash instead, and the bulk
 
 - Delivery model is at-least-once. A client retry after a lost ack re-ingests
   the batch; both copies are stored.
-- For **metrics**, this is harmless: PromQL dedups by `(series_id, ts,
-  temporality)`, and SQL, which refuses a delta series, by `(series_id, ts)`. A
-  retry repeats each sample's temporality, so a
+- For **metrics**, this is harmless: PromQL and SQL dedup by `(series_id, ts,
+  temporality)`. A retry repeats each sample's temporality, so a
   retried sample collapses exactly as Prometheus would if scraped twice
   (PromQL takes the last value at a timestamp; identical duplicates are
   harmless, differing values at the same timestamp are last-write-wins per
@@ -590,8 +589,7 @@ durable-sibling count at `warn` with the tenant hash instead, and the bulk
   handed to the current shard generation at flush open (see Online
   resharding), has its rows stored anyway, by a later flush, so a client
   retry stores them twice. Metrics collapse the
-  copy at query time by `(series_id, ts, temporality)` (by `(series_id, ts)` in
-  SQL, which refuses a delta series); for logs and spans it is
+  copy at query time by `(series_id, ts, temporality)`; for logs and spans it is
   user-visible duplication, and an idempotency key does not prevent it, since
   no marker is written for a write that was never acknowledged.
 - Writer-side retries of the same flush are idempotent by construction:

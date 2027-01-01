@@ -694,7 +694,7 @@ impl SqlError {
             // An object outside this build's reader window (ADR-2708 D5a): the
             // same 422 the PromQL surface answers, ahead of the generic fetch
             // arm so it does not collapse into the transient class.
-            // A delta series, which SQL refuses, takes the same class.
+            // A refused delta series (ADR-5698) takes the same class.
             SqlError::Fetch(
                 FetchError::UnsupportedVersion { .. } | FetchError::UnsupportedValueKind { .. },
             )

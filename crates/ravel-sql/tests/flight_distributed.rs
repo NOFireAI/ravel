@@ -30,8 +30,8 @@
 //!   runs before aggregation.
 //! - `fragment_do_get_serves_internal_schema`: a slice ticket redeemed through
 //!   the real service `do_get` serves the internal, provenance-carrying schema
-//!   (8 columns), the flip-side of the whole-set ticket that serves the public
-//!   4-column statement result.
+//!   (9 columns), the flip-side of the whole-set ticket that serves the public
+//!   5-column statement result.
 //! - `distributed_scan_folds_bytes_into_coordinator_accounting`: the
 //!   coordinator folds every worker-returned batch's bytes into its own
 //!   `QueryAccounting`, and a tight `max_bytes_scanned` surfaces as a typed
@@ -1227,9 +1227,9 @@ async fn fragment_do_get_serves_internal_schema() {
 
     // Flip-line proof: the slice branch serves `worker_fragment_stream`, whose
     // plan is `RsegScanExec -> SortPreservingMergeExec` over `internal_schema()`
-    // (8 columns: the four public plus four provenance). Had `do_get_statement`
+    // (9 columns: the five public plus four provenance). Had `do_get_statement`
     // instead planned the full statement (the `statement_stream` path taken when
-    // `slice_count == 1`), it would serve `public_schema()` (4 columns). The
+    // `slice_count == 1`), it would serve `public_schema()` (5 columns). The
     // schema is the observable difference between the two branches.
     assert!(!batches.is_empty(), "the slice yields rows");
     assert_eq!(
@@ -1237,7 +1237,7 @@ async fn fragment_do_get_serves_internal_schema() {
         internal_schema(),
         "a slice fragment serves the internal, provenance-carrying schema"
     );
-    assert_eq!(batches[0].num_columns(), 8, "internal schema is 8 columns");
+    assert_eq!(batches[0].num_columns(), 9, "internal schema is 9 columns");
 }
 
 // ---------------------------------------------------------------------------

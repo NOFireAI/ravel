@@ -650,11 +650,13 @@ mod tests {
         args
     }
 
-    /// The `samples` order tuple of row `i`: its `ts` and its `series_id`.
+    /// The `samples` order tuple of row `i`: its `ts`, its `series_id` and its
+    /// `temporality`.
     fn sample(i: u8) -> Vec<ResumeValue> {
         vec![
             ResumeValue::TimestampNanos(START_NS + i64::from(i) * 1_000),
             ResumeValue::FixedSizeBinary(vec![i; 16]),
+            ResumeValue::Str("cumulative".to_owned()),
         ]
     }
 
@@ -765,8 +767,8 @@ mod tests {
     ///
     /// FLIP: resuming from the k+1 row instead of the last kept row makes
     /// page two's statement start after row 3 and skip it.
-    /// FLIP: dropping the planner's `series_id` tiebreak from the order
-    /// columns encodes a one-value tuple the second page's plan refuses.
+    /// FLIP: dropping one of the planner's tiebreak keys from the order
+    /// columns encodes a shorter tuple the second page's plan refuses.
     #[test]
     fn a_total_order_walks_three_pages_by_keyset() {
         let key = key();
@@ -778,7 +780,10 @@ mod tests {
         let one = block_on(run(args(TOTAL, None), &context(&key), &stub));
         assert_eq!(one.status, Status::OkPage, "{one:?}");
         assert_eq!(one.data.rows.len(), 2);
-        assert_eq!(one.scope.order_by, ["\"ts\" ASC", "\"series_id\" ASC"]);
+        assert_eq!(
+            one.scope.order_by,
+            ["\"ts\" ASC", "\"series_id\" ASC", "\"temporality\" ASC"]
+        );
         let cursor = one.presentation.cursor.clone().expect("page one's cursor");
 
         let two = block_on(run(args(TOTAL, Some(&cursor)), &later(&key), &stub));
@@ -802,7 +807,7 @@ mod tests {
             ]
         );
         for call in executed.iter() {
-            assert_eq!(call.order_columns, ["ts", "series_id"]);
+            assert_eq!(call.order_columns, ["ts", "series_id", "temporality"]);
             assert_eq!(call.request.max_rows, Some(2));
             assert!(call.request.row_window);
             assert_eq!(
@@ -969,6 +974,7 @@ mod tests {
                 Some(vec![
                     ResumeValue::Float(f64::NAN),
                     ResumeValue::FixedSizeBinary(vec![2; 16]),
+                    ResumeValue::Str("cumulative".to_owned()),
                 ]),
                 "have no cursor position",
             ),
@@ -978,6 +984,7 @@ mod tests {
                 Some(vec![
                     ResumeValue::Str(long),
                     ResumeValue::FixedSizeBinary(vec![2; 16]),
+                    ResumeValue::Str("cumulative".to_owned()),
                 ]),
                 "-byte bound",
             ),
@@ -1260,10 +1267,12 @@ mod tests {
 
         let key = key();
         let stub = Stub::default();
+        // The order is `(m, series_id)`, the first two values of a sample's.
+        let group = |i: u8| sample(i)[..2].to_vec();
         let max_page = |digest: [u8; 32]| {
             let mut draft = draft_of(
                 Signal::Metrics,
-                vec![Some(sample(5)), Some(sample(4)), Some(sample(3))],
+                vec![Some(group(5)), Some(group(4)), Some(group(3))],
                 Vec::new(),
                 END_NS,
             );
@@ -1291,7 +1300,7 @@ mod tests {
         assert_eq!(decoded(&same, &key).segment_set_digest, Some(SEGMENTS));
         assert_eq!(
             stub.executed.borrow()[2].request.sql,
-            statement(MAX_ORDER, Some(sample(4)))
+            statement(MAX_ORDER, Some(group(4)))
         );
     }
 
@@ -1537,6 +1546,7 @@ mod tests {
         vec![
             ResumeValue::TimestampNanos(START_NS + i64::from(i) * 1_000),
             ResumeValue::FixedSizeBinary(vec![i; 8]),
+            ResumeValue::Str("cumulative".to_owned()),
         ]
     }
 

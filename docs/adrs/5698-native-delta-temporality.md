@@ -202,6 +202,8 @@ flowchart LR
 
 9. **SQL.** The `samples` table gains a `temporality` column (`cumulative`
    or `delta`). Without it a SQL sum over a mixed tenant is silently wrong.
+   (Its type, its row identity and the slices a worker serves are in the SQL
+   temporality column amendment below.)
 
 10. **OTAP parity.** OTAP accepts delta Sum and delta Histogram under the
     same gate. ExponentialHistogram stays rejected on OTAP at any
@@ -346,7 +348,9 @@ in a segment, so a statement can be refused for a delta series it would
 not have returned. Label and series listings, cache warming and exemplar
 reads still list a delta series, because they read no samples. (Since #5718
 the fetcher no longer refuses for PromQL, alert evaluation and distributed
-metric slices, see the PromQL read path amendment below.)
+metric slices, see the PromQL read path amendment below. Since #5721 it no
+longer refuses for SQL `samples`, see the SQL temporality column amendment
+below.)
 
 Two gaps are left open as their own issues: an explicit
 `migrate --target-version 8` on a signal with no live data can raise the
@@ -367,7 +371,8 @@ sample fetches. PromQL queries, alert evaluation and distributed metric slices
 fetch delta samples tagged as such, and the PromQL evaluator refuses each
 window that holds one, with the same 422. A query over a delta series whose
 windows hold no delta sample is answered. #5719 replaces that refusal with
-decision 7. (It has, see the PromQL evaluation amendment below.)
+decision 7. (It has, see the PromQL evaluation amendment below. SQL `samples`
+no longer refuses either, see the SQL temporality column amendment below.)
 
 The dedup key (decision 5). It is series, timestamp and temporality, within
 each channel: scalar samples and native histograms are still merged apart
@@ -399,8 +404,9 @@ Refs: #5718
 This is the PromQL evaluation amendment. #5719 replaced the evaluator's refusal
 with decision 7. PromQL queries and alert evaluation answer over a delta series
 (a rule over a mixed window is refused, see the alert evaluation amendment);
-SQL `samples` and `ravel-cli export` still refuse it. Decision 7 left four points
-open, settled here.
+SQL `samples` and `ravel-cli export` still refuse it (SQL no longer does, see the
+SQL temporality column amendment below). Decision 7 left four points open,
+settled here.
 
 `absent_over_time` over a window that holds both kinds. The rule "no result for
 that series" is for functions that reduce a series. `absent_over_time` asks
@@ -526,3 +532,83 @@ No caller opens the gate yet: the server and `ravel-cli` use the default.
 #5721 opens it, and until then every shipped process rejects delta.
 
 Refs: #5720
+
+## Amendment (2027-01-01, #5721): the SQL `samples` table as built
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-30, #5716): RSEG 8 as built|Amendment (2026-12-31, #5718): the PromQL read path as built|Amendment (2026-12-31, #5719): PromQL evaluation as built" pointer="SQL temporality column amendment" -->
+
+This is the SQL temporality column amendment. Decision 9 names the column and
+nothing else about it. #5721 comes in two parts; this is the first, the read
+side. No server accepts a delta point yet, so on every server the column holds
+`cumulative` in every row. The second part opens ingest.
+
+The column. `temporality` is the last column of `samples`, a `Utf8` that is
+never null and holds `cumulative` or `delta`. It is not a dictionary: the other
+short fixed strings of the SQL tables (`logs.severity_text`, `alerts.state`) are
+`Utf8`, a dictionary column keeps its dictionary type in Arrow IPC and Flight
+where a client expects a string, and no page cursor carries a dictionary value.
+The cost is 14 bytes for each cumulative row (4 of offset, 10 of text) in the
+Arrow arrays a worker sends the coordinator. In a local scan, consecutive
+batches of one temporality share one constant array while none is longer than
+it.
+
+The column raises what a distributed scan charges to a bounded
+`max_bytes_scanned` by more than that. The coordinator charges each decoded
+batch with `get_array_memory_size`, which counts a shared buffer once for each
+array that references it, and a batch decoded from a Flight frame has one buffer
+for all its columns. By that arithmetic the charge for a cumulative row grows by
+about half (predicted, not measured), whether or not the statement selects
+`temporality`. Without a limit, which is the default, nothing is refused.
+
+What is refused. The SQL scan asks for delta samples through a fetch of its own
+(`SegmentFetcher::fetch_soa_with_delta_phase_accounted`), which returns each
+series with its stored kind. The other public sample fetches refuse a delta
+series as before, and `ravel-cli export` is their one caller in the shipped
+code. So a SQL statement no longer fails because its matchers select a delta
+series.
+
+Native histograms. A cumulative native histogram is not a row of `samples`: it
+is skipped, counted in the statement's skipped series, and the response says so
+in a warning. A delta one is treated the same, with the same warning text.
+
+The dedup key (decision 5) is series, timestamp and temporality, as on the
+PromQL read path. A cumulative and a delta sample of one series at one timestamp
+are two rows. The order that picks a winner inside one key does not change.
+
+The row identity that pages a result is `ts`, `series_id`, `temporality`, in
+that order, and the planner appends whichever of them the statement projects and
+its `ORDER BY` lacks. A statement that projects the first two and not the third
+is no longer a total order: two rows can tie. It keeps paging by the two keys it
+has, and the tool ends a page before a group of equal rows that does not fit, so
+no row is skipped. Where a tied pair is larger than the page, the tool ends the
+walk with a bounded page and no cursor, as it does for any such group.
+
+A page cursor made before this change is refused as expired. A cursor is bound
+to the server process that made it, so one from an older build names another
+process, and the tool answers `cursor_expired`. Behind that check, the planner
+refuses a position of two values where the identity has three.
+
+Slices between versions. A worker's answer to a samples slice has one column
+more, so its ticket moves from version 8 to version 14. The layout is the same
+and only the version byte differs. The bytes have to change although the
+statement does not, because an older worker would accept a version 8 slice and
+answer without the column. It refuses version 14 on its version byte. The
+coordinator then tries one other worker and after that reads the slice itself,
+as it does for any worker that fails. A new worker refuses a version 8 ticket
+that claims a slice, so an older coordinator reads its slices itself too. While
+a fleet runs both versions the answers stay right and the scan is not spread.
+
+A client ticket, for the whole snapshot, stays version 8 byte for byte. It
+carries the statement, so the server that redeems it plans it again. During a
+rolling upgrade a `SELECT *` ticket therefore returns the columns of the server
+that redeems it, which can differ from the schema the other server announced. A
+ticket whose statement names `temporality` is refused by an older server, which
+has no such column.
+
+Totals. A `SUM(value)` over a tenant that holds both temporalities adds running
+totals to changes, which has no meaning. The engine does not refuse it. The
+query guide says to filter or group by the column.
+
+ES|QL reads `logs` only, so the column does not appear there.
+
+Refs: #5721

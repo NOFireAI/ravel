@@ -76,9 +76,10 @@
 //!                   the pushdown block is a logs block with exact-key
 //!                   equalities; 12 when the pushdown block carries a key
 //!                   set (a logs `IN` set or a spans trace-id list); 13 when a
-//!                   declared column is a body column
-//! [base]        1   version 13 only: 8 to 12, the version whose layout the
-//!                   rest has, named "version" everywhere below
+//!                   declared column is a body column; 14 for a slice with
+//!                   no pushdown block, which is a samples slice
+//! [base]        1   version 13 only: 8 to 12 or 14, the version whose layout
+//!                   the rest has, named "version" everywhere below
 //! tenant       16   TenantHash bytes
 //! now_ns        8   i64
 //! deadline_ns   8   i64
@@ -86,7 +87,7 @@
 //! slice_count   4   u32   (number of slices; 1 for a whole-snapshot ticket)
 //! token_count   4   u32
 //!   per token:  4 + N   len-prefixed CommitToken::encode() (ASCII)
-//! [pins]            versions 8, 9, 11 and 12: seg_count through erasure_count
+//! [pins]            versions 8, 9, 11, 12 and 14: seg_count through erasure_count
 //!                   below, once. Version 10 instead:
 //!   group_count  4   u32   (>= 2, one per signal table the statement reads)
 //!   per group, in lane order samples, logs, spans, alerts, audit,
@@ -202,11 +203,9 @@
 //! it. It sits under the MAC like every other field. A ticket that carries
 //! the block is version 9; 11 when it is a logs block with exact-key
 //! equalities and no key set; 12 when it carries a key set, a logs exact-key
-//! `IN` set or a spans `trace_id IN` list. One without it is still version
-//! 8, byte for byte,
-//! so a metrics slice or a coordinator built before the block mints exactly
-//! what it always did. See "Version history" below for why the block needs
-//! the bump.
+//! `IN` set or a spans `trace_id IN` list. A whole-snapshot ticket without it
+//! is version 8 and a slice without it version 14. See "Version history" below
+//! for why the block needs the bump.
 //!
 //! Segment groups (ADR-2904 decision 10) are how a statement naming two or
 //! more signal tables, such as `samples JOIN logs`, keeps the two-RPC pin.
@@ -418,6 +417,14 @@
 //!   the client surface. A decoder built before 13 refuses the ticket on its
 //!   version byte; under its own layout it would have read the attribute
 //!   named like the body column.
+//! - 14: a slice (`slice_count > 1`) without a pushdown block, which is a
+//!   `samples` slice, because the rows a worker streams back for it gained the
+//!   `temporality` column (ADR-5698, issue #5721). The layout is version 8's;
+//!   only the byte differs, so a worker built before the column refuses the
+//!   ticket instead of answering without the column, and the coordinator reads
+//!   the slice itself. The reverse holds too: this codec refuses a version 8
+//!   ticket that claims a slice, which a coordinator built before the column
+//!   minted. A whole-snapshot ticket stays version 8, byte for byte.
 //!
 //! Every layout change bumps the byte, even though a ticket is ephemeral,
 //! because the build that mints a ticket and the build that redeems it can
@@ -458,13 +465,14 @@ pub const MAX_STATEMENT_LEN: usize = 64 * 1024;
 const MAGIC: [u8; 4] = *b"RFT1";
 /// Version of a ticket without the slice pushdown block, and the oldest this
 /// codec decodes.
+///
+/// A slice ticket without the block is [`VERSION_SAMPLES_SLICE`] instead.
 const VERSION: u8 = 8;
 /// Version of a ticket carrying the slice pushdown block with no exact-key
 /// equality.
 pub(crate) const VERSION_PUSHDOWN: u8 = 9;
 /// Version of a ticket carrying one segment group per signal table (ADR-2904
-/// decision 10), and the newest the client surface decodes. A slice ticket is
-/// never this version.
+/// decision 10). A slice ticket is never this version.
 pub(crate) const VERSION_GROUPS: u8 = 10;
 /// Version of a ticket whose logs pushdown block carries exact-key
 /// equalities and no key set (ADR-2707 decision 5). Its layout is version
@@ -472,32 +480,41 @@ pub(crate) const VERSION_GROUPS: u8 = 10;
 pub(crate) const VERSION_KEY_EQUALS: u8 = 11;
 /// Version of a slice ticket whose pushdown block carries a key set: a logs
 /// block with an exact-key `IN` set, or a spans block with a `trace_id IN`
-/// list (ADR-3692 decision 6). Its layout is version 11's plus that section,
-/// and it is the newest layout the slice surface decodes; a client ticket is
-/// never this version.
+/// list (ADR-3692 decision 6). Its layout is version 11's plus that section; a
+/// client ticket is never this version.
 pub(crate) const VERSION_KEY_SET: u8 = 12;
 /// Version byte of a ticket declaring a body column (ADR-5699). A second
 /// version byte follows it, the version the ticket would otherwise have, whose
 /// layout the rest keeps. Both surfaces decode it, each over its own versions.
 pub(crate) const VERSION_BODY_COLUMNS: u8 = 13;
+/// Version of a slice ticket without the pushdown block: a `samples` slice,
+/// whose worker answers with the `temporality` column (ADR-5698). Its layout is
+/// version 8's.
+pub(crate) const VERSION_SAMPLES_SLICE: u8 = 14;
 /// The most keys a version 12 key set or trace-id list carries (ADR-2983
 /// decision 5's k).
 const MAX_KEY_SET_KEYS: usize = ravel_query::key_index_route::KEY_SET_MAX_KEYS;
 
-/// The versions the client surface decodes.
+/// The versions the client surface decodes. Version 14 is listed so that a
+/// client-key ticket claiming a slice reaches the service's wrong-surface
+/// refusal; no client ticket is minted as one.
 const CLIENT_VERSIONS: &[u8] = &[
     VERSION,
     VERSION_PUSHDOWN,
     VERSION_GROUPS,
     VERSION_BODY_COLUMNS,
+    VERSION_SAMPLES_SLICE,
 ];
 /// The versions the slice surface decodes. Version 10 is a client ticket.
+/// Version 8 is listed for a slice-key ticket that is not a slice, which the
+/// slice service refuses by its claims; one that is a slice is refused here.
 const SLICE_VERSIONS: &[u8] = &[
     VERSION,
     VERSION_PUSHDOWN,
     VERSION_KEY_EQUALS,
     VERSION_KEY_SET,
     VERSION_BODY_COLUMNS,
+    VERSION_SAMPLES_SLICE,
 ];
 
 /// The versions `surface` decodes, and so the versions it mints.
@@ -516,6 +533,7 @@ const ALL_VERSIONS: &[u8] = &[
     VERSION_KEY_EQUALS,
     VERSION_KEY_SET,
     VERSION_BODY_COLUMNS,
+    VERSION_SAMPLES_SLICE,
 ];
 
 /// Wire tag of a declared column's source under [`VERSION_BODY_COLUMNS`].
@@ -1087,6 +1105,7 @@ impl FlightTicket {
             Some(p) if p.carries_key_set() => VERSION_KEY_SET,
             Some(p) if p.carries_key_equals() => VERSION_KEY_EQUALS,
             Some(_) => VERSION_PUSHDOWN,
+            None if self.slice_count > 1 => VERSION_SAMPLES_SLICE,
             None => VERSION,
         }
     }
@@ -1231,7 +1250,7 @@ impl FlightTicket {
     }
 
     /// [`Self::decode`], also returning the slice pushdown block when the
-    /// ticket carries one. A version 8 ticket has no block and decodes to
+    /// ticket carries one. A version 8 or 14 ticket has no block and decodes to
     /// `None`, which is the no-pushdown query.
     pub fn decode_with_pushdown(
         bytes: &[u8],
@@ -1281,6 +1300,14 @@ impl FlightTicket {
         let deadline_ns = i64::from_le_bytes(cur.read_array::<8>()?);
         let slice_index = cur.read_u32()?;
         let slice_count = cur.read_u32()?;
+        // The two versions share a layout and differ in the rows the ticket is
+        // answered with, so each is held to the tickets it is minted for.
+        let claims_slice = slice_count > 1;
+        if (version == VERSION && claims_slice)
+            || (version == VERSION_SAMPLES_SLICE && !claims_slice)
+        {
+            return Err(FlightTicketError::UnsupportedVersion(version));
+        }
 
         let token_count = cur.read_u32()?;
         // Do not pre-allocate from the untrusted count; push and grow.
@@ -2766,7 +2793,7 @@ mod tests {
         let key = test_key();
         let mut body = Vec::new();
         body.extend_from_slice(&MAGIC);
-        body.push(VERSION_BODY_COLUMNS.wrapping_add(1));
+        body.push(VERSION_SAMPLES_SLICE.wrapping_add(1));
         body.extend_from_slice(&[0u8; 16]);
         body.extend_from_slice(&0i64.to_le_bytes());
         body.extend_from_slice(&0i64.to_le_bytes());
@@ -3780,6 +3807,75 @@ mod tests {
                 .map(SegmentPin::to_segment_ref)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A slice without a pushdown block is version 14 and its other bytes are
+    /// version 8's. A decoder that lists only the versions before 14 refuses it
+    /// on that byte, after the MAC verifies, and this one refuses the version 8
+    /// slice an older coordinator mints. Versions 8 and 14 are not
+    /// interchangeable in the other direction either: 14 is refused for a ticket
+    /// that is not a slice.
+    ///
+    /// FLIP: `wire_version` writing `VERSION` for a slice fails the first
+    /// assertion, and the older decoder then answers the ticket.
+    /// FLIP: dropping the version and slice check in `decode_accepting` decodes
+    /// both re-signed tickets.
+    #[test]
+    fn a_samples_slice_is_version_14_and_is_not_read_as_version_8() {
+        let key = test_key();
+        let slice = FlightTicket {
+            slice_index: 1,
+            slice_count: 3,
+            ..sample_ticket()
+        };
+        let signed = slice.encode(&key).expect("encode");
+        assert_eq!(signed[4], 14);
+        let before_14 = [8, 9, 10, 11, 12, 13];
+        assert_eq!(
+            FlightTicket::decode_accepting(&signed, &key, &before_14),
+            Err(FlightTicketError::UnsupportedVersion(14))
+        );
+        for surface in [CLIENT_VERSIONS, SLICE_VERSIONS] {
+            assert_eq!(
+                FlightTicket::decode_accepting(&signed, &key, surface),
+                Ok((slice.clone(), None))
+            );
+        }
+
+        let resigned = |ticket: &[u8], version: u8| {
+            let mut body = ticket[..ticket.len() - MAC_LEN].to_vec();
+            body[4] = version;
+            let tag = mac(&key, &body);
+            body.extend_from_slice(&tag);
+            body
+        };
+        let whole = sample_ticket().encode(&key).expect("encode");
+        assert_eq!(whole[4], 8);
+        for surface in [CLIENT_VERSIONS, SLICE_VERSIONS] {
+            assert_eq!(
+                FlightTicket::decode_accepting(&resigned(&signed, 8), &key, surface),
+                Err(FlightTicketError::UnsupportedVersion(8))
+            );
+            assert_eq!(
+                FlightTicket::decode_accepting(&resigned(&whole, 14), &key, surface),
+                Err(FlightTicketError::UnsupportedVersion(14))
+            );
+        }
+
+        // The layout is version 8's: the slice's fields sit where a whole
+        // ticket's do, so the two differ in the version and the slice pair.
+        let mut as_whole = resigned(&signed, 8);
+        as_whole[37..45].copy_from_slice(&whole[37..45]);
+        assert_eq!(
+            as_whole[..as_whole.len() - MAC_LEN],
+            whole[..whole.len() - MAC_LEN]
+        );
+
+        // A slice with a pushdown block keeps the block's version.
+        let pushed = slice
+            .encode_with_pushdown(&key, Some(&sample_logs_pushdown()))
+            .expect("encode");
+        assert_eq!(pushed[4], 9);
     }
 
     #[test]

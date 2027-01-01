@@ -4441,9 +4441,15 @@ coordinator-side client, not a worker: it calls `fetch_slice` and sends no
 block, so the worker it reaches scans its whole slice. The fields that are not
 carried only widen a worker's read for the same reason.
 
-A ticket carrying the block is version 9; one without it stays version 8, byte
-for byte, so a metrics slice or a coordinator that attaches nothing mints
-exactly what it did before. The codec decodes both. Version 10 is the client
+A ticket carrying the block is version 9. One without it is version 8 when it
+pins the whole snapshot, and version 14 when it is a slice, which is what a
+metrics slice is: the layout is version 8's, and the byte differs because the
+worker's answer has the `temporality` column (ADR-5698). A worker without the
+column refuses version 14 on its version byte instead of answering without it,
+and `FlightTicket` decoding refuses a version 8 ticket that claims a slice, so
+neither build reads the other's samples slice
+(`a_samples_slice_is_version_14_and_is_not_read_as_version_8`). Version 10 is
+the client
 ticket of a statement over two or more signal tables, carrying one segment
 group per table (see
 [Statements over several signal tables](#statements-over-several-signal-tables-adr-2904)).
@@ -4467,8 +4473,10 @@ their version byte, an error rather than wrong rows. A count of 0 or over 1,024,
 keys out of order, is `InvalidKeySet`. Versions 8 to 11 encode byte for byte
 as before version 12 existed, each pinned by a golden-bytes test
 (`version_11_bytes_unchanged_and_version_12_carries_key_set`). Each surface
-decodes its own set: the client surface versions 8, 9, 10 and 13, the slice
-surface 8, 9, 11, 12 and 13. Version 13 is a ticket that declares a body
+decodes its own set: the client surface versions 8, 9, 10, 13 and 14, the slice
+surface 8, 9, 11, 12, 13 and 14. Version 14 on the client surface and a version
+8 ticket that is not a slice on the slice surface decode only so that the
+service can refuse them as `wrong_surface`. Version 13 is a ticket that declares a body
 column (see [Declared body columns](#declared-body-columns-adr-5699)):
 the byte 13, then the version the ticket would have without one, then that
 version's layout with a source after each column the ticket declares, and for a
@@ -4504,9 +4512,11 @@ From version 9 on, `verify_slice` maps `UnsupportedVersion` to `wrong_surface`
 under a slice key, so a later version bump during a rolling upgrade is not
 counted as a forgery. That mapping is on the dedicated slice listener; on a
 combined listener a slice-key ticket that does not decode falls through to the
-client path and is refused there as a malformed ticket. In practice no skew
-arises today, because nothing in production mints a version 9 ticket (see
-above).
+client path and is refused there as a malformed ticket. Every samples slice is a
+version 14 ticket, so a fleet that runs builds from before and after that version
+refuses slices in both directions until all servers are upgraded. The
+coordinator tries one other worker and then reads the slice itself. No such skew
+comes from version 9, because nothing in production mints one (see above).
 
 The worker scan reports what it received: `SpansScanExec` prints
 `trace_id=true` and `ts=[lo, hi]` when they are set, `LogsScanExec` prints its
@@ -10037,9 +10047,8 @@ fetcher cache.
   stored identity, as on the endpoint. The scan has one output partition for
   this reason and reads up to `target_partitions` segments at a time.
 - **A delta series' exemplar is returned.** Neither surface computes on the
-  value, so the refusal in
-  [Delta value kinds](#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)
-  does not apply.
+  value or says which temporality the series has; see
+  [Delta value kinds](#delta-value-kinds-which-surfaces-evaluate-them-adr-5698).
 - **A Parquet table of the name refuses the statement.** A tenant could create
   a Parquet table called `exemplars` before the signal table existed. On an
   executor with Parquet sources, which the server always installs, a statement
@@ -10460,21 +10469,64 @@ and its rejected alternatives.
 ## Delta value kinds: which surfaces evaluate them (ADR-5698)
 
 RSEG 8 can hold delta scalar and delta histogram series. No production path
-writes one yet. PromQL evaluates them. SQL `samples` and `ravel-cli export`
-refuse them, because neither says which samples are delta.
+writes one yet, and no server accepts a delta point. PromQL evaluates them. SQL
+`samples` returns their samples and names the temporality of each row.
+`ravel-cli export` refuses them, because its output does not say which samples
+are delta.
 
-### SQL `samples` and `ravel-cli export`
+### SQL `samples`
 
-These refuse at the fetch. When the pushed-down matchers of a sample fetch
-select a delta series in a segment, the fetch fails with
-`FetchError::UnsupportedValueKind`, naming the object, the series and the
-kind. Every public sample fetch of `SegmentFetcher` does this; reading delta
-samples needs `DeltaSeries::Return`, which is private to `ravel-query` and
-passed by two callers, the PromQL engine's local fetch and the distributed
-worker's. The check runs on what the matchers select, not on what the
-statement finally returns: a SQL `series_id` filter is applied after the
-fetch, so a statement can be refused for a delta series it would have
-filtered out.
+The public columns, in order:
+
+| Column | Type | Null |
+|---|---|---|
+| `ts` | `Timestamp(ns)` | no |
+| `value` | `Float64` | no |
+| `series_id` | `FixedSizeBinary(16)` | no |
+| `labels` | dictionary-encoded `Map(Utf8, Utf8)` | no |
+| `temporality` | `Utf8`, `cumulative` or `delta` | no |
+
+- **The column names the stored kind of the row's own run.** A series that
+  changed temporality between two flushes has rows of both, before and after
+  compaction. `RsegScanExec` takes it from the value kind the object stores the
+  series under.
+- **Dedup.** `RsegDedupExec` keeps one row per `(series_id, ts, temporality)`.
+  A cumulative and a delta sample at one timestamp are two rows; a retried
+  flush adds none. Inside one key the total order of docs/catalog-and-mvcc.md
+  picks the winner.
+- **Native histograms.** A histogram of either temporality is not a row. It is
+  counted in `histogram_series_skipped` and a JSON response carries one
+  warning, whatever the temporality. A distributed scan reports neither, for
+  either temporality.
+- **Aggregates read the rows.** No sample aggregate is answered from commit
+  records or segment statistics, and none is pushed to a worker, so `count`,
+  `sum`, `min`, `max` and `avg` cover exactly the rows a `SELECT` returns. A
+  predicate or a `GROUP BY` on `temporality` prunes no segment and no series.
+- **Totals.** The engine does not refuse a `sum(value)` over rows of both
+  temporalities, which adds running totals to changes. Filter or group by the
+  column.
+- **Page order.** The row identity of `samples` is `ts`, `series_id`,
+  `temporality`. `ravel_query_sql` appends the keys a statement projects and
+  its `ORDER BY` lacks. A statement that projects `ts` and `series_id` and not
+  `temporality` is not a total order, and pages in whole groups of equal rows.
+- **Distributed scan.** A worker sends the column with each row and the
+  coordinator's dedup uses it. The slice ticket is version 14, which a worker
+  without the column refuses (see
+  [the metrics SQL lane's failure sequence](#the-metrics-sql-lanes-failure-sequence)).
+
+The scan reads through `SegmentFetcher::fetch_soa_with_delta_phase_accounted`,
+which returns every matched scalar series with its stored kind. ES|QL reads
+`logs` only and has no such column.
+
+### `ravel-cli export`
+
+Export refuses at the fetch. When a sample fetch selects a delta series in a
+segment, it fails with `FetchError::UnsupportedValueKind`, naming the object,
+the series and the kind. Every public sample fetch of `SegmentFetcher` does
+this except the one the SQL scan uses. Returning delta samples takes
+`DeltaSeries::Return`, which is private to `ravel-query` and passed by three
+callers: that fetch, the PromQL engine's local fetch and the distributed
+worker's. Each of them hands the kind on with the samples.
 
 ### PromQL
 
@@ -10554,10 +10606,11 @@ expressions (`QueryWindow::one_temporality` in `crates/ravel-promql/src/eval.rs`
 the property tests `range_equals_instant_at_every_step_*` compare the endpoints
 at every step, bit for bit and warning for warning.
 
-### SQL errors over HTTP
+### The refusal over HTTP
 
-The refusal of a delta series is a 422 with a message that names the kind and
-nothing else.
+`FetchError::UnsupportedValueKind` maps to a 422 with a message that names the
+kind and nothing else, on the PromQL and the SQL surface. No statement reaches
+it today: both surfaces fetch delta samples with their kind.
 
 ### Exemplars
 
