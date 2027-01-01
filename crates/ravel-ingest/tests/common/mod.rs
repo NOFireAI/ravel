@@ -992,7 +992,7 @@ impl ObjectStoreBackend for WindowFaultStore {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // multipart: false, so an object of any size arrives at `put`.
+        // This double implements no multipart upload.
         Capabilities {
             multipart: false,
             ..self.inner.capabilities()
