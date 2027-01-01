@@ -128,7 +128,7 @@ tenant, so each run paid it once.
 
 - **Maintenance.** The 60 delimited LISTs and 196 GETs of this run are four
   passes at T = 27. The plain LISTs of a pass grow with the hours that hold
-  data. The rules in the code predict 2 to 8 percent more of them than the
+  data. The rules in the code predict 3 to 10 percent more of them than the
   three runs counted, and that gap is not explained; the
   [worked example](cost-model.md#worked-example) has the formula.
 - **Fold.** This run counted 16 ticks that had ended, which is 496 GETs at
