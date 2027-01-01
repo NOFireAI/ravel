@@ -5437,6 +5437,8 @@ mod tests {
 
     use super::*;
 
+    mod matcher_decode_tests;
+
     fn labels(metric: &str) -> LabelSet {
         LabelSet::new(vec![Label {
             name: "__name__".to_string(),
@@ -7149,6 +7151,80 @@ mod tests {
         assert_eq!(bits(&soa_eq[0].values), bits(&soa_re[0].values));
         assert_eq!(soa_eq[0].timestamps.len(), 32);
         assert!(soa_absent.is_empty(), "an absent value selects no series");
+    }
+
+    /// A selector holding an equality prunes the chunked decode by it whatever
+    /// else it holds, and the matchers left over are applied afterwards: each
+    /// selector below returns the series and samples it returns with its
+    /// equalities written as regexes, which keeps the unpruned decode.
+    ///
+    /// FLIPS: pruning only when every matcher is an equality materializes
+    /// 4,096 label sets for all five selectors; returning the pruned decode
+    /// unfiltered gives one series instead of none for the third.
+    #[tokio::test]
+    async fn a_mixed_selector_prunes_a_chunked_catalog_to_the_same_answer() {
+        const JOB: (&str, &str) = ("job", "api");
+        let (bytes, tenant_hash, seg_ref) = write_sparse_labelled_segment(4096, 32, &[JOB]).await;
+        let eq = LabelMatcher::equal;
+        let re = |name: &str, pattern: &str| LabelMatcher::regex(name, pattern).expect("regex");
+        let one = "sparse_metric_2000";
+        // The selector, its series, and the series its equalities leave.
+        let cases = [
+            (vec![eq("__name__", one), re("job", "a.*")], 1, 1),
+            (vec![eq("__name__", one), eq("absent", "")], 1, 1),
+            (
+                vec![eq("__name__", one), LabelMatcher::not_equal("job", "api")],
+                0,
+                1,
+            ),
+            (
+                vec![eq("job", "api"), re("__name__", "sparse_metric_200.")],
+                10,
+                4096,
+            ),
+            (vec![eq("__name__", "ghost"), re("job", "a.*")], 0, 0),
+        ];
+        for (mixed, series, left) in cases {
+            let no_equality: Vec<LabelMatcher> = mixed
+                .iter()
+                .map(|m| match m.op {
+                    MatchOp::Eq if !m.value.is_empty() => re(&m.name, &m.value),
+                    _ => m.clone(),
+                })
+                .collect();
+            let mut answers = Vec::new();
+            for (matchers, built) in [(&mixed, left), (&no_equality, 4096)] {
+                let (fetcher, _metrics) =
+                    metered_fetcher(&seg_ref.data_object_key, bytes.clone()).await;
+                let fetcher = fetcher.with_whole_object_threshold(0);
+                let accounting = QueryAccounting::new();
+                let (loc, total, _etag, _regions) = fetcher
+                    .open_segment(tenant_hash, &seg_ref, &accounting)
+                    .await
+                    .expect("open segment");
+                assert!(
+                    fetcher
+                        .sparse_probe_qualifies(&loc.footer, total, matchers)
+                        .is_some(),
+                    "{matchers:?} takes the sparse catalog-probe path"
+                );
+                let (soa, _stats) = fetcher
+                    .fetch_soa(tenant_hash, &seg_ref, matchers)
+                    .await
+                    .expect("fetch_soa");
+                assert_eq!(soa.len(), series, "{matchers:?}");
+                assert_eq!(fetcher.label_sets_materialized(), built, "{matchers:?}");
+                answers.push(
+                    soa.into_iter()
+                        .map(|s| {
+                            let bits: Vec<u64> = s.values.iter().map(|v| v.to_bits()).collect();
+                            (s.series_id, s.labels, s.timestamps, bits)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert_eq!(answers[0], answers[1], "{mixed:?}");
+        }
     }
 
     /// Every GET the RSEG fetcher issues is timed under the phase its
@@ -10443,8 +10519,8 @@ mod tests {
     }
 
     /// An equality-only matcher set takes the ordinal path and materializes
-    /// exactly the selected series; a same-result regex or negated set takes
-    /// the materializing path and materializes the whole catalog. Both return
+    /// exactly the selected series; a same-result regex holds no equality to
+    /// narrow by, so a label set is built for every series. Both return
     /// the identical series set and move the identical fetched bytes: the
     /// ordinal path's only difference is the materialization count.
     #[tokio::test]
@@ -10464,7 +10540,7 @@ mod tests {
             .await
             .expect("ordinal fetch");
 
-        // Materializing path: an anchored regex selecting exactly l0="hot".
+        // No equality: an anchored regex selecting exactly l0="hot".
         let (fetcher_mat, metrics_mat) =
             metered_fetcher(&seg_ref.data_object_key, bytes.clone()).await;
         let fetcher_mat = fetcher_mat.with_whole_object_threshold(0);
@@ -10568,8 +10644,8 @@ mod tests {
         );
     }
 
-    /// A negated equality falls back to the materializing path (it materializes
-    /// the whole catalog) and returns the correct complement; an equality on the
+    /// A negated equality is not answered by ordinal: a label set is built for
+    /// every series, and the result is the correct complement. An equality on the
     /// same label takes the ordinal path over the same fixture.
     #[tokio::test]
     async fn negated_equality_falls_back_and_stays_correct() {

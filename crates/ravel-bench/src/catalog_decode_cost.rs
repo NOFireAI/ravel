@@ -18,8 +18,11 @@
 //!
 //! [`measure`] then decodes those bytes through
 //! `ravel_segment::decode_catalog_matching_v4_charged`, with no store involved,
-//! for the cases in [`CASES`]. The timed region is the decoder call; dropping
-//! the entries it returned is outside it. A case's wall time, allocated bytes
+//! for the cases in [`CASES`]. The two cases with a regex (issue #5943) go
+//! through `ravel_segment::decode_catalog_filtered_v4_charged` with the pairs
+//! and the predicate `ravel_query`'s fetcher passes it; the fetcher's own
+//! function that calls it is private. The timed region is the decoder call;
+//! dropping the entries it returned is outside it. A case's wall time, allocated bytes
 //! and `/proc/self/stat` deltas are taken around the same call.
 //! `/proc/self/stat` counts CPU time in clock ticks and for the whole process,
 //! so a case's CPU figures are means over its repetitions with a resolution of
@@ -54,7 +57,7 @@ use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_promql::{LabelMatcher, MatchOp, matches_series};
 use ravel_segment::{
     CatalogCharge, Footer, ReaderLimits, SAMPLE_PROVENANCE_BYTES, SegmentError, SeriesEntryV4,
-    decode_catalog_matching_v4_charged, decode_catalog_v4_charged, open_from_full,
+    decode_catalog_filtered_v4_charged, decode_catalog_matching_v4_charged, open_from_full,
 };
 use ravel_types::{LabelSet, METRIC_NAME_LABEL};
 use serde_json::{Value, json};
@@ -375,26 +378,27 @@ impl Part {
         )
     }
 
-    /// What a sample read runs for a matcher set that is not all equalities:
-    /// the whole decode, filtered afterwards.
-    fn decode_predicate(
+    /// The decode a sample read runs for a matcher set that is not all
+    /// non-empty equalities: `equals` are those it holds, and every matcher is
+    /// in the predicate.
+    fn decode_filtered(
         &self,
+        equals: &[(&str, &str)],
         matchers: &[LabelMatcher],
         charge: &mut dyn CatalogCharge,
     ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
-        let entries = decode_catalog_v4_charged(
+        decode_catalog_filtered_v4_charged(
             &self.footer,
             self.version,
             &self.label_dict,
             &self.series_ids,
             &self.series_meta,
+            equals,
+            &|labels| matches_series(matchers, labels),
             ReaderLimits::default(),
             charge,
-        )?;
-        Ok(entries
-            .into_iter()
-            .filter(|e| matches_series(matchers, &e.entry.labels))
-            .collect())
+        )
+        .map(|(entries, _)| entries)
     }
 
     /// `base_created_unix_ns`, which the created-delta column is relative to.
@@ -849,7 +853,7 @@ pub fn measure_case(
     let (cost, entries) = time_reps(fixture.config.repetitions, probe, || {
         let mut charge = PeakCharge::new(kind.decodes_provenance());
         let entries = if kind.has_regex() {
-            part.decode_predicate(&selector.matchers, &mut charge)?
+            part.decode_filtered(&equals, &selector.matchers, &mut charge)?
         } else {
             part.decode(&equals, &mut charge)?
         };
@@ -1094,6 +1098,7 @@ pub fn report_json(report: &RunReport) -> Value {
         "bench": "catalog_decode_cost",
         "issue": 4861,
         "call": "ravel_segment::decode_catalog_matching_v4_charged",
+        "call_with_regex": "ravel_segment::decode_catalog_filtered_v4_charged",
         "host": {
             "git_commit": bench_env::git_commit(),
             "arch": std::env::consts::ARCH,
@@ -1226,9 +1231,7 @@ impl Expected {
                 let samples = config.part_samples(size);
                 let matched = selector(&labels, kind)?.matches;
                 // The grid gives every series the same number of samples.
-                let kept = if kind.has_regex() {
-                    samples
-                } else if kind.decodes_provenance() {
+                let kept = if kind.decodes_provenance() {
                     matched * (samples / config.series as u64)
                 } else {
                     0

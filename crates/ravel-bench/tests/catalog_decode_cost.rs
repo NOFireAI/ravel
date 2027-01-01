@@ -173,8 +173,8 @@ async fn a_case_charges_the_records_of_the_series_it_matches() {
     assert_eq!(charge(CaseKind::OneSeries), 132 * 32);
     assert_eq!(charge(CaseKind::WholeMetric), 34 * 132 * 32);
     assert_eq!(charge(CaseKind::ListingOneSeries), 0);
-    assert_eq!(charge(CaseKind::Mixed), 10_560 * 32);
-    assert_eq!(charge(CaseKind::RegexOnly), 10_560 * 32);
+    assert_eq!(charge(CaseKind::Mixed), 132 * 32);
+    assert_eq!(charge(CaseKind::RegexOnly), 132 * 32);
 }
 
 /// FLIPS: a `verdict` that leaves out the quarter part returns `Holds` for the

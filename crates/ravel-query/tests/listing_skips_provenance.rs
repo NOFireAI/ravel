@@ -610,3 +610,92 @@ async fn a_one_series_read_charges_that_series_provenance_only() {
     assert_eq!(peak("instance-3", 1).await, LISTING_PEAK + 1_440 * 32);
     assert_eq!(peak("instance-absent", 0).await, LISTING_PEAK);
 }
+
+/// A PromQL or SQL sample read whose selector holds a regex answers under a
+/// budget smaller than the records of every sample of its L1 part, 9,216,000 B,
+/// and larger than the matched series': the fetched part, its inflated catalog
+/// sections and 32 B for each of the matched 1,440 samples. The same holds
+/// with no equality in the selector.
+///
+/// FLIPS: a decode that builds every series' records before it asks the
+/// matchers is refused under this budget for both selectors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mixed_selector_reads_an_l1_part_under_a_small_budget() {
+    const LISTING_PEAK: u64 = 324_364;
+    const MATCHED_PEAK: u64 = LISTING_PEAK + 1_440 * 32;
+    const BUDGET: u64 = 1024 * 1024;
+    let every_record = DENSE.samples() * ravel_segment::SAMPLE_PROVENANCE_BYTES;
+    assert!(MATCHED_PEAK < BUDGET && BUDGET < every_record);
+
+    let store = tenant(DENSE, true).await;
+    let segments = snapshot(&store).await.segments;
+    let [part] = segments.as_slice() else {
+        panic!("one object, got {}", segments.len());
+    };
+    assert!(matches!(part.level, SegmentLevel::L1 { .. }));
+    let fetcher = |limit: u64| {
+        let backend: Arc<dyn ObjectStoreBackend> = store.clone();
+        SegmentFetcher::new(backend).with_memory_budget(Arc::new(MemoryBudget::new(limit)))
+    };
+    // Series ids, labels, timestamps, value bits and per-sample dedup keys.
+    let samples = |limit: u64, matchers: Vec<LabelMatcher>| {
+        let fetcher = fetcher(limit);
+        async move {
+            let (series, _stats) = fetcher.fetch_soa(TENANT, part, &matchers).await?;
+            Ok::<_, FetchError>(
+                series
+                    .into_iter()
+                    .map(|s| {
+                        let bits: Vec<u64> = s.values.iter().map(|v| v.to_bits()).collect();
+                        let keys = s.per_sample_priorities.expect("a merged run carries keys");
+                        (s.series_id, s.labels, s.timestamps, bits, keys)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    let want = samples(
+        u64::MAX,
+        vec![LabelMatcher::equal("instance", "instance-3")],
+    )
+    .await
+    .expect("an unlimited read answers");
+    assert_eq!(want.len(), 1);
+    assert_eq!(want[0].4.len(), 1_440);
+
+    let instance = || LabelMatcher::regex("instance", "instance-(3|absent)").expect("regex");
+    let mixed = vec![LabelMatcher::equal("__name__", METRIC), instance()];
+    let regex_only = vec![
+        LabelMatcher::regex("__name__", "requests.*").expect("regex"),
+        instance(),
+    ];
+    for matchers in [mixed, regex_only] {
+        let got = samples(BUDGET, matchers.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{matchers:?} answers under {BUDGET} B, got {e:?}"));
+        assert_eq!(got, want, "{matchers:?}");
+
+        let peak = minimal_budget(|limit| {
+            let (fetcher, matchers) = (fetcher(limit), &matchers);
+            async move {
+                match fetcher.fetch_series(TENANT, part, matchers).await {
+                    Ok(entries) => {
+                        assert_eq!(entries.len(), 1);
+                        true
+                    }
+                    Err(FetchError::FetchMemoryExhausted { .. }) => false,
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(peak, MATCHED_PEAK, "{matchers:?}");
+    }
+
+    // The selector that matches every series still needs every record.
+    let all = vec![LabelMatcher::regex("instance", ".+").expect("regex")];
+    match samples(BUDGET, all).await {
+        Err(FetchError::FetchMemoryExhausted { limit, .. }) => assert_eq!(limit, BUDGET),
+        other => panic!("every record is over budget, got {other:?}"),
+    }
+}
