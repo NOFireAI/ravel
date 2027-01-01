@@ -1551,19 +1551,27 @@ impl<H> GenerationSwitch<H> {
         )
     }
 
-    /// The version the installed activation policy answers for a `family`
-    /// write now, or why it refuses one; `None` with no policy installed.
-    pub(crate) fn compat_write_version(
+    /// The `rseg` version the installed activation policy answers for a write
+    /// of delta points now, or why it names none; `None` with no policy
+    /// installed.
+    pub(crate) fn compat_delta_version(
         &self,
         tenant: TenantHash,
-        family: FormatFamily,
     ) -> Option<Result<u16, CompatPublishRefusal>> {
         let policy = self.compat.get()?;
         Some(
             policy
-                .write_version(family, self.cached_compat_epoch(tenant))
-                .map_err(|refusal| CompatPublishRefusal::Policy { family, refusal }),
+                .delta_version(self.cached_compat_epoch(tenant))
+                .map_err(|refusal| CompatPublishRefusal::Policy {
+                    family: FormatFamily::Rseg,
+                    refusal,
+                }),
         )
+    }
+
+    /// Whether an activation policy is installed.
+    pub(crate) fn has_compat_policy(&self) -> bool {
+        self.compat.installed().is_some()
     }
 
     /// The version a `family` write admitted now is checked against the

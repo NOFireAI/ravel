@@ -3,19 +3,21 @@
 //! their own value kinds from 8, kept apart from cumulative points of the same
 //! series inside one buffer, and counted when two values share a timestamp.
 //!
-//! Only direct callers of the router reach these paths: the OTLP and OTAP
-//! normalizers produce a delta point only with their gate open, which no server
-//! does yet (#5721).
+//! Only direct callers of the router reach the refusals: `ravel-server` asks
+//! [`IngestRouter::check_delta`] before it normalizes a request, and its
+//! normalizers produce a delta point only when that admits it.
 #![allow(clippy::expect_used)]
 
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use common::{TestClock, build_labels, tenant};
 use ravel_catalog::compat::{
-    FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN, activate_family, create_compat,
+    COMPAT_KEY, COMPAT_VIEW_HORIZON_NS, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN, activate_family,
+    create_compat,
 };
 use ravel_catalog::{AbsentPolicy, CompatClock, CompatKeys, CompatView, validate_or_adopt};
 use ravel_ingest::{
@@ -24,7 +26,7 @@ use ravel_ingest::{
     PendingAckBudget, WriteError, WriteMode,
 };
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::sys::v1 as sysproto;
 use ravel_segment::merge::histogram_sort_key;
 use ravel_segment::{
@@ -586,6 +588,161 @@ async fn activating_rseg_8_admits_the_same_batch() {
     kinds.sort_unstable();
     assert_eq!(kinds, [ValueKind::Scalar, ValueKind::DeltaScalar]);
     assert_eq!(rig.committed_samples().await, [2]);
+    router.shutdown().await;
+}
+
+/// A [`CompatClock`] a test sets.
+struct SetCompatClock(AtomicI64);
+
+impl CompatClock for SetCompatClock {
+    fn now_unix_ns(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// [`IngestRouter::check_delta`] and a write of a delta point give one answer
+/// in every state of the policy view: a definite refusal at `rseg` 7 and with
+/// no policy, `Ok` at 8, and a retryable `view_stale` for a view past its
+/// horizon and for one that never read `sys/compat`. That holds although the
+/// second view is blind, and so lets a cumulative point through at the
+/// baseline. A refusal of the unknown states is counted once by each call.
+#[tokio::test]
+async fn check_delta_answers_as_a_write_of_a_delta_point_does() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum State {
+        At7,
+        At8,
+        NoPolicy,
+        Stale,
+        NeverRead,
+    }
+    for state in [
+        State::At7,
+        State::At8,
+        State::NoPolicy,
+        State::Stale,
+        State::NeverRead,
+    ] {
+        let rig = match state {
+            State::At7 | State::NoPolicy => Rig::at_rseg_7().await,
+            State::At8 | State::Stale | State::NeverRead => Rig::at_rseg_8().await,
+        };
+        let clock = Arc::new(SetCompatClock(AtomicI64::new(BASE_NS)));
+        let view = CompatView::new(Arc::clone(&rig.store), rig.keys.clone(), clock.clone());
+        if state != State::NeverRead {
+            view.refresh().await.expect("read sys/compat");
+        }
+        if state == State::Stale {
+            clock
+                .0
+                .store(BASE_NS + COMPAT_VIEW_HORIZON_NS, Ordering::SeqCst);
+        }
+        let mut router = rig.router_without_policy();
+        if state != State::NoPolicy {
+            let policy = Arc::new(IngestCompatPolicy::new(view, clock));
+            router = router
+                .with_compat_policy(Some(policy))
+                .expect("no publish bound");
+        }
+
+        let checked = router.check_delta(&rig.acme).await;
+        let delta = rig.point("requests", IngestValue::DeltaScalar(sample(BASE_NS, 2.0)));
+        let written = rig
+            .write(&router, vec![delta], WriteMode::StrictArrival)
+            .await;
+        assert_eq!(
+            checked.as_ref().map_err(ToString::to_string),
+            written.as_ref().map_err(ToString::to_string),
+            "{state:?}"
+        );
+        match state {
+            State::At8 => assert!(checked.is_ok(), "{checked:?}"),
+            State::At7 => assert!(
+                matches!(
+                    checked,
+                    Err(WriteError::DeltaRefused(DeltaRefusal::RsegNotActive {
+                        active: 7
+                    }))
+                ),
+                "{checked:?}"
+            ),
+            State::NoPolicy => assert!(
+                matches!(
+                    checked,
+                    Err(WriteError::DeltaRefused(DeltaRefusal::NoActivationPolicy {
+                        writes: 7
+                    }))
+                ),
+                "{checked:?}"
+            ),
+            State::Stale | State::NeverRead => {
+                for answer in [&checked, &written] {
+                    let err = answer.as_ref().expect_err("the state is not known");
+                    assert!(
+                        matches!(err, WriteError::CompatRefused(r) if r.is_view_stale()),
+                        "{state:?}: {err:?}"
+                    );
+                    assert!(err.is_retryable());
+                    assert!(!err.is_client_error());
+                }
+            }
+        }
+        let unknown = matches!(state, State::Stale | State::NeverRead);
+        let refused = router.metrics().snapshot().compat_publish_refused;
+        assert_eq!(
+            (refused.view_stale, refused.total()),
+            if unknown { (2, 2) } else { (0, 0) },
+            "{state:?}"
+        );
+        assert_eq!(
+            rig.committed_samples().await,
+            if state == State::At8 { vec![1] } else { vec![] },
+            "{state:?}"
+        );
+
+        // A write with no delta point keeps the answer the policy gave it.
+        let cumulative = rig.point("memory", IngestValue::Scalar(sample(BASE_NS, 1.0)));
+        let written = rig
+            .write(&router, vec![cumulative], WriteMode::StrictArrival)
+            .await;
+        assert_eq!(written.is_err(), state == State::Stale, "{written:?}");
+        router.shutdown().await;
+    }
+}
+
+/// Once a view has seen `rseg` 8, a record that names 7 again does not make the
+/// router refuse a delta point for good: a caller that was told `Ok` can only
+/// meet a retryable refusal afterwards.
+#[tokio::test]
+async fn a_view_that_saw_rseg_8_never_goes_back_to_a_definite_refusal() {
+    let rig = Rig::at_rseg_7().await;
+    let at_7 = rig
+        .store
+        .get(COMPAT_KEY, GetRange::Full)
+        .await
+        .expect("the record at 7")
+        .data;
+    rig.activate_rseg_8().await;
+    let view = rig.view().await;
+    let router = with_view(rig.router_without_policy(), view.clone());
+    router.check_delta(&rig.acme).await.expect("rseg 8");
+
+    rig.store
+        .put(COMPAT_KEY, at_7, PutOptions::default())
+        .await
+        .expect("roll the record back");
+    let read = view.refresh().await.expect("read sys/compat");
+    assert_eq!(read.rolled_back.len(), 1, "{read:?}");
+    router.check_delta(&rig.acme).await.expect("still rseg 8");
+
+    rig.store.delete(COMPAT_KEY).await.expect("lose the record");
+    view.refresh().await.expect("read its absence");
+    let err = router
+        .check_delta(&rig.acme)
+        .await
+        .expect_err("the record is missing after an activation");
+    assert!(matches!(err, WriteError::CompatRefused(_)), "{err:?}");
+    assert!(err.is_retryable());
     router.shutdown().await;
 }
 

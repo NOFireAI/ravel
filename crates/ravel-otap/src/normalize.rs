@@ -2259,6 +2259,27 @@ fn dropped_exemplar_rows(batch: &DecodedBatch) -> usize {
         .sum()
 }
 
+/// Whether `batch` declares a Sum or a Histogram of delta temporality: the
+/// metrics whose points the delta gate of [`IngestLimits`] decides on, so a
+/// caller can decide the gate only for a batch that needs it. One with no data
+/// points counts too, because to tell takes the join the normalizer makes. An
+/// exponential histogram does not, since this path rejects it at any
+/// temporality.
+pub fn holds_delta_metric(batch: &DecodedBatch) -> bool {
+    payloads_of(batch, ArrowPayloadType::UnivariateMetrics)
+        .into_iter()
+        .any(|rb| {
+            let Some(types) = column_as::<UInt8Array>(rb, "metric_type") else {
+                return false;
+            };
+            let temporalities = column_as::<Int32Array>(rb, "aggregation_temporality");
+            (0..rb.num_rows()).any(|i| {
+                matches!(types.value(i), METRIC_TYPE_SUM | METRIC_TYPE_HISTOGRAM)
+                    && opt_i32(temporalities, i) == Some(AGGREGATION_TEMPORALITY_DELTA)
+            })
+        })
+}
+
 /// Exponential histograms are the one remaining unsupported metric payload
 /// type (ADR-0017): counted as one [`Rejection::UnsupportedMetricType`],
 /// never a silent drop.

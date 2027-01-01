@@ -18,6 +18,11 @@ macro_rules! antithesis_unreachable {
     };
 }
 
+// The library's tests include files of `tests/support`, which name this crate
+// from outside.
+#[cfg(test)]
+extern crate self as ravel_server;
+
 pub mod admission_reconcile;
 #[cfg(feature = "agents")]
 pub mod agents;
@@ -39,6 +44,8 @@ pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
 pub mod declared_columns;
+#[cfg(test)]
+mod delta_gate_tests;
 pub mod diagnostic_log;
 pub mod distrib;
 pub mod documented_defaults;

@@ -43,7 +43,9 @@
 //!
 //! None of these refusals can fire on a store with no `sys/compat` record
 //! whose view is blind or fresh: the view answers each family's baseline, and
-//! with no record there is no lifetime bound to exceed.
+//! with no record there is no lifetime bound to exceed. The exception is a
+//! write that holds delta points, which a blind view refuses
+//! (`IngestCompatPolicy::delta_version`).
 //!
 //! The format-floor checks at admission and at flush open compare the floor
 //! with the version the policy names for the family
@@ -267,6 +269,31 @@ impl IngestCompatPolicy {
             wake.notify_one();
         }
         answer
+    }
+
+    /// [`Self::write_version`] of `rseg` for a write of delta points, where a
+    /// view that never read `sys/compat` is stale too. A blind view answers the
+    /// baseline because every version stores what such a write holds. That is
+    /// not so for delta points: the baseline would refuse them for good on a
+    /// store where the version that holds them may be active.
+    pub(crate) fn delta_version(
+        &self,
+        bucket_compat_epoch: Option<u64>,
+    ) -> Result<u16, CompatRefusal> {
+        // Read before the version: a refresh that lands between the two would
+        // otherwise pass a blind view's baseline off as one that was read.
+        let never_read = self.view.last_read_unix_ns().is_none();
+        let version = self.write_version(FormatFamily::Rseg, bucket_compat_epoch)?;
+        if never_read {
+            if let Some(wake) = &self.refresh_wake {
+                wake.notify_one();
+            }
+            return Err(CompatRefusal::ViewStale {
+                last_read_unix_ns: None,
+                now_unix_ns: self.now_unix_ns(),
+            });
+        }
+        Ok(version)
     }
 
     /// The version the view names for `family`: its active version when this

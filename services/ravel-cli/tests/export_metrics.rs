@@ -1344,8 +1344,8 @@ async fn a_native_histogram_series_in_the_window_is_refused() {
 }
 
 /// A delta series in the window refuses the whole export with the kind's name
-/// rather than writing its samples as cumulative rows. No ingest path writes a
-/// delta kind, so the object is built with the segment writer.
+/// rather than writing its samples as cumulative rows. The object is built with
+/// the segment writer, without the activation a server needs to write one.
 #[tokio::test]
 async fn a_delta_series_in_the_window_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1429,7 +1429,7 @@ async fn a_delta_series_in_the_window_is_refused() {
         .expect_err("a delta series is refused");
     let message = format!("{err:#}");
     assert!(
-        message.contains("has value kind DELTA_SCALAR, which queries do not support"),
+        message.contains("has value kind DELTA_SCALAR, which this read does not support"),
         "{message}"
     );
     assert!(!out.exists(), "a refused export writes no file");

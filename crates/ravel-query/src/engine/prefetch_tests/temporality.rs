@@ -1,6 +1,5 @@
 //! Cumulative and delta samples of one series through the engine's read
-//! (ADR-5698 decisions 5 and 8), from objects the segment writer produced: no
-//! production path writes a delta kind yet.
+//! (ADR-5698 decisions 5 and 8), from objects the segment writer produced.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

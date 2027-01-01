@@ -339,7 +339,7 @@ Every rejection reason:
 | `DuplicateLabelName` | Two attributes sanitize to the same label name (or a data-point attribute collides with a synthesized `job`/`instance` label). |
 | `ComplexAttributeValue` | An attribute value is an array, kvlist, or bytes value, which has no label representation. For a resource attribute, this rejects every point under that resource. |
 | `MissingValue` | The data point has neither an int nor a double value set. |
-| `UnsupportedTemporality` | A Sum, Histogram, or ExponentialHistogram metric has delta (or unspecified) temporality. Ravel accepts only cumulative aggregations. Ravel rejects every point on that metric. The message names the reason: `delta temporality is not enabled in this process` or `aggregation temporality is unspecified`. |
+| `UnsupportedTemporality` | A Sum, Histogram, or ExponentialHistogram metric has a temporality this server does not store. Ravel rejects every point on that metric. The message names the reason: delta while `rseg` 8 is not active, delta on a deployment with no tenant-hash key, or `aggregation temporality is unspecified`. See [Delta temporality metrics](#delta-temporality-metrics). |
 | `ZeroTimestamp` | The data point's event timestamp is zero. |
 | `FutureSkew` | The event timestamp is ahead of ingest time by more than `max_future_skew_ns`. |
 | `TooOld` | The event timestamp is behind ingest time by more than `max_ingest_lag_ns`. |
@@ -393,17 +393,115 @@ The transport decides whether the report reaches you:
 
 ## Delta temporality metrics
 
-Ravel stores cumulative metrics only. A `Sum`, `Histogram`, or
-`ExponentialHistogram` whose `aggregation_temporality` is delta (or
-unspecified) is rejected as `UnsupportedTemporality`. The response reports
-every point under that metric as rejected. Temporality is a property of the
-metric, so a metric cannot carry a mix.
+Ravel stores a delta `Sum`, `Histogram` or `ExponentialHistogram` as it
+arrives: the value that each point carries, at the timestamp of the point. It
+adds nothing up, so ingest holds no state per series and no collector has to
+convert the points first. [Delta series](query.md#delta-series) says how a query
+reads them.
 
-This restriction is permanent. A conversion from delta to cumulative must
-hold the running total for every series between requests, and a Ravel
-compute process keeps no durable local state.
+A server accepts delta points only while version 8 of the `rseg` format is
+active on the bucket. Earlier versions have no way to mark a series as delta.
+The version is an operator's decision, because the step is one-way, and it needs
+a deployment with a tenant-hash key (`--tenant-hash-key-file`).
 
-You have two fixes.
+What a request with delta points gets depends on what the server that receives it
+knows:
+
+| The server | Delta points | Cumulative points of the same request |
+|---|---|---|
+| has read that `rseg` 8 is active | stored | stored |
+| has read that `rseg` 7 is active | rejected for good: `delta temporality needs rseg version 8 to be activated; the active rseg version is 7` | stored |
+| has no tenant-hash key | rejected for good: `delta temporality needs a keyed deployment; this process has no format activation policy` | stored |
+| does not know: its last read of `sys/compat` is 10 minutes old, or none has succeeded since it started | the whole request is refused, and the sender should send it again: HTTP 503, gRPC `UNAVAILABLE`, or an OTAP batch status `UNAVAILABLE` | not stored |
+
+- A rejection for good is an OTLP partial success. Its count is the number of
+  rejected points and its message is the text above. Over OTAP the batch is
+  acknowledged `OK`, and only
+  `ravel_admission_rejected_total{signal="metrics",reason="structural"}` shows
+  the loss.
+- The refusal of the last row counts in
+  `ravel_compat_publish_refused_total{family="rseg",reason="view_stale"}`. The
+  other reasons of that metric, such as a missing `sys/compat` record after an
+  activation, also refuse the whole request with the same statuses.
+- Temporality is a property of the metric, so one metric cannot carry both. A
+  metric of unspecified temporality is rejected in every state.
+- OTAP rejects every `ExponentialHistogram`, whatever its temporality.
+- Remote Write has no field for temporality. Nothing about it changes.
+
+### Accept delta metrics
+
+Do the steps in this order. Delta points that arrive before the activation are
+lost, so remove a converter last.
+
+1. **Put this release on every process that reads the bucket**: every
+   `ravel-server` mode, every replica, and `ravel-cli`. A release that reads
+   `rseg` 7 alone fails with an error on each object that version 8 wrote.
+2. **Give every server role read access to `sys/compat`.** A server without it
+   cannot learn the active version, and answers 503 to each request that holds
+   delta points, the cumulative points of the request included.
+3. **Activate `rseg` 8** with `ravel-cli compat activate`, as
+   [Rolling a format bump](operations/maintenance.md#rolling-a-format-bump)
+   describes. There is no step back: no command lowers an active version. After
+   reading the activation a server writes every metrics object as version 8, with
+   delta points in it or not. You can then roll back only to a release that
+   reads version 8.
+4. **Wait until every ingest server has read the activation.** Each reads
+   `sys/compat` every 60 seconds<!-- pin: const:compat.refresh_interval -->.
+   A server has read it when
+   `ravel_compat_active_write_version{family="rseg"}` is 8 on its `/metrics`. No
+   restart is needed.
+5. **Send delta points.** Remove `deltatocumulative` from the collector, or set
+   `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` on the sender.
+
+Two things happen to a series that switches from cumulative to delta:
+
+- Ravel refuses points of both temporalities for one series in one flush buffer,
+  together with the other points that the request put in that buffer. A strict
+  request gets HTTP 400 (gRPC `INVALID_ARGUMENT`). A buffered request is already
+  acknowledged: the refused points are lost, and count in
+  `ravel_ingest_acknowledged_rows_lost_total{signal="metrics",cause="merge_refused"}`.
+  To avoid it, stop the old pipeline, wait for the flush (at the default settings
+  about 40 s <!-- pin: server:--max-flush-delay-idle -->), and then start the new
+  one.
+- A query window that holds both temporalities has no value for that series, for
+  at most one range after the switch ([Delta series](query.md#delta-series)). An
+  alert rule over it keeps its state for that time
+  ([Alerting](alerting.md#a-series-that-switches-temporality)).
+
+### Retries, restarts and two senders
+
+- **A retry changes no answer.** A request that is sent twice can be stored
+  twice. A query reads one point for each series, temporality and timestamp, so
+  it counts the points once.
+- **A restart of Ravel changes no answer over stored points.** No running total
+  is lost, because there is none. `rate` and `increase` see no counter reset.
+- **A lost delta point stays lost.** The next point of a cumulative series
+  carries the total again. The next point of a delta series holds its own
+  interval only, so `increase` stays too low by the lost change. A buffered
+  request can lose acknowledged points in a crash. Use strict acknowledgement
+  where each change matters.
+- **Two senders of one series lose data.** Two delta points of one series at one
+  timestamp are read as one point, and the value of the other sender is not in
+  the answer. Give each sender its own `service.instance.id`, which becomes the
+  `instance` label. `ravel_ingest_delta_timestamp_collisions_total` counts two
+  different values at one timestamp, but only inside one flush buffer. A
+  collision across two flushes is not counted. If one of the senders is
+  cumulative and the other is delta, the points of one can also be refused
+  because the points of the other are in the flush buffer, as for a series that
+  switches.
+
+### Convert to cumulative instead
+
+Conversion is still the right choice in these cases:
+
+- the deployment has no tenant-hash key;
+- `rseg` 8 is not active yet, or a rollback to a release that cannot read it is
+  still possible;
+- you write metrics out with `ravel-cli export`, which refuses delta series;
+- you need the running total itself, for example on a dashboard that shows a raw
+  counter. A delta series holds the change over each interval and no total.
+
+You have two ways.
 
 **Configure the sender for cumulative temporality.** Most OpenTelemetry SDKs
 support this through the
@@ -436,7 +534,7 @@ service:
       exporters: [otlphttp]
 ```
 
-Plan for two consequences:
+Plan for three consequences:
 
 - **`max_streams` is a data-loss ceiling.** The memory of the processor is
   proportional to the number of live series. Size `max_streams` above the
@@ -446,6 +544,8 @@ Plan for two consequences:
   reaches Ravel, and no Ravel rejection counter moves. The only signal is
   the `otelcol_deltatocumulative_datapoints_total{error="limit"}` counter of
   the collector. Alert on it.
+- **Every point of a series has to reach the same collector.** The running total
+  of a series is in the memory of one process.
 - **A collector restart looks like a counter reset.** The first point of
   each series after a collector restart re-bases the accumulator of that
   series. PromQL's `rate` and `increase` handle resets, so query results

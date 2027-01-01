@@ -737,7 +737,7 @@ pub enum FetchError {
     /// cumulative ([`DeltaSeries::Refuse`], ADR-5698). Not corruption: the
     /// series is returned as this error rather than read as cumulative.
     #[error(
-        "series {} in segment {key} has value kind {kind}, which queries do not support",
+        "series {} in segment {key} has value kind {kind}, which this read does not support",
         series_id.to_hex()
     )]
     UnsupportedValueKind {
@@ -5072,7 +5072,7 @@ pub fn unsupported_version_message(version: u32) -> String {
 /// evaluate. Carries the kind only: the object key and the series stay in the
 /// server log.
 pub fn unsupported_value_kind_message(kind: ValueKind) -> String {
-    format!("a matched series has value kind {kind}, which queries do not support")
+    format!("a matched series has value kind {kind}, which this read does not support")
 }
 
 /// The `Corrupted` detail for an object whose trailer declared an out-of-window

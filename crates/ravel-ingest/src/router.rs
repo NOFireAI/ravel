@@ -733,9 +733,11 @@ impl IngestRouter {
 
     /// The admission check of a write that holds a delta-temporality point
     /// (ADR-5698 decision 3), after [`Self::admit_compat`]: refused unless the
-    /// `rseg` version in force stores the delta kinds.
+    /// `rseg` version in force stores the delta kinds. A view that never read
+    /// `sys/compat` is a [`WriteError::CompatRefused`], not a
+    /// [`WriteError::DeltaRefused`]: it does not know the active version.
     fn admit_delta(&self, tenant: ravel_types::TenantHash) -> Result<(), WriteError> {
-        let refused = match self.switch.compat_write_version(tenant, FormatFamily::Rseg) {
+        let refused = match self.switch.compat_delta_version(tenant) {
             None => DeltaRefusal::NoActivationPolicy {
                 writes: ravel_segment::SegmentVersion::CURRENT.number(),
             },
@@ -747,6 +749,34 @@ impl IngestRouter {
             }
         };
         Err(WriteError::DeltaRefused(refused))
+    }
+
+    /// What a write of delta-temporality points for `tenant` gets now, for a
+    /// caller that has to know before it normalizes a request (ADR-5698
+    /// decision 3). It asks the policy view the write itself asks, after the
+    /// same re-read of a stale provisioning view.
+    ///
+    /// `Ok` admits them. [`WriteError::DeltaRefused`] is a definite no: the
+    /// caller may drop the delta points and write the rest. Any other error
+    /// says the state is not known; it is retryable, it is counted here as the
+    /// write would count it, and the caller must not write or drop any of the
+    /// points.
+    ///
+    /// The answer holds for now only, so the write checks again. Of a policy
+    /// that has admitted delta once, the later check fails only retryably: a
+    /// view never lowers an active version it has seen.
+    pub async fn check_delta(&self, tenant: &TenantId) -> Result<(), WriteError> {
+        let tenant = tenant.hash();
+        if self.switch.has_compat_policy() {
+            // Not `active_set`: the write that follows counts a grace routing.
+            if let WriteRoute::Refused = self.switch.route_write(tenant, self.clock.now_ns()).await
+            {
+                self.metrics.record_stale_provisioning_flush();
+                return Err(WriteError::StaleProvisioningView);
+            }
+            self.admit_compat(tenant)?;
+        }
+        self.admit_delta(tenant)
     }
 
     pub fn metrics(&self) -> &IngestMetrics {

@@ -155,9 +155,10 @@ Wait if:
 
 Know these limits before you send data:
 
-- Metrics must be cumulative. Ravel rejects delta `Sum` and `Histogram`
-  points. Convert them in the Collector
-  ([how](docs/guides/ingest.md#delta-temporality-metrics)).
+- Delta metrics need one step first. Ravel stores delta points as they arrive
+  once an operator has activated metrics format version 8, which needs a
+  tenant-hash key. Until then it rejects them: convert them in the Collector
+  ([both ways](docs/guides/ingest.md#delta-temporality-metrics)).
 - A structured log body (an array or a map) is stored as JSON text.
 - Exemplars are kept from OTLP only. Profiles are not ingested.
 
@@ -214,14 +215,16 @@ surfaces also need a runtime flag.
 
 <!-- END SUPPORT MATRIX -->
 
+OTLP and OTAP ingest take cumulative metrics on every deployment, and delta
+metrics [after an activation](docs/guides/ingest.md#delta-temporality-metrics).
+
 "In published image" describes the image built from `main`; every such entry
 is also in the 0.42.0 image the quickstart pins. Query surfaces serve in
 `--mode all` and `--mode query`.
 
 - SQL tables: `samples` (metrics, without native histograms, which PromQL
-  serves; its `temporality` column is `cumulative` in every row, because no
-  server accepts delta points yet), `exemplars`, `logs`, `spans`, `alerts`, and
-  `audit`. A join of
+  serves; its `temporality` column says `cumulative` or `delta` for each row),
+  `exemplars`, `logs`, `spans`, `alerts`, and `audit`. A join of
   `exemplars` and `spans` goes from a metric to its traces
   ([correlation guide](docs/guides/correlation.md#from-a-metric-to-its-traces-in-sql)):
 

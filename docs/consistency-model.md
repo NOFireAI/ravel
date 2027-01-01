@@ -426,11 +426,33 @@ partial-success message with rejected point counts and reasons.
 A metrics write that holds a delta-temporality point is refused whole, before
 buffering and in both modes, while the `rseg` version this process writes is
 below 8 (ADR-5698 decision 3). The answer is HTTP 400 or `INVALID_ARGUMENT`
-and is not retryable. No wire protocol sends delta points yet: the OTLP and
-OTAP normalizers reject them earlier and keep the rest of the request, while the
-delta gate in their limits is closed, and no server opens it yet. OTLP reports
-them as a partial success; OTAP acknowledges the batch and counts them in
-`ravel_admission_rejected_total`.
+and is not retryable. `ravel-server` asks the router for that answer once for
+each OTLP request or OTAP batch that holds delta metrics, before it normalizes
+it, so that a request does not lose its cumulative points to this refusal:
+
+- **The active version is 8 or more.** The request is stored whole. A retry of
+  it can store its points again and changes no query answer, since a read keeps
+  one point for each series, temporality and timestamp.
+- **It is below 8, or the process is unkeyed.** The delta points are rejected
+  and the rest of the request is written. OTLP reports them as a partial
+  success; OTAP acknowledges the batch and counts them in
+  `ravel_admission_rejected_total`.
+- **The process does not know.** Its view of `sys/compat` is past the 10 minute
+  horizon, or has never read the record. The request is refused whole with a
+  retryable 503 or `UNAVAILABLE`, before any of it is buffered. That holds also
+  for a view that never read because its role has no grant, which lets a write
+  of cumulative points alone through at the baseline version.
+
+The router checks again when it takes the write, so a view can change in
+between. One view does not go back to a lower version, so a request admitted at 8
+is not rejected for good there. A view that is stale by then, or any other
+refusal of the write policy, refuses it whole and retryably. An
+activation that arrives in between does not reopen a rejection: the partial
+success stands, and its cumulative points are stored. A view that goes stale
+after a rejection was decided refuses the cumulative points, and the whole
+request is then answered with that retryable refusal and no partial success. A
+request with nothing left to write asks no second time and keeps its partial
+success.
 
 A value-kind mismatch rejects one shard's whole part of a strict metrics
 write (ADR-0716 decision 5 calls it a whole-request rejection; on a write

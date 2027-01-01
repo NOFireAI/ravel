@@ -1,20 +1,21 @@
 //! OTLP-transport-agnostic ingest logic shared by the HTTP and gRPC handlers.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-
-use std::collections::HashSet;
 
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
 };
+use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, metric::Data};
 use ravel_ingest::{
-    AdmissionController, IngestByteBudget, IngestByteCharge, IngestByteShed, IngestExemplar,
-    IngestPoint, IngestRouter, MetadataSink, RequestRejection, WriteError, WriteMode,
-    plausible_ingest_clock,
+    AdmissionController, DeltaRefusal, IngestByteBudget, IngestByteCharge, IngestByteShed,
+    IngestExemplar, IngestPoint, IngestRouter, MetadataSink, RequestRejection, WriteError,
+    WriteMode, plausible_ingest_clock,
 };
 use ravel_otlp::normalize::normalize_metrics_with_metadata_projected;
-use ravel_otlp::{IngestLimits, NormalizeRejectCounts, Rejection};
+use ravel_otlp::{DeltaGate, DeltaRefusalCause, IngestLimits, NormalizeRejectCounts, Rejection};
 use ravel_types::{CommitToken, ExemplarCap, SeriesId, TenantId};
 
 use crate::ingest_admission::PendingAckHandle;
@@ -22,6 +23,8 @@ use crate::ingest_concurrency::IngestPermitHandle;
 
 pub struct IngestState {
     pub router: Arc<IngestRouter>,
+    /// The admission limits, without the delta gate: a request is normalized
+    /// under [`IngestState::request_limits`], which sets it.
     pub limits: IngestLimits,
     pub ack_deadline: Duration,
     /// Tenant admission (ADR-0051): series-creation-rate and active-series
@@ -58,6 +61,61 @@ pub struct IngestState {
     /// surface. `handle_export` resolves the tenant's rule set from it and
     /// hands that to projection and normalization.
     pub ipcrypt: Arc<crate::ipcrypt::IpcryptPolicy>,
+}
+
+impl IngestState {
+    /// The limits one request of `tenant` is normalized under (ADR-5698
+    /// decision 3). `holds_delta` is whether it holds delta points. Only then
+    /// is the gate decided, from what the metrics router answers now, since the
+    /// active `rseg` version changes while the process runs. A request calls
+    /// this once and hands the result to its projection and its normalizer.
+    ///
+    /// An error is the router's retryable refusal of a policy view that does
+    /// not know the active version. The caller stops there: going on would drop
+    /// the delta points and acknowledge the request.
+    pub(crate) async fn request_limits(
+        &self,
+        tenant: &TenantId,
+        holds_delta: bool,
+    ) -> Result<Cow<'_, IngestLimits>, IngestRequestError> {
+        if !holds_delta {
+            return Ok(Cow::Borrowed(&self.limits));
+        }
+        let delta = match self.router.check_delta(tenant).await {
+            Ok(()) => DeltaGate::Accept,
+            Err(WriteError::DeltaRefused(refusal)) => DeltaGate::Refuse(match refusal {
+                DeltaRefusal::RsegNotActive { active } => {
+                    DeltaRefusalCause::RsegNotActive { active }
+                }
+                DeltaRefusal::NoActivationPolicy { .. } => DeltaRefusalCause::NoActivationPolicy,
+            }),
+            Err(unknown) => return Err(IngestRequestError::Write(unknown)),
+        };
+        Ok(Cow::Owned(IngestLimits {
+            delta,
+            ..self.limits.clone()
+        }))
+    }
+}
+
+/// Whether `request` holds a data point of a metric of delta temporality.
+pub(crate) fn holds_delta_point(request: &ExportMetricsServiceRequest) -> bool {
+    request
+        .resource_metrics
+        .iter()
+        .flat_map(|resource| &resource.scope_metrics)
+        .flat_map(|scope| &scope.metrics)
+        .any(|metric| {
+            let (temporality, empty) = match &metric.data {
+                Some(Data::Sum(m)) => (m.aggregation_temporality, m.data_points.is_empty()),
+                Some(Data::Histogram(m)) => (m.aggregation_temporality, m.data_points.is_empty()),
+                Some(Data::ExponentialHistogram(m)) => {
+                    (m.aggregation_temporality, m.data_points.is_empty())
+                }
+                Some(Data::Gauge(_) | Data::Summary(_)) | None => return false,
+            };
+            temporality == AggregationTemporality::Delta as i32 && !empty
+        })
 }
 
 pub struct IngestOutcome {
@@ -265,18 +323,21 @@ pub async fn handle_export_releasing(
         .ipcrypt
         .rules_for(&tenant)
         .map_err(|_| IngestRequestError::IpcryptRules)?;
-    let projected = ravel_otlp::project_resolved_label_bytes(&request, &state.limits, &rules);
+    let limits = state
+        .request_limits(&tenant, holds_delta_point(&request))
+        .await?;
+    let projected = ravel_otlp::project_resolved_label_bytes(&request, &limits, &rules);
     let label_charge = charge_projected_labels(
         &state.budget,
         projected.get(),
-        state.limits.max_resolved_label_bytes_per_request,
+        limits.max_resolved_label_bytes_per_request,
     )
     .map_err(|IngestByteShed| IngestRequestError::Write(WriteError::BufferBudgetExceeded))?;
-    let mut cap = ExemplarCap::new(state.limits.exemplar_cap_window_ns);
+    let mut cap = ExemplarCap::new(limits.exemplar_cap_window_ns);
     let (result, metadata) = normalize_metrics_with_metadata_projected(
         &tenant,
         request,
-        &state.limits,
+        &limits,
         &rules,
         ingest_ts_ns,
         &mut cap,

@@ -209,10 +209,12 @@ budget for the length of normalization. A summary point with more than
 `max_summary_quantiles` quantiles is rejected on its own, as on OTLP.
 
 Temporality follows the OTLP path (ADR-5698). A Sum or Histogram whose
-`aggregation_temporality` is delta is rejected as `UnsupportedTemporality`
-unless the `delta` gate of `IngestLimits` is open, and no server opens it yet.
-With the gate open it becomes delta points under the same names as a
-cumulative one. An unspecified, null or unknown temporality is rejected with the
+`aggregation_temporality` is delta becomes delta points under the same names as a
+cumulative one while `rseg` 8 is active, and is rejected as
+`UnsupportedTemporality` while it is not. The server decides that once for each
+batch, as for an OTLP request (docs/ingest.md, "Delta-temporality points"). When it
+does not know the active version, it refuses a batch that holds a delta Sum or
+Histogram whole, with the retryable status `UNAVAILABLE`. An unspecified, null or unknown temporality is rejected with the
 gate open or closed. The gate, the causes and their texts are the ones in
 `ravel-otlp`, so both paths refuse a Sum or Histogram for the same cause. An OTAP
 sender does not get the text: the batch is acknowledged, and the rejection counts
