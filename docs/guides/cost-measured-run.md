@@ -234,7 +234,6 @@ built. Two items can count the same request, so do not add them up.
 | Requests | Per day | 30 days | For |
 |---|---|---:|---|
 | A snapshot resolved again by each alert rule | `1,440 x 9 x (S + 1) x p` | $9.72 | 10 rules on one signal; none without rules |
-| Admission reconcile of a tenant that stopped sending | `8,640 x 2p` | $2.59 | each signal and process, until the process restarts |
 | The commit prefix of a recent hour, listed again by the sweep | `288 x M x G x S x 37/12 x p` | $1.07 | the example |
 | One LIST per hour and shard in a fold that has work, where one per shard would do | `24 x M x G x S x 27 x p` | $0.78 | the example |
 | Listings of a maintenance pass that could be shared or made less often | `288 x M x 16 x p` | $0.69 | the example, at most |
@@ -384,8 +383,7 @@ every tenant prefix on every cycle, and the cache
 warmup of every tenant prefix at a start: issue #5683.
 Requests repeated inside one fold tick or maintenance pass: issue #5684. The
 erasure listing on every resolve: issue #5685. Counters of maintenance passes
-and fold ticks: issue #5686. The admission reconcile loop's requests: issue
-#5890. The metrics fold's plain LIST: issue #5903.
+and fold ticks: issue #5686. The metrics fold's plain LIST: issue #5903.
 The other ranked savings: alert rules, issue #5894; the sweep's repeated
 listings, issue #5893; the fold's listings, issue #5895; the fixed listings of a
 pass, issue #5892; compaction records read twice, issue #5908; expired hours,

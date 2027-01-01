@@ -98,8 +98,8 @@ check "a run file that is not the page's" 1 "the row 'ingest'" \
 # The ranked savings.
 check "the amount of a saving" 1 "on every resolve: the formula gives \$0.15" \
   "${MEASURED}" '`Q x p` | $0.15' '`Q x p` | $0.51'
-check "a saving out of order" 1 "listed again by the sweep: costs more than the row above it" \
-  "${MEASURED}" '`8,640 x 2p` | $2.59' '`864 x 2p` | $0.26'
+check "a saving out of order" 1 "where one per shard would do: costs more than the row above it" \
+  "${MEASURED}" '`288 x M x G x S x 37/12 x p` | $1.07' '`28 x M x G x S x 37/12 x p` | $0.10'
 check "an input changed and not the savings" 1 "on every resolve: the formula gives \$0.30" \
   "${MODEL}" '| Queries per day | Q | 1,000 |' '| Queries per day | Q | 2,000 |'
 

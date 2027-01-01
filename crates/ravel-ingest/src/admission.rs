@@ -428,7 +428,8 @@ struct TenantState {
     /// limits change) enforcement is byte-identical to ADR-0051's per-process
     /// behavior. A successful reconciliation overwrites them with
     /// `local_soft_threshold`; a failed one leaves them at their last-known
-    /// value (never fails closed to zero, ADR-0057 section 3). The rate caps
+    /// value (never fails closed to zero, ADR-0057 section 3). They go back to
+    /// the configured caps when the tenant becomes idle. The rate caps
     /// are reconciled in place on the `byte_rate`/`creation_rate` buckets'
     /// `rate_per_sec`, so no separate effective field is needed for them.
     fleet_max_active_series: CountLimit,
