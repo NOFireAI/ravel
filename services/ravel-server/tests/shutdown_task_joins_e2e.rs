@@ -1,13 +1,15 @@
 //! The join step of `Running::shutdown`, which is what SIGTERM calls in the
 //! binary: one background task held in a store call costs neither the steps
-//! after the joins nor the other tasks anything.
+//! after the joins nor the other tasks anything. Nor does a metadata flush that
+//! is held there, which runs beside the joins and the audit drain.
 //!
 //! The server has a [`FaultStore`] that holds its calls over the bucket. The
 //! servers, the bucket and tokio's timers share one [`SteppedClock`], and
 //! [`elapse`] moves tokio's timers alone, which is what the shutdown deadlines
 //! run on, so no assertion depends on how fast the host is. Each test reads the
-//! log of its own thread, and no test here overruns `--shutdown-timeout`, so the
-//! process-wide overrun counter stands still for the whole binary.
+//! log of its own thread. The overrun counter is process-wide: the one test that
+//! overruns `--shutdown-timeout` holds [`OVERRUNS`] for writing, and each test
+//! that asserts the counter stands still holds it for reading.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -33,7 +35,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use prost::Message as _;
 use ravel_alerting::lease::alert_lease_key;
 use ravel_alerting::{Rule, RuleCondition, RuleQuery, ThresholdOp};
-use ravel_catalog::config_key;
+use ravel_catalog::{config_key, metrics_meta_key, read_metrics_meta};
 use ravel_commit::keys;
 use ravel_ingest::{AdmissionLimits, Clock as _, SystemClock};
 use ravel_maintain::query_audit::QUERY_AUDIT_SHARD;
@@ -41,7 +43,11 @@ use ravel_maintain::worker_set::{MaintainRecordKeys, heartbeat_key};
 use ravel_maintain::{AuditMode, AuditPipelineConfig};
 use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_object_store::{
+    Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
+    PageToken, PutOptions, PutOutcome, StoreError, list_all,
+};
+use ravel_otlp::metadata::{MetricKind, MetricMetadata};
 use ravel_proto::sys::v1::WorkerHeartbeat;
 use ravel_query::QueryConcurrencyLimit;
 use ravel_server::alert_sink::AlertSink;
@@ -53,6 +59,7 @@ use ravel_server::tenant::{OidcRefreshParams, build_resolver};
 use ravel_server::{FoldTaskConfig, Mode, Running, ServerConfig, drain_overrun_total};
 use ravel_tenant_resolve::OidcJwksCache;
 use ravel_types::{Signal, TenantId};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use stepped_clock::{
@@ -70,6 +77,12 @@ const DRAINED: i64 = i64::MIN;
 /// The interval of every loop this file configures one for, and the lifecycle
 /// refresh's own. Each falls due in a step of [`HEARTBEAT`].
 const CYCLE: Duration = Duration::from_secs(60);
+/// The metric family whose metadata the final flush writes.
+const FAMILY: &str = "http_requests_total";
+
+/// Keeps the test that overruns `--shutdown-timeout` apart from those that
+/// assert that [`drain_overrun_total`] does not move.
+static OVERRUNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 type Store = Arc<FaultStore<Arc<MemoryStore>>>;
 
@@ -271,6 +284,7 @@ async fn commits(bucket: &MemoryStore, signal: Signal, shard: u32) -> usize {
 /// query is in the batch. The record is durable, the shutdown is on time, and
 /// the warning names `task` and nothing else.
 async fn the_audit_drain_keeps_its_time(task: Task) {
+    let _no_overrun = OVERRUNS.read().await;
     let name = task.name;
     let log = CapturedLog::default();
     let _guard = log.install();
@@ -526,4 +540,220 @@ async fn an_abandoned_tick_whose_audit_record_is_refused_writes_and_sends_nothin
         // The tick delivers before it publishes.
         assert_eq!(notified.load(Ordering::SeqCst), u64::from(fires), "{case}");
     }
+}
+
+/// Hand `sink` the metadata of [`FAMILY`].
+fn observe_family(sink: &ravel_ingest::MetadataSink) {
+    let family = MetricMetadata {
+        family_name: FAMILY.to_string(),
+        kind: MetricKind::Counter,
+        help: "requests".to_string(),
+        unit: String::new(),
+    };
+    sink.observe(&tenant(), tenant().hash(), [family]);
+}
+
+/// Hold the next read of the metadata record, which starts a flush.
+fn hold_metadata(store: &Store) -> GateHandle {
+    let key = metrics_meta_key(&tenant().hash());
+    store.hold(Op::Get, Some(key), Occurrence::Nth(1))
+}
+
+/// Whether the metadata record in the bucket has [`FAMILY`].
+async fn family_stored(bucket: &MemoryStore) -> bool {
+    read_metrics_meta(bucket, &tenant().hash())
+        .await
+        .expect("the metadata record decodes")
+        .is_some_and(|(entries, _)| entries.iter().any(|entry| entry.family_name == FAMILY))
+}
+
+/// Run a query whose audit record stays in the batch until the audit drain, and
+/// return it. The bucket then has one audit commit, of the query before it.
+async fn buffer_an_audit_record(running: &Running, bucket: &MemoryStore) -> JoinHandle<bool> {
+    let service = running.query_service.clone().expect("a query service");
+    assert!(query(service.clone(), &tenant()).await, "flushed when idle");
+    assert_eq!(commits(bucket, Signal::Audit, QUERY_AUDIT_SHARD).await, 1);
+    let buffered = tokio::spawn(async move { query(service, &tenant()).await });
+    settle().await;
+    assert!(!buffered.is_finished(), "its record is buffered");
+    buffered
+}
+
+/// Stop a server with a buffered audit record while its metadata flush is held,
+/// and return once the record is durable, with the flush still held.
+async fn stop_with_a_held_metadata_flush(
+    (bucket, clock, store): &(Arc<MemoryStore>, SteppedClock, Store),
+) -> (JoinHandle<anyhow::Result<()>>, GateHandle) {
+    let a = start(config(clock, false), store).await;
+    registry_current(clock, &[&a]).await;
+    let buffered = buffer_an_audit_record(&a, bucket).await;
+    let gate = hold_metadata(store);
+    observe_family(a.metadata_sink.as_ref().expect("a sink"));
+
+    let stopping = begin_stop(a).await;
+    wait_held(&gate, "the metadata flush").await;
+    wait_until("the audit drain", || buffered.is_finished()).await;
+    assert!(buffered.await.expect("no panic"), "its record is durable");
+    assert_eq!(
+        commits(bucket, Signal::Audit, QUERY_AUDIT_SHARD).await,
+        2,
+        "the batch is durable"
+    );
+    settle().await;
+    assert_eq!(gate.held_count(), 1, "the metadata call is still held");
+    assert!(!stopping.is_finished(), "the shutdown waits for the flush");
+    assert!(!family_stored(bucket).await);
+    (stopping, gate)
+}
+
+#[tokio::test]
+async fn a_slow_metadata_flush_does_not_cost_the_audit_drain_its_time() {
+    let _no_overrun = OVERRUNS.read().await;
+    let world = bucket().await;
+    let overruns = drain_overrun_total();
+    let (stopping, gate) = stop_with_a_held_metadata_flush(&world).await;
+    release(&gate);
+    stopped_in_time(stopping).await;
+    assert_eq!(drain_overrun_total(), overruns);
+    assert!(family_stored(&world.0).await);
+}
+
+/// The flush has no bound of its own, and one that the end of
+/// `--shutdown-timeout` cuts off is an overrun.
+#[tokio::test]
+async fn a_metadata_flush_held_until_the_shutdown_timeout_is_an_overrun() {
+    let _overrun = OVERRUNS.write().await;
+    let world = bucket().await;
+    let overruns = drain_overrun_total();
+    let (stopping, gate) = stop_with_a_held_metadata_flush(&world).await;
+    elapse(PAST_THE_JOINS).await;
+    settle().await;
+    assert!(!stopping.is_finished(), "the deadline of the joins is none");
+    elapse(SHUTDOWN_TIMEOUT - PAST_THE_JOINS).await;
+    let outcome = stopping.await.expect("the shutdown does not panic");
+    let err = outcome.expect_err("an overrun").to_string();
+    assert!(err.contains("exceeded --shutdown-timeout"), "{err}");
+    assert_eq!(drain_overrun_total(), overruns + 1);
+    assert_eq!(gate.held_count(), 1, "the flush was cut off");
+}
+
+/// The flush starts with the joins and not after them.
+#[tokio::test]
+async fn a_slow_alert_tick_does_not_delay_the_metadata_flush() {
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let world = bucket().await;
+    let (a, tick) = start_holding(config(&world.1, true), ALERTS, &world).await;
+    let id = process_id(&a).await;
+    observe_family(a.metadata_sink.as_ref().expect("a sink"));
+    assert!(!family_stored(&world.0).await);
+
+    let stopping = begin_stop(a).await;
+    wait_drained(&world.0, id).await;
+    // Not a wait for the record: that could last until the sink's own window
+    // ends, which writes it too.
+    settle().await;
+    assert!(family_stored(&world.0).await, "written beside the joins");
+    assert_eq!(tick.held_count(), 1, "the tick still runs");
+    assert!(!stopping.is_finished(), "the alert join waits");
+    assert_eq!(log.lines(ABANDONED), [""; 0], "no join is given up yet");
+
+    elapse(PAST_THE_JOINS).await;
+    stopped_in_time(stopping).await;
+    assert_eq!(abandoned(&log), ALERTS.name);
+}
+
+/// The deadline of the joins is not one of the metadata flush: a drain that
+/// reaches the joins after it still waits for the flush.
+#[tokio::test]
+async fn a_drain_late_at_the_joins_waits_for_the_metadata_flush() {
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let (bucket, clock, store) = bucket().await;
+    let a = start(config(&clock, false), &store).await;
+    registry_current(&clock, &[&a]).await;
+    let sink = a.metadata_sink.clone().expect("a sink");
+    let data = format!("t/{}/m/l0/", tenant().hash().to_hex());
+    let ingest = store.hold(Op::Put, Some(data), Occurrence::Nth(1));
+    write_one_point(&a).await;
+
+    let stopping = begin_stop(a).await;
+    wait_held(&ingest, "the ingest flush").await;
+    // The sink's own window ends in this step, so it has to be over before the
+    // gate on the record is set.
+    elapse(PAST_THE_JOINS).await;
+    settle().await;
+    let gate = hold_metadata(&store);
+    observe_family(&sink);
+    release(&ingest);
+    wait_held(&gate, "the metadata flush").await;
+    wait_until("the joins", || !log.lines(ABANDONED).is_empty()).await;
+    settle().await;
+    assert!(!stopping.is_finished(), "the shutdown waits for the flush");
+    assert!(!family_stored(&bucket).await);
+
+    release(&gate);
+    stopped_in_time(stopping).await;
+    assert!(family_stored(&bucket).await);
+}
+
+/// A store that panics on the write of an audit object, which ends the audit
+/// pipeline's task: the one thing its drain reports as an error.
+struct PanicsOnAudit(Store);
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for PanicsOnAudit {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        assert!(!key.contains("/u/l0/"), "no audit object is written");
+        self.0.put(key, data, opts).await
+    }
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.0.get(key, range).await
+    }
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.0.head(key).await
+    }
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.0.list(prefix, page).await
+    }
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.0.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.0.delete(key).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            multipart: false,
+            ..self.0.capabilities()
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_error_of_the_audit_drain_is_returned_after_the_metadata_flush() {
+    let (bucket, clock, store) = bucket().await;
+    let panics = Arc::new(PanicsOnAudit(store.clone()));
+    let a = start(config(&clock, false), &panics).await;
+    registry_current(&clock, &[&a]).await;
+    let service = a.query_service.clone().expect("a query service");
+    assert!(!query(service, &tenant()).await, "its audit record is lost");
+    let gate = hold_metadata(&store);
+    observe_family(a.metadata_sink.as_ref().expect("a sink"));
+
+    let stopping = begin_stop(a).await;
+    wait_held(&gate, "the metadata flush").await;
+    settle().await;
+    assert!(!stopping.is_finished(), "the error does not end the flush");
+
+    release(&gate);
+    let outcome = stopping.await.expect("the shutdown does not panic");
+    let err = outcome.expect_err("the audit drain failed").to_string();
+    assert!(err.contains("audit flush task panicked"), "{err}");
+    assert!(family_stored(&bucket).await);
 }

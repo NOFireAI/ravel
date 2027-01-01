@@ -637,8 +637,8 @@ pub struct OidcJwksCache {
 }
 
 /// How long a single JWKS fetch may take before it is treated as a failure.
-/// A stalled fetch with no timeout wedges the readiness gate, the periodic
-/// refresh loop, and the refresh task's shutdown alike (see [`OidcJwksCache::new`]).
+/// A stalled fetch with no timeout would wedge the readiness gate and the
+/// periodic refresh loop (see [`OidcJwksCache::new`]).
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl OidcJwksCache {
@@ -650,11 +650,11 @@ impl OidcJwksCache {
         // reqwest applies no timeout by default. A JWKS host that accepts the
         // connection and then stalls would otherwise wedge every caller of
         // `refresh` forever: the readiness gate (which awaits the first
-        // refresh before marking the server ready), the periodic refresh
+        // refresh before marking the server ready) and the periodic refresh
         // loop (permanently stopping key rotation, so every OIDC request
         // starts failing once the IdP rotates keys, with no recovery short
-        // of a restart), and the refresh task's shutdown (which joins the
-        // same stuck task).
+        // of a restart). The server's shutdown joins the refresh task under
+        // a deadline, so a stuck one would delay it until then and no longer.
         let http = reqwest::Client::builder()
             .timeout(JWKS_FETCH_TIMEOUT)
             .build()

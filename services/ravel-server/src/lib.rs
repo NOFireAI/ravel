@@ -1344,7 +1344,7 @@ pub struct Running {
     idle_tenant_state_task: idle_tenant_state::IdleTenantStateTask,
     metadata_sink_task: metadata_sink_task::MetadataSinkTask,
     /// The query-audit pipeline (ADR-0062 decision 2b), `Some` exactly in the
-    /// query-serving modes that spawned one. `shutdown` drains it last, after
+    /// query-serving modes that spawned one. `shutdown` drains it after
     /// every query surface and alert evaluator that could still submit to it has
     /// been signalled to stop and, unless its join was abandoned (the listeners
     /// at their sub-budget, an alert tick at the deadline of the background
@@ -1502,8 +1502,8 @@ fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
 /// How long after the drain started the joins of the background tasks are given
 /// up (ADR-5812 decision 2 for the scheduled fold, maintenance and scrub). It
 /// leaves one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows
-/// them: the drained stamp, and beside it the metadata sink's final flush and
-/// then the query-audit drain.
+/// them: the drained stamp, and beside it the query-audit drain. The metadata
+/// sink's final flush runs beside the joins and is not under this deadline.
 fn task_join_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout - heartbeat_stop_budget(shutdown_timeout)
 }
@@ -1869,7 +1869,10 @@ impl Running {
     /// drain runs, never in place of it; a drain that overruns the timeout
     /// returns an error so the process exits non-zero rather than reporting a
     /// clean shutdown it did not achieve. The query-audit pipeline is drained
-    /// last of all, inside that same budget.
+    /// after the background-task joins, inside that same budget. The metadata
+    /// sink's final flush starts with those joins and runs beside them and the
+    /// audit drain. It has no bound but `--shutdown-timeout`, and one that is
+    /// still running then is an overrun.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let Running {
             http_shutdown,
@@ -2036,6 +2039,27 @@ impl Running {
             }
         };
 
+        // The metadata sink's final flush runs beside the background-task joins
+        // and the audit drain and not between them, so a slow one takes no time
+        // from the audit drain. Only `--shutdown-timeout` bounds it: under the
+        // deadline of the joins, a drain that is late there would lose metadata
+        // that a healthy store takes.
+        //
+        // It writes whatever the in-progress window observed, so it starts after
+        // the ingest surfaces that feed it have been signalled and the shard
+        // actors drained. On the normal path those surfaces are also joined by
+        // then and nothing can feed it after that point. When the listener join
+        // was abandoned, a listener may still be accepting, so the ordering is a
+        // preference rather than a guarantee: metadata observed after this flush
+        // is not persisted by this process, and the next process to see the
+        // series writes it on its own window.
+        let (sink_fed, sink_ready) = oneshot::channel::<()>();
+        let metadata_flush = async move {
+            if sink_ready.await.is_ok() {
+                metadata_sink_task.shutdown().await;
+            }
+        };
+
         // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
         // open to its wall deadline cannot starve the remaining steps.
@@ -2118,6 +2142,7 @@ impl Running {
             );
             // Refused only when no stamp is due.
             let _ = ingest_drained.send(());
+            let _ = sink_fed.send(());
 
             // All signalled in the first poll of this join, so a task whose
             // cycle takes long to end delays no other one's signal. None depends
@@ -2185,18 +2210,8 @@ impl Running {
             .flatten()
             .collect();
             warn_abandoned_joins(&abandoned);
-            // Last among the task shutdowns: its final flush writes whatever the
-            // in-progress window observed, so it runs after the ingest surfaces
-            // that feed it have been signalled and the shard actors drained. On
-            // the normal path those surfaces are also joined by now and nothing
-            // can feed it after this point. On the abandoned-join path above a
-            // listener may still be accepting, so the ordering is a preference
-            // rather than a guarantee: metadata observed after this flush is not
-            // persisted by this process, and the next process to see the series
-            // writes it on its own window.
-            metadata_sink_task.shutdown().await;
 
-            // The query-audit pipeline is the last step of this block, so
+            // The query-audit pipeline is drained inside this block, so
             // `--shutdown-timeout` bounds it too and an audit drain that hangs
             // cannot outlive the grace period. Every query surface that could
             // submit to it has been signalled to stop, and on the normal path
@@ -2231,6 +2246,9 @@ impl Running {
 
             Ok(())
         };
+        // `join!` and not `try_join!`: an error of the audit drain is returned,
+        // and does not cancel a metadata flush in progress.
+        let drain = async move { tokio::join!(drain, metadata_flush).0 };
 
         let (outcome, (), ()): (
             Result<anyhow::Result<()>, tokio::time::error::Elapsed>,
@@ -2279,7 +2297,7 @@ impl Running {
 /// Three failures can be live at once, so they are ranked rather than raced. An
 /// overrun outranks both others: the drain was cut off, so nothing after that
 /// point ran at all. Below it, a `drain_err` (today only the query-audit
-/// pipeline's own drain, the last step in the block) outranks a captured
+/// pipeline's own drain) outranks a captured
 /// listener error, because a listener error is deliberately parked and surfaced
 /// only after the drain has run, never in place of it.
 ///
