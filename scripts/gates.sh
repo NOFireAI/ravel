@@ -996,6 +996,13 @@ bash "$(dirname "$0")/guards/check-superseded-figures.test.sh"
 echo "==> scripts/guards/check-superseded-figures.sh"
 "$(dirname "$0")/guards/check-superseded-figures.sh"
 
+# The amounts of the cost guides follow from their own formulas and from the
+# measured run they cite (issue #5969). Reads pages and one JSON file.
+echo "==> scripts/guards/check-cost-figures.test.sh"
+bash "$(dirname "$0")/guards/check-cost-figures.test.sh"
+echo "==> scripts/guards/check-cost-figures.py"
+python3 "$(dirname "$0")/guards/check-cost-figures.py"
+
 # deny.toml's quick-xml ignore comment records the direct Cargo.lock parents
 # of RUSTSEC-2026-0194/-0195 (issue #1718); this checks the comment still
 # names every one of them. Cases first, same reason as the guards above. A

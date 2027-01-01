@@ -814,6 +814,13 @@ jobs:
         run: bash scripts/guards/check-superseded-figures.test.sh
       - name: Superseded-figures guard (issue #1736)
         run: bash scripts/guards/check-superseded-figures.sh
+      # The amounts of the cost guides follow from their own formulas and from
+      # the measured run they cite (issue #5969). Cases first, same reason as
+      # above.
+      - name: Cost-figures guard cases (issue #5969)
+        run: bash scripts/guards/check-cost-figures.test.sh
+      - name: Cost-figures guard (issue #5969)
+        run: python3 scripts/guards/check-cost-figures.py
       # deny.toml's quick-xml ignore comment must name every direct Cargo.lock
       # parent of RUSTSEC-2026-0194/-0195 (issue #1718). Cases first, same
       # reason as the guards above.

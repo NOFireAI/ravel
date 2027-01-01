@@ -451,6 +451,8 @@ syntax and exit codes:
 - `check-promql-unreachable.sh`: every `unreachable!` in ravel-promql
   carries an `unreachable-allow` marker with a reason.
 - `check-release-profile.sh`: published binaries are built optimised.
+- `check-cost-figures.py`: the amounts of the cost guides follow from their
+  formulas and from the committed figures of the measured run.
 - `check-rust-image-versions.sh`: every rust image tag in a Dockerfile
   names the version `rust-toolchain.toml` pins.
 - `check-quick-xml-entry-points.sh`, and
