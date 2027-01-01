@@ -29,6 +29,7 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError, list_all,
 };
 use ravel_query::{EngineConfig, QueryEngine};
+use ravel_segment::ValueKind;
 use ravel_server::alerting::{
     ALERT_SHARD, AlertEvalConfig, AlertEvalReport, AlertEvaluator, AlertQueryEngines,
     PublishedAlerts, PublishedRead, RuleHealth, TenantAlertSnapshot, spawn,
@@ -617,6 +618,58 @@ async fn a_failed_rule_query_is_recorded_as_an_error() {
         assert_eq!(record["query.cost.basis"], "pooled");
         assert!(unknown(record).contains(&"objects.digest"), "{record:?}");
     }
+}
+
+/// A rule refused because its window holds both temporalities ran its query, so
+/// the query has the record of one that answered: no series had a value. The
+/// alert the rule raised before the switch gets no transition.
+#[tokio::test]
+async fn a_rule_refused_over_a_mixed_window_has_its_audit_record() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let totals = [(28 * NS_PER_MIN, 1.0), (30 * NS_PER_MIN, 3.0)];
+    publish_segment(store.as_ref(), 1, &totals).await;
+    let audit = pipeline(&store, AuditMode::Required);
+    let clock = TestClock::at(TICK_NS);
+    let rules = vec![promql_rule("grows", "increase(m[5m])")];
+    let mut evaluator = Evaluator::new(&store, &clock, rules, Some(&audit));
+    assert_eq!(evaluator.tick().await.records_written, 1);
+    assert_eq!(stored_records(store.as_ref()).await.len(), 1);
+
+    let changes = [(31 * NS_PER_MIN, 1.0)];
+    publish_segment_of_kind(store.as_ref(), 2, ValueKind::DeltaScalar, &changes).await;
+    clock.advance(NS_PER_MIN);
+    let report = evaluator.tick().await;
+    assert_eq!((report.rules_evaluated, report.rules_failed), (0, 1));
+    assert_eq!(transitions(store.as_ref()).await, 1);
+    assert_eq!(
+        evaluator.states(),
+        [("grows".to_string(), AlertState::Firing)]
+    );
+    match &evaluator.snapshot().rule_health["grows"] {
+        RuleHealth::Err(error) => assert_eq!(
+            error,
+            "alert rule refused: series {__name__=\"m\"} has both cumulative and delta samples \
+             where it is evaluated, so it has no value there"
+        ),
+        other => panic!("the rule is refused: {other:?}"),
+    }
+
+    let end = (TICK_NS + NS_PER_MIN).to_string();
+    let records: Vec<_> = stored_records(store.as_ref())
+        .await
+        .into_iter()
+        .filter(|record| record["query.window_end_ns"] == end)
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["query.id"], "grows");
+    assert_eq!(record["query.language"], "alert:promql");
+    assert_eq!(record["query.status"], "ok");
+    assert_eq!(record["query.outcome"], "ok");
+    assert_eq!(record["query.coverage"], "complete");
+    assert_eq!(record["query.objects.count"], "2");
+    assert_eq!(record["query.result.state"], "complete");
+    assert_eq!(record["query.result.rows"], "0");
 }
 
 /// The record's language names the rule surface, and its text is still

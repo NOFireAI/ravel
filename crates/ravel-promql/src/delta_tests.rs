@@ -461,9 +461,49 @@ fn mixed_temporality_warnings_name_ten_series_and_count_the_rest() {
             for (values, annotations) in [instant, range] {
                 assert!(values.is_empty(), "{query}: {values:?}");
                 assert_eq!(annotations.warnings(), want, "{query}, {series} series");
+                let mixed = annotations.mixed_temporality().expect("mixed windows");
+                assert_eq!(
+                    (mixed.series, mixed.warnings),
+                    (series, want.as_slice()),
+                    "{query}"
+                );
             }
         }
     }
+}
+
+/// The typed fact is there for a range function, for an instant selector whose
+/// most recent timestamp holds both kinds, and for a window inside a subquery.
+/// It holds no warning of another cause, and none of those alone raises it.
+#[test]
+fn the_mixed_temporality_fact_holds_its_own_warnings_only() {
+    let evaluator = Evaluator::new();
+    let source = of_floats(&[(100, 1.0, Cumulative), (100, 2.0, Delta)]);
+    let quantile = "quantile value should be between 0 and 1, got 1.5".to_string();
+    let mixed = mixed_warning("f");
+    for (query, warnings) in [
+        ("rate(m[5m])", vec![mixed.clone()]),
+        ("m", vec![mixed.clone()]),
+        (
+            "max_over_time(increase(m[1m])[5m:30s])",
+            vec![mixed.clone()],
+        ),
+        (
+            "quantile(1.5, vector(1)) or quantile_over_time(1.5, m[5m])",
+            vec![quantile.clone(), mixed.clone()],
+        ),
+    ] {
+        let (_, annotations) = instant_with(&evaluator, &source, query, 120).expect(query);
+        assert_eq!(annotations.warnings(), warnings, "{query}");
+        let fact = annotations.mixed_temporality().expect(query);
+        let want = std::slice::from_ref(&mixed);
+        assert_eq!((fact.series, fact.warnings), (1, want), "{query}");
+    }
+
+    let (_, annotations) =
+        instant_with(&evaluator, &source, "quantile(1.5, vector(1))", 120).expect("answer");
+    assert_eq!(annotations.warnings(), [quantile]);
+    assert_eq!(annotations.mixed_temporality(), None);
 }
 
 #[test]

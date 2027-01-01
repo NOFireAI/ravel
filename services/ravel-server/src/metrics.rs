@@ -9205,7 +9205,7 @@ pub(crate) fn render_alert_family(out: &mut String, mode: Mode, snapshot: &Alert
     write_header(
         out,
         "ravel_alert_rules_failed_total",
-        "Alert rules skipped because the query, the condition, or the write failed. Every one is logged; the rule is retried next tick.",
+        "Alert rules skipped because the query, the condition, or the write failed, or because the query's answer could not be trusted (lastError on /api/v1/rules says which). Every one is logged; the rule is retried next tick.",
         "counter",
     );
     write_sample(

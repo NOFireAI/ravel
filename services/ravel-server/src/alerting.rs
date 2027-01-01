@@ -112,7 +112,7 @@ use ravel_maintain::{AuditCall, AuditCallSink, AuditEvent, NoopQueryAuditSink, Q
 use ravel_object_store::{
     GetRange, ObjectMeta, ObjectStoreBackend, PageToken, PutMode, PutOptions, StoreError,
 };
-use ravel_promql::Value as PromqlValue;
+use ravel_promql::{Annotations, MixedTemporality, Value as PromqlValue};
 use ravel_query::http::{
     InstantEvaluation, NoopQueryUsageSink, QueryControls, QueryErrorResponse,
     audit_instant_evaluation,
@@ -563,10 +563,23 @@ const MSG_AUDIT_NOT_DURABLE: &str =
     "alert rule refused: the audit record of its query could not be written";
 
 /// A rule refusal whose message is built only from the rule's own
-/// configuration and the shape of its query result, so `lastError` shows it.
+/// configuration, the shape of its query result and the labels of the series
+/// it selects, so `lastError` shows it.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct RuleRefusal(String);
+
+/// The refusal of a rule whose query gave `mixed` no value. It carries the
+/// warning for the first series and a count of the others, so its length does
+/// not grow with the number of series.
+fn mixed_temporality_refusal(mixed: &MixedTemporality<'_>) -> RuleRefusal {
+    let first = mixed.warnings.first().map_or("", String::as_str);
+    let others = match mixed.series.saturating_sub(1) {
+        0 => String::new(),
+        n => format!(" (and {n} more series)"),
+    };
+    RuleRefusal(format!("alert rule refused: {first}{others}"))
+}
 
 /// The history fold refused its tick: it read an alert history object whose
 /// RLOG format version is newer than any this build reads, and whose bytes
@@ -2531,6 +2544,13 @@ impl AlertEvaluator {
     /// opt-in to evaluate on partial coverage is deliberately not offered here;
     /// the amendment leaves that to the alerting surface's own work.
     ///
+    /// An evaluation that gave a series no value because cumulative and delta
+    /// samples met in its window is refused the same way (ADR-5698 decision 7,
+    /// alert evaluation amendment). The whole rule is refused and not the one
+    /// series: an aggregation has already dropped it from its value, and the
+    /// result does not show which values that changed. Any other warning or
+    /// info leaves the evaluation as it is.
+    ///
     /// Two instants reach the engine. `now_ns` is the tick's reading: the
     /// instant the rule is evaluated at, shared with the transition decision
     /// [`Self::apply_rule`] makes from the result. The engine's entry
@@ -2563,8 +2583,8 @@ impl AlertEvaluator {
                         .with_resolved_lanes(true)
                 });
                 let engine = audited.as_ref().unwrap_or(&self.engines.promql);
-                let result = engine
-                    .instant_with_stats(
+                let evaluated = engine
+                    .instant_with_stats_annotated(
                         self.tenant,
                         text,
                         time_ms,
@@ -2573,6 +2593,10 @@ impl AlertEvaluator {
                         self.query_deadline,
                     )
                     .await;
+                let (result, annotations) = match evaluated {
+                    Ok((value, annotations, stats)) => (Ok((value, stats)), annotations),
+                    Err(err) => (Err(err), Annotations::default()),
+                };
                 let mut record = None;
                 if audited.is_some() {
                     let sink = DetachedAuditSink::new(Arc::clone(&self.audit_sink));
@@ -2606,6 +2630,9 @@ impl AlertEvaluator {
                             skipped.join(", ")
                         ))
                         .into());
+                    }
+                    if let Some(mixed) = annotations.mixed_temporality() {
+                        return Err(mixed_temporality_refusal(&mixed).into());
                     }
                     promql_summary(value)
                 });
@@ -4029,6 +4056,8 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tick_tests {
+    mod mixed_temporality;
+
     use super::*;
     use ravel_alerting::compute_alert_id;
     use ravel_ingest::LOG_SEGMENT_FORMAT_VERSION;
@@ -4162,7 +4191,18 @@ mod tick_tests {
             },
         )
         .expect("write segment");
+        commit_segment(store, tenant_hash, written, writer_id, writer_seq, 1).await;
+    }
 
+    /// Put `written` and publish its commit record.
+    async fn commit_segment(
+        store: &dyn ObjectStoreBackend,
+        tenant_hash: TenantHash,
+        written: ravel_segment::WrittenSegment,
+        writer_id: Uuid,
+        writer_seq: u64,
+        segment_format_version: u32,
+    ) {
         let rec = record::build(NewCommitRecord {
             tenant_hash,
             signal: Signal::Metrics,
@@ -4178,7 +4218,7 @@ mod tick_tests {
             max_event_ts_ns: written.summary.max_event_ts_ns,
             min_ingest_ts_ns: written.summary.min_event_ts_ns,
             max_ingest_ts_ns: written.summary.max_event_ts_ns,
-            segment_format_version: 1,
+            segment_format_version,
             // Created in the same hour the object's events fall in, so the
             // commit-record cross-check (`ingest_hour_bucket` at or before the
             // created hour) holds when the seed is in a later hour than epoch.

@@ -10334,8 +10334,8 @@ a counter have a rule of their own for it (ADR-5698 decision 7). The rule is
 chosen per series and per window, from the live samples in the window the
 function reduces: staleness markers are dropped first. Windows are left-open,
 `(t - range, t]`. Alert rules are evaluated through the same engine and follow
-the same rules, but alert evaluation reads no annotation, so it does not report
-the warning below.
+the same rules. Alert evaluation refuses a rule whose answer carries the warning
+for a mixed window described below.
 
 A window whose live samples are all delta:
 
@@ -10367,6 +10367,13 @@ change of temporality therefore has values, then a gap of up to one range, then
 values. `absent_over_time` does not reduce a series: the window holds samples,
 so it does not report 1. A bare range selector (`m[5m]` as an instant query)
 returns the stored samples of both.
+
+`Annotations::mixed_temporality` gives the same warnings, and the number of
+series they stand for, to a caller that must not act on such an answer. The
+alert evaluator is one: it refuses the rule (ADR-5698, alert evaluation
+amendment). The evaluation that fills it runs in the process that serves the
+query, on samples that still carry their temporality, so the fact does not
+cross a process boundary.
 
 **An instant selector** returns the stored value of the most recent sample in
 the lookback, whatever its temporality, and older samples of the other one do

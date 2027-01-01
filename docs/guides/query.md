@@ -310,7 +310,10 @@ When a sender switches a series between cumulative and delta, a window that
 holds both has no value for that series, and the response carries a warning
 that names it (up to 10 series; one more warning counts the rest). The gap is
 at most one range long. An alert rule evaluated in
-that gap sees no value for the series, and does not report the warning.
+that gap is refused: its alerts keep their state and `lastError` names the
+series ([Alerting](alerting.md#a-series-that-switches-temporality)).
+`/api/v1/analytics` and the `ravel_analyze_timeseries` MCP tool leave the gap
+without the warning.
 `absent(rate(m[5m]))` returns 1 in the gap if no other series has a value;
 `absent_over_time(m[5m])` does not.
 

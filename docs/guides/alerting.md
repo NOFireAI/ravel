@@ -557,7 +557,9 @@ How to read the response:
   shows its statement alone.
 - `health` is `ok` when the last tick ran the rule. It is `err`, with a
   message in `lastError`, when the rule's query, condition or record write
-  failed, when `--audit-mode required` could not write the audit record of the
+  failed, when a series has no value in the query because cumulative and delta
+  samples meet there (see [A series that switches temporality](#a-series-that-switches-temporality)),
+  when `--audit-mode required` could not write the audit record of the
   query, or when the tick could not read alert history or take the tenant's
   lease. `lastEvaluation` is the time of that tick, and is present whenever
   `health` is `ok` or `err`.
@@ -573,6 +575,11 @@ How to read the response:
   record could not be written reads `alert rule refused: the audit record of
   its query could not be written`. The cause is then the audit plane and not
   the rule: see [Alert rule evaluations](audit.md#alert-rule-evaluations).
+  A rule refused over a series with both temporalities reads `alert rule
+  refused:` and then the warning `/api/v1/query` gives for the first such
+  series, with the number of the others: `series {__name__="requests_total",
+  job="api"} has both cumulative and delta samples where it is evaluated, so it
+  has no value there (and 2 more series)`.
   `lastError` never carries an object
   key, the tenant hash or the storage backend's own error text; the server
   log has the full error.
@@ -591,6 +598,37 @@ How to read the response:
 - On a replica whose peer held the tenant's lease on the last tick, `health`
   is `unknown` with no `lastEvaluation`. Its `state` and `alerts` come from
   the alert history that tick read.
+
+#### A series that switches temporality
+
+When a sender changes a series from cumulative to delta, or back, a PromQL
+range function such as `rate` has
+[no value for that series](query.md#delta-series) while its window holds samples
+of both kinds. A query without a range, such as `cpu_usage > 0.9`, reads only
+the most recent sample, so a switch affects it only if that timestamp holds a
+sample of each kind. A rule evaluated
+on such an answer could resolve an alert that still holds, and an aggregation
+such as `sum` would be too low. Ravel therefore refuses the evaluation. The
+rule's alerts stay in the state they had, no transition is written, `health` is
+`err`, `ravel_alert_rules_failed_total` rises by one, and the server logs one
+warning. The next tick evaluates the rule again.
+
+The refusal covers the whole rule and not only the series that switched,
+because an aggregated value does not show which series it lacks. So one series
+that switches holds back every alert of that rule, new ones included. For a
+range function this lasts until the last sample of the old kind has left the
+window: at most the longest range in the expression after the switch. An
+`offset`, or the range of a subquery around the range, adds to that.
+
+Two cases last longer. If two senders keep writing one series, one cumulative
+and one delta, the rule is refused for as long as its window holds samples of
+both. If a fixed `@` timestamp pins the window over the switch, the window does
+not move and the rule stays refused.
+
+The time a rule is refused counts towards its `for`. A pending alert can fire on
+the first tick that evaluates the rule again.
+
+Other PromQL warnings, such as a quantile outside 0 to 1, refuse nothing.
 
 ### `GET /api/v1/alerts`
 
@@ -697,7 +735,7 @@ looks the same as a condition that never occurred.
 | Metric | Meaning |
 |---|---|
 | `ravel_alert_rules_evaluated_total` | Rules whose query ran and whose condition was decided. |
-| `ravel_alert_rules_failed_total` | Rules skipped because the query, the condition, or the write failed, including a rule over the 1000-alert cap (`TooManyAlerts`) or with two series sharing one alert identity (`DuplicateAlertIdentity`). Under `--audit-mode required` it also counts a rule refused because the audit record of its query could not be written, whatever the rule itself did. Each is logged with its `rule_id` and retried next tick. |
+| `ravel_alert_rules_failed_total` | Rules skipped because the query, the condition, or the write failed, including a rule over the 1000-alert cap (`TooManyAlerts`) or with two series sharing one alert identity (`DuplicateAlertIdentity`), and a rule refused because a series has no value where cumulative and delta samples meet ([A series that switches temporality](#a-series-that-switches-temporality)). Under `--audit-mode required` it also counts a rule refused because the audit record of its query could not be written, whatever the rule itself did. Each is logged with its `rule_id` and retried next tick. |
 | `ravel_alert_records_written_total` | Transition records durably written. |
 | `ravel_alert_repeats_queued_total` | Repeat notifications queued for a still-firing alert. A repeat writes no new record. |
 | `ravel_alert_notifications_delivered_total` | Notifications accepted by every configured sink. |
