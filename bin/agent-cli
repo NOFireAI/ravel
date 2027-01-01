@@ -1125,6 +1125,43 @@ def spec_mem_floor(spec, tier):
     return int(values.pop())
 
 
+# Epics opened before this instant predate the rule and are not asked.
+BOTTLENECK_RULE_SINCE = "2027-01-03T00:00:00Z"
+
+
+def check_epic_bottleneck(epic):
+    """Refuse (2) an epic whose body does not say what was measured.
+
+    It needs a "Measured bottleneck:" line with a figure in it and a "Reduced
+    by:" line saying how the work makes that cost smaller, or "Measured
+    bottleneck: none, <reason>" for an epic with no performance claim."""
+    rc, out, err = run(["gh", "issue", "view", str(epic), "--json", "createdAt,body"])
+    try:
+        issue = json.loads(out) if rc == 0 else {}
+        created, body = issue["createdAt"], issue["body"] or ""
+    except (ValueError, KeyError, TypeError):
+        raise CliError(f"could not read epic {epic}: {last_line(err or out)}; nothing dispatched", 69)
+    if created < BOTTLENECK_RULE_SINCE:
+        return
+
+    def value(key):
+        m = re.search(rf"^[ \t>*-]*{key}:[ \t*]*(.*)$", body, re.MULTILINE)
+        return m.group(1).strip() if m else ""
+
+    measured = value("Measured bottleneck")
+    if re.match(r"none[,:;. ]+\w", measured):
+        return
+    problems = []
+    if not re.search(r"\d", measured) or re.match(r"none\b", measured):
+        problems.append('"Measured bottleneck: <phase, figure, where it was measured>"')
+    if not value("Reduced by"):
+        problems.append('"Reduced by: <how this work makes that cost smaller>"')
+    if problems:
+        raise CliError(f"epic {epic} refused, nothing dispatched: its body has no line "
+                       + " and no line ".join(problems)
+                       + '. An epic with no performance claim says "Measured bottleneck: none, <reason>"', 2)
+
+
 def cmd_dispatch(a):
     spec = Path(a.spec).read_text()
     tier, floor = spec_head_values(spec)
@@ -1134,6 +1171,7 @@ def cmd_dispatch(a):
         raise CliError(f"spec has {len(blocking)} character(s) the dispatch service refuses (first: line "
                        f"{blocking[0]['line']} {blocking[0]['kind']}); run agent-cli spec-lint {a.spec}, "
                        f"or pass --allow-lint if you checked them", 2)
+    check_epic_bottleneck(a.epic)
     # The orchestrator record below dies with 66 on an epic with no state file,
     # and then the ledger line epic-status.sh parses is never written. init is
     # idempotent, so run it before anything is dispatched.
@@ -1741,7 +1779,9 @@ def build_parser():
              "body, whose ledger line carries tier=<t> floor=<n> mem_floor=<m>. The disk floor and the memory floor "
              "(an optional mem_floor_gb: <N> line; 12 for executor and merge, 0 for script-only) are "
              "passed as min_disk_gb and min_mem_gb, so the task waits in the queue until a host with "
-             "that much free claims it. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
+             "that much free claims it. An epic opened since 2027-01-03 is refused (exit 2) until its "
+             "body has the lines \"Measured bottleneck: <phase, figure, source>\" and \"Reduced by: "
+             "<how>\", or \"Measured bottleneck: none, <reason>\"; 69 when the epic cannot be read. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
              "use it with scripts/fleet-watch-loop.sh \"$(cat FILE)\".")
     sp.add_argument("--epic", type=int, required=True)
     sp.add_argument("--ticket", type=int, required=True)

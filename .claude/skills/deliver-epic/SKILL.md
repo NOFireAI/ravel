@@ -42,10 +42,20 @@ whole budget on the wrong half of the system. Before Stage 1:
    dominates, and the measurement command so anyone can re-run it.
 3. The epic's Decision must name the measured bottleneck it attacks and
    the number it moves. "The audit suggests X is slow" is not a
-   bottleneck; a stage timing is.
+   bottleneck; a stage timing is. Put both in the epic body, each on its
+   own line:
 
-Skip Stage 0 only for an epic with no performance claim at all. If you
-skip it, say so in the epic body and say why.
+   ```
+   Measured bottleneck: <phase, figure, where it was measured>
+   Reduced by: <how this work makes that cost smaller>
+   ```
+
+   `bin/agent-cli dispatch` refuses an epic without them. It checks that
+   the lines are there and that the first has a figure; whether the work
+   attacks that cost is yours to answer before Stage 1.
+
+Skip Stage 0 only for an epic with no performance claim at all. Its body
+then says `Measured bottleneck: none, <reason>`.
 
 ## Stage 1 - Design
 
