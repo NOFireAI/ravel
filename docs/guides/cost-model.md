@@ -245,23 +245,26 @@ the worker record every 60 seconds.
 | Ingest | `2 x M x G x S x P x 86,400 / F x p` | $5.18 | two PUTs per object measured; objects per day modeled |
 | Admission reconcile | `8,640 x M x G x P x (2p + (P - 1) x g)` | $5.18 | one cycle measured at P = 1 |
 | Worker record | `1,440 x P x (2p + (P - 1) x g)` | $0.43 | one cycle measured at P = 1 |
-| Maintenance, fixed part | `288 x ((1 + M x (3S + 2)) x p + (T + M x (3S + 10)) x g)` | $0.73 | one pass measured at M = 1, S = 4 |
-| Maintenance, listings of recent hours | `288 x (1 + M x (26 + 3 x S x L)) x p` for three recent hours, and up to `3 x M x G x S` LISTs more a pass | $4.80 to $5.83 | read from the code |
+| Maintenance, fixed part | `288 x ((1 + M x (3S + 2 x (3 - G))) x p + (T + M x (3S + 10)) x g)` | $0.73 | one pass measured at M = 1, S = 4 |
+| Maintenance, the shard of the query audit | `288 x M x (p + g)` | $0.05 | one pass measured at M = 1 |
+| Maintenance, listings of recent hours | `288 x (2 + M x (26 + 3 x S x L)) x p` for three recent hours, and `M x G x S` LISTs more a pass while the oldest of them is sealed | $4.84 to $5.18 | counted on an in-memory store |
 | Fold with nothing to fold | `288 x (3 x (p + (T + 4M) x g) + M x p)` | $0.22 | one tick measured at M = 1 |
 | Store probe and compatibility refresh | `4,320 x P x g` | $0.05 | read from the code |
 | Queries, before they read data | `Q x ((S + 1) x p + 2.375 x g)` | $0.78 | measured at S = 4 |
-| **Sum** | | **$17.38 to $18.41** | |
+| **Sum** | | **$17.47 to $17.81** | |
 
 How to read it:
 
 - **It is an upper estimate of these rows.** Each loop waits a little longer
   than its interval, so it runs up to about 5 percent less often. The listings
-  row predicts 2 to 8 percent more than the measured runs counted.
-- **Only M = 1, S = 4 and P = 1 were measured**, with logs and metrics. How a
-  background row grows with tenants, signals, shards and processes is read
-  from the code. No run has counted another shape. The maintenance and fold
-  rows are for one process, and what more processes add to them is not in the
-  table.
+  row predicts 3 to 10 percent more than the measured runs counted.
+- **On S3, only M = 1, G = 2, S = 4 and P = 1 were measured.** A test counts
+  the maintenance and fold rows on an in-memory store at four shapes: one and
+  two tenants, two and three signals, two to four shards, and a bucket with
+  two prefixes that the server does not serve. It counts admission reconcile
+  and the worker record at one and three processes. A tenant that sends one
+  signal was not counted. The maintenance and fold rows are for one process,
+  and what more processes add to them is not in the table.
 - **It is not a total.** Work that grows with the data is left out because no
   run on real S3 has measured it: compaction, folds of sealed hours, deletes,
   scrubbing and the bytes that queries read. Two parts of it, modeled from the
@@ -282,7 +285,9 @@ To scale it, change one input at a time:
   ([The size trigger](#the-size-trigger)).
 - **One more signal**, spans, makes G = 3 and L = 10. Ingest and admission
   reconcile go from $5.18 to $7.78 each, and the listings of recent hours from
-  $4.80 to $6.35 before their upper end.
+  $4.84 to $6.39 before their upper end. The fixed part of maintenance goes
+  down a little, because a pass lists twice for each signal a tenant does not
+  send.
 - **More tenants** multiply the rows that have M. T counts each prefix in the
   bucket, so a deleted tenant whose prefix remains still costs GETs.
 
