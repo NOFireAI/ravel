@@ -1127,11 +1127,9 @@ def spec_mem_floor(spec, tier):
 
 # Epics opened before this instant predate the rule and are not asked.
 BOTTLENECK_RULE_SINCE = "2027-01-03T00:00:00Z"
-# A number with a unit, so that an issue number, a date or a version is not
-# taken for a figure.
-MEASURED_FIGURE = re.compile(
-    r"(?<![#\w.])\d[\d,.]*\s*(?:%|(?:percent|ns|us|µs|ms|s|sec|seconds|min|minutes|h|hours|cores?|"
-    r"B|[KMGT]i?B|bytes|requests|GETs|PUTs|LISTs|objects|allocations|x|times)\b)")
+# A number followed by % or a word, whatever the unit. An issue number, a date
+# and a version have a character before them that rules them out.
+MEASURED_FIGURE = re.compile(r"(?<![#\w.,/-])\d[\d,.]*\s*(?:%|[^\W\d_])")
 
 
 def check_epic_bottleneck(epic):
@@ -1165,7 +1163,8 @@ def check_epic_bottleneck(epic):
     if problems:
         raise CliError(f"epic {epic} refused, nothing dispatched: its body has no line "
                        + " and no line ".join(problems)
-                       + '. An epic with no performance claim says "Measured bottleneck: none, <reason>"', 2)
+                       + '. The figure is a number with its unit after it, such as 47.7 s, 99 % or 1,842 GETs. '
+                         'An epic with no performance claim says "Measured bottleneck: none, <reason>"', 2)
 
 
 def cmd_dispatch(a):
