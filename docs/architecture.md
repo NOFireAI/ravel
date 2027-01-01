@@ -319,8 +319,10 @@ order:
    processes drop it on their next registry read. That write does not wait for
    the other tasks. A process that serves ingest and runs no maintenance loop does
    the same with its `sys/gateway/workers/` record, once step 3 and the wait for
-   the listeners are over. The final metadata flush and then the query-audit
-   drain follow the background tasks and do not wait for either write.
+   the listeners are over. The query-audit drain follows the background tasks.
+   The final metadata flush starts when the tasks are signalled and runs beside
+   them and the audit drain, so a slow flush takes no time from the audit drain.
+   Neither waits for the write of a drained stamp.
 5. With `--listen-health` set, it stops that listener.
 6. After the drain returns, `main` flushes the OTLP trace exporter and writes
    out the [diagnostic log queue](guides/observability.md#diagnostic-log-ravel_log_lines_dropped_total),
@@ -335,6 +337,8 @@ Each step has a bound:
 | Joins of the background tasks of step 4, inside the drain | Nine tenths of `--shutdown-timeout` after the drain started (22.5s at the default) |
 | Maintain drained stamp, inside the drain and after the fold, maintenance and scrub joins | A tenth of `--shutdown-timeout` (2.5s at the default), and not past the end of the drain |
 | Gateway drained stamp, inside the drain and after the ingest shard actors | The same |
+| Final metadata flush, inside the drain and beside the joins and the query-audit drain | No bound of its own. A flush that still runs when `--shutdown-timeout` ends is an overrun |
+| Query-audit drain, inside the drain and after the joins | `--audit-max-age` plus 5s (5.025s at the default age), and not past the end of the drain |
 | Stop of the `--listen-health` listener, when that flag is set | Up to 6s (a 5s shutdown deadline plus a 1s join margin) |
 | Trace exporter flush | Provider shutdown is hard-capped at 5s |
 | Write-out of the diagnostic log queue | Ends when the queue is empty, and at the latest at the later of two instants: `--shutdown-timeout` after the shutdown started, or the smaller of 1s and a twenty-fifth of `--shutdown-timeout` (1s at the default) after steps 1 to 5 ended |
