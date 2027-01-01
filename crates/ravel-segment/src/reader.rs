@@ -9,10 +9,7 @@ use std::collections::HashSet;
 use ravel_proto::segment::v1::{Footer, Section};
 use ravel_types::{Label, LabelSet, SeriesId};
 
-use crate::catalog_charge::{
-    CatalogCharge, PROVENANCE_COLUMN_BYTES_PER_SAMPLE, SAMPLE_PROVENANCE_BYTES, Uncharged,
-    provenance_bytes,
-};
+use crate::catalog_charge::{CatalogCharge, SAMPLE_PROVENANCE_BYTES, Uncharged};
 use crate::crc::page_crc;
 use crate::error::SegmentError;
 use crate::format::{
@@ -448,6 +445,14 @@ pub struct SampleProvenance {
 }
 
 impl SampleProvenance {
+    /// What a record holds before the columns fill it in.
+    const ZERO: Self = Self {
+        created_unix_ns: 0,
+        writer_epoch: 0,
+        writer_seq: 0,
+        in_page_index: 0,
+    };
+
     /// The key as the plain tuple the merge's comparison uses. Field order
     /// here IS the comparison order, so the tuple is a reordering-free
     /// projection.
@@ -1631,10 +1636,38 @@ struct SeriesMetaTailV4 {
     runs: Vec<RunEntry>,
     /// Optional per-sample dedup provenance columns (ADR-0092 decision 1),
     /// run-major and parallel to `runs`: empty when the SERIES_META carries no
-    /// provenance extension (the only shape any object in existence has), else
-    /// `run_total` long with a `None` per run that keeps its run-wide
-    /// provenance and a `Some(column)` per run that carries per-sample keys.
-    per_sample_provenance: Vec<Option<Vec<SampleProvenance>>>,
+    /// provenance extension or the decode skips it, else `run_total` long.
+    per_sample_provenance: Vec<RunProvenance>,
+}
+
+/// What a decode holds of one run's per-sample provenance.
+///
+/// A flagged run the decode did not keep has a state of its own: read as
+/// `RunWide` it would give its samples the run-wide dedup keys, which are
+/// wrong for a merged run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunProvenance {
+    /// The run is not flagged: its samples share the run-wide provenance.
+    RunWide,
+    /// The run is flagged and kept: one record per sample.
+    PerSample(Vec<SampleProvenance>),
+    /// The run is flagged, and its records were checked but not kept.
+    NotKept,
+}
+
+/// Moves the provenance of one series' runs into the form [`SeriesEntryV4`]
+/// carries: empty when `runs` is, else `None` per run without per-sample keys.
+/// A run whose records were not kept is an error, not a `None`.
+fn take_series_provenance(
+    runs: &mut [RunProvenance],
+) -> Result<Vec<Option<Vec<SampleProvenance>>>, SegmentError> {
+    runs.iter_mut()
+        .map(|run| match std::mem::replace(run, RunProvenance::NotKept) {
+            RunProvenance::RunWide => Ok(None),
+            RunProvenance::PerSample(records) => Ok(Some(records)),
+            RunProvenance::NotKept => Err(SegmentError::ProvenanceNotKept),
+        })
+        .collect()
 }
 
 /// SERIES_META blocks 3-16: `value_kind` and `run_count` (series-major, identical shape to v3's
@@ -1722,9 +1755,11 @@ pub fn max_run_total(limits: ReaderLimits) -> u64 {
     limits.max_section_uncompressed_bytes / RUN_LIVE_BYTES_DENSE.max(RUN_LIVE_BYTES_CHUNK)
 }
 
-/// Live bytes the reader charges per flagged provenance sample against
-/// `limits.max_section_uncompressed_bytes`: the four decoded i64 provenance
-/// columns plus one [`SampleProvenance`].
+/// Bytes per flagged provenance sample, kept or not, that
+/// [`check_provenance_live_budget`] holds against
+/// `limits.max_section_uncompressed_bytes`: four decoded i64 provenance columns
+/// plus one [`SampleProvenance`]. It decides which objects a reader accepts, so
+/// it is fixed, and above what a whole-section decode allocates.
 pub const PROVENANCE_LIVE_BYTES_PER_SAMPLE: u64 = 4 * 8 + SAMPLE_PROVENANCE_BYTES;
 
 /// The largest flagged provenance sample total one object's catalog may carry
@@ -1735,10 +1770,10 @@ pub fn max_provenance_samples(limits: ReaderLimits) -> u64 {
     limits.max_section_uncompressed_bytes / PROVENANCE_LIVE_BYTES_PER_SAMPLE
 }
 
-/// Rejects a flagged provenance sample total whose live decode, at
-/// [`PROVENANCE_LIVE_BYTES_PER_SAMPLE`] each, would exceed
+/// Rejects a flagged provenance sample total that, at
+/// [`PROVENANCE_LIVE_BYTES_PER_SAMPLE`] each, exceeds
 /// `limits.max_section_uncompressed_bytes`. Runs before any provenance column
-/// is allocated.
+/// is decoded, over every flagged sample whichever runs a decode keeps.
 pub(crate) fn check_provenance_live_budget(
     prov_sample_total: u64,
     limits: ReaderLimits,
@@ -1755,6 +1790,9 @@ pub(crate) fn check_provenance_live_budget(
     Ok(())
 }
 
+/// Parses SERIES_META from block 3 to its end. `keep_series` says, by series
+/// index, whose per-sample provenance the returned tail holds. Every other
+/// column is returned, and every block checked, for all series.
 #[allow(clippy::too_many_arguments)]
 fn parse_series_meta_tail_v4(
     meta_bytes: &[u8],
@@ -1763,6 +1801,7 @@ fn parse_series_meta_tail_v4(
     version: SegmentVersion,
     count: u32,
     run_total: u32,
+    keep_series: &dyn Fn(usize) -> bool,
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<SeriesMetaTailV4, SegmentError> {
@@ -1952,7 +1991,19 @@ fn parse_series_meta_tail_v4(
     let per_sample_provenance = if *pos >= meta_bytes.len() {
         Vec::new()
     } else if charge.decodes_provenance() {
-        parse_provenance_extension(meta_bytes, pos, footer, &sample_count, limits, charge)?
+        let keep_runs = run_count
+            .iter()
+            .enumerate()
+            .flat_map(|(series, &runs)| std::iter::repeat_n(keep_series(series), runs as usize));
+        parse_provenance_extension(
+            meta_bytes,
+            pos,
+            footer,
+            &sample_count,
+            keep_runs,
+            limits,
+            charge,
+        )?
     } else {
         skip_provenance_extension(meta_bytes, pos, sample_count.iter().map(|&n| u64::from(n)))?;
         Vec::new()
@@ -2010,21 +2061,31 @@ fn parse_series_meta_tail_v4(
     })
 }
 
-/// Decodes one `encode_i64` column block: a `block_len`-prefixed body whose
-/// first byte is the [`ravel_codec::encoding::Enc`] tag and whose remainder is
-/// the codec payload for exactly `count` values. Every codec/tag/length
-/// violation is a typed `ProvenanceColumnCodec`, never a panic.
-pub(crate) fn take_encoded_i64_block(
-    bytes: &[u8],
+/// Takes one `encode_i64` column block: a `block_len`-prefixed body whose first
+/// byte is the [`ravel_codec::encoding::Enc`] tag. Returns the tag and the codec
+/// payload after it.
+fn take_i64_payload<'a>(
+    bytes: &'a [u8],
     pos: &mut usize,
-    count: usize,
-) -> Result<Vec<i64>, SegmentError> {
+) -> Result<(ravel_codec::encoding::Enc, &'a [u8]), SegmentError> {
     let block = take_block(bytes, pos)?;
     let (&enc_byte, payload) = block
         .split_first()
         .ok_or_else(|| SegmentError::ProvenanceColumnCodec("empty column block".into()))?;
     let enc = ravel_codec::encoding::Enc::from_u8(enc_byte)
         .map_err(|e| SegmentError::ProvenanceColumnCodec(e.to_string()))?;
+    Ok((enc, payload))
+}
+
+/// Decodes one `encode_i64` column block of exactly `count` values into an
+/// array. Every codec/tag/length violation is a typed `ProvenanceColumnCodec`,
+/// never a panic.
+pub(crate) fn take_encoded_i64_block(
+    bytes: &[u8],
+    pos: &mut usize,
+    count: usize,
+) -> Result<Vec<i64>, SegmentError> {
+    let (enc, payload) = take_i64_payload(bytes, pos)?;
     #[cfg(test)]
     decode_counter::record_i64_block();
     ravel_codec::encoding::decode_i64(enc, payload, count)
@@ -2036,34 +2097,55 @@ pub(crate) fn take_encoded_i64_block(
 /// four sample-major `encode_i64` columns (`created_unix_ns` delta from
 /// `footer.base_created_unix_ns`, `writer_epoch`, `writer_seq`, in-page index)
 /// over the samples of the flagged runs, in run order. Returns a `run_total`-
-/// long vector parallel to the tail's `runs`: `None` for a run that keeps its
-/// run-wide provenance, `Some(column)` with one [`SampleProvenance`] per sample
-/// for a flagged run. Every violation is a typed error, never a panic or a
-/// silently wrong key.
+/// long vector parallel to the tail's `runs`.
+///
+/// `keep` says, run by run, whether to keep a flagged run's records; runs past
+/// its end are not kept. Only kept runs are allocated, and only their records
+/// are admitted to `charge`. Every value of every flagged run is read and
+/// checked either way, so which objects decode, and the error one that does not
+/// gives, do not depend on `keep`, except that a smaller admission is refused
+/// less often.
+///
+/// Errors come in this order: the presence column's, the live budget's, a
+/// refused admission, the codec errors of blocks 18 to 21 in block order, then
+/// the first sample with an out-of-range value, where `created_unix_ns` comes
+/// before the in-page index of the same sample. The two range checks are
+/// therefore held back until all four columns are read.
 fn parse_provenance_extension(
     meta_bytes: &[u8],
     pos: &mut usize,
     footer: &Footer,
     sample_count: &[u32],
+    mut keep: impl Iterator<Item = bool>,
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
-) -> Result<Vec<Option<Vec<SampleProvenance>>>, SegmentError> {
+) -> Result<Vec<RunProvenance>, SegmentError> {
     let run_total = sample_count.len();
     let presence = take_encoded_i64_block(meta_bytes, pos, run_total)?;
 
-    // Which runs carry a column, and how many sample entries the four columns
-    // hold in total. A run flagged present contributes its `sample_count`
+    // How many sample entries the four columns hold, and how many of them
+    // belong to kept runs. A flagged run contributes its `sample_count`
     // entries; a run not flagged contributes none.
+    let mut runs = Vec::with_capacity(run_total);
     let mut prov_sample_total: u64 = 0;
+    let mut kept_samples: u64 = 0;
     let mut any_present = false;
     for (&flag, &sc) in presence.iter().zip(sample_count) {
+        let kept = keep.next().unwrap_or(false);
         match flag {
-            0 => {}
+            0 => runs.push(RunProvenance::RunWide),
             1 => {
                 any_present = true;
                 prov_sample_total = prov_sample_total
                     .checked_add(u64::from(sc))
                     .ok_or(SegmentError::FieldOverflow)?;
+                if kept {
+                    // At most `prov_sample_total`, so it cannot overflow.
+                    kept_samples += u64::from(sc);
+                    runs.push(RunProvenance::PerSample(Vec::new()));
+                } else {
+                    runs.push(RunProvenance::NotKept);
+                }
             }
             other => {
                 return Err(SegmentError::InvalidProvenancePresence(
@@ -2077,53 +2159,145 @@ fn parse_provenance_extension(
     if !any_present {
         return Err(SegmentError::EmptyProvenanceExtension);
     }
+    drop(presence);
 
     check_provenance_live_budget(prov_sample_total, limits)?;
-    let prov_total = to_usize(prov_sample_total)?;
+    let samples = to_usize(prov_sample_total)?;
 
-    // Both halves of the live decode are admitted before either is
-    // allocated. The columns are freed (and released) before this returns;
-    // the structs stay admitted with the tail that holds them.
-    let column_bytes = prov_sample_total.saturating_mul(PROVENANCE_COLUMN_BYTES_PER_SAMPLE);
-    let struct_bytes = prov_sample_total.saturating_mul(SAMPLE_PROVENANCE_BYTES);
-    if !charge.admit(column_bytes) || !charge.admit(struct_bytes) {
+    let kept_bytes = kept_samples.saturating_mul(SAMPLE_PROVENANCE_BYTES);
+    if kept_bytes > 0 && !charge.admit(kept_bytes) {
         return Err(SegmentError::CatalogChargeRefused);
     }
 
-    let created_delta = take_encoded_i64_block(meta_bytes, pos, prov_total)?;
-    let epoch = take_encoded_i64_block(meta_bytes, pos, prov_total)?;
-    let seq = take_encoded_i64_block(meta_bytes, pos, prov_total)?;
-    let in_page_index = take_encoded_i64_block(meta_bytes, pos, prov_total)?;
-
-    let mut out: Vec<Option<Vec<SampleProvenance>>> = Vec::with_capacity(run_total);
-    let mut cursor = 0usize;
-    for (&flag, &sc) in presence.iter().zip(sample_count) {
-        if flag == 0 {
-            out.push(None);
-            continue;
+    let mut columns = ProvenanceColumns {
+        meta_bytes,
+        samples,
+        sample_count,
+        runs,
+    };
+    let base = footer.base_created_unix_ns;
+    let bad_created = columns.read(
+        pos,
+        |delta| base.checked_add(delta).is_some(),
+        |record, delta| record.created_unix_ns = base.wrapping_add(delta),
+    )?;
+    columns.read(pos, |_| true, |record, v| record.writer_epoch = v as u64)?;
+    columns.read(pos, |_| true, |record, v| record.writer_seq = v as u64)?;
+    let bad_index = columns.read(
+        pos,
+        |v| u32::try_from(v).is_ok(),
+        |record, v| record.in_page_index = v as u32,
+    )?;
+    match (bad_created, bad_index) {
+        (Some(created), index) if index.is_none_or(|index| created <= index) => {
+            Err(SegmentError::ProvenanceBoundsOverflow)
         }
-        let n = sc as usize;
-        let mut column = Vec::with_capacity(n.min(cap_prov(prov_total)));
-        for _ in 0..n {
-            let created = i64::try_from(
-                i128::from(footer.base_created_unix_ns) + i128::from(created_delta[cursor]),
-            )
-            .map_err(|_| SegmentError::ProvenanceBoundsOverflow)?;
-            let ipi =
-                u32::try_from(in_page_index[cursor]).map_err(|_| SegmentError::FieldOverflow)?;
-            column.push(SampleProvenance {
-                created_unix_ns: created,
-                writer_epoch: epoch[cursor] as u64,
-                writer_seq: seq[cursor] as u64,
-                in_page_index: ipi,
-            });
-            cursor += 1;
-        }
-        out.push(Some(column));
+        (_, Some(_)) => Err(SegmentError::FieldOverflow),
+        _ => Ok(columns.runs),
     }
-    drop((created_delta, epoch, seq, in_page_index));
-    charge.release(column_bytes);
-    Ok(out)
+}
+
+/// The four sample-major provenance columns while [`parse_provenance_extension`]
+/// reads them, one [`read`](Self::read) each.
+struct ProvenanceColumns<'a> {
+    meta_bytes: &'a [u8],
+    /// Values in each column: the samples of every flagged run.
+    samples: usize,
+    sample_count: &'a [u32],
+    runs: Vec<RunProvenance>,
+}
+
+impl ProvenanceColumns<'_> {
+    /// Streams the next column block: `valid` checks every value, and `store`
+    /// puts each value of a kept run into that run's record of the same sample.
+    /// Returns the position, over the samples of all flagged runs, of the first
+    /// value `valid` rejects; what was stored is usable only when no column
+    /// rejected one. `store` is called for a rejected value too.
+    ///
+    /// The first column allocates a kept run's records when it reaches the run,
+    /// at their exact count.
+    fn read(
+        &mut self,
+        pos: &mut usize,
+        valid: impl Fn(i64) -> bool,
+        store: impl Fn(&mut SampleProvenance, i64),
+    ) -> Result<Option<usize>, SegmentError> {
+        use ravel_codec::encoding::I64Chunk;
+
+        let (enc, payload) = take_i64_payload(self.meta_bytes, pos)?;
+        #[cfg(test)]
+        decode_counter::record_i64_block();
+
+        let mut flagged = self
+            .runs
+            .iter_mut()
+            .zip(self.sample_count)
+            .filter(|(run, _)| !matches!(run, RunProvenance::RunWide));
+        // Of the run the next value belongs to: how many of its values are
+        // still to come, and, when it is kept, the records they go to.
+        let mut left = 0usize;
+        let mut records: &mut [SampleProvenance] = &mut [];
+        let mut at = 0usize;
+        let mut first_bad = None;
+        ravel_codec::encoding::stream_i64(enc, payload, self.samples, |chunk| {
+            let len = match chunk {
+                I64Chunk::Repeat { value, count } => {
+                    if first_bad.is_none() && !valid(value) {
+                        first_bad = Some(at);
+                    }
+                    count
+                }
+                I64Chunk::Values(values) => {
+                    // Without an early exit, so the check can be vectorized.
+                    let any_bad = values.iter().fold(false, |bad, &v| bad | !valid(v));
+                    if first_bad.is_none() && any_bad {
+                        first_bad = values.iter().position(|&v| !valid(v)).map(|i| at + i);
+                    }
+                    values.len()
+                }
+            };
+            at += len;
+            let mut done = 0usize;
+            while done < len {
+                if left == 0 {
+                    // The chunks hold `samples` values, the sum of the flagged
+                    // runs' counts, so the runs do not end before the values.
+                    let Some((run, &count)) = flagged.next() else {
+                        break;
+                    };
+                    left = count as usize;
+                    records = match run {
+                        RunProvenance::PerSample(records) => {
+                            if records.is_empty() {
+                                *records = vec![SampleProvenance::ZERO; left];
+                            }
+                            records
+                        }
+                        RunProvenance::RunWide | RunProvenance::NotKept => &mut [],
+                    };
+                    continue;
+                }
+                let take = left.min(len - done);
+                if !records.is_empty() {
+                    let (now, rest) = std::mem::take(&mut records).split_at_mut(take);
+                    records = rest;
+                    match chunk {
+                        I64Chunk::Repeat { value, .. } => {
+                            now.iter_mut().for_each(|record| store(record, value));
+                        }
+                        I64Chunk::Values(values) => now
+                            .iter_mut()
+                            .zip(&values[done..])
+                            .for_each(|(record, &v)| store(record, v)),
+                    }
+                }
+                left -= take;
+                done += take;
+            }
+        })
+        .map_err(|e| SegmentError::ProvenanceColumnCodec(e.to_string()))?;
+        Ok(first_bad)
+    }
 }
 
 /// Steps `pos` over the per-sample provenance extension without decoding its
@@ -2172,13 +2346,6 @@ pub(crate) fn skip_provenance_extension(
             .map_err(|e| SegmentError::ProvenanceColumnCodec(e.to_string()))?;
     }
     Ok(())
-}
-
-/// Defensive pre-allocation cap for one run's provenance column, mirroring the
-/// codec crate's `cap`: trust the count for the common case but never reserve
-/// an unbounded amount from a single field.
-fn cap_prov(total: usize) -> usize {
-    total.min(1 << 16)
 }
 
 /// The token for a caller-supplied trailer version, or
@@ -2336,10 +2503,17 @@ pub(crate) fn decode_catalog_v4_from_decoded(
     let value_ord =
         parse_value_ord_block_all_v2(meta_bytes, &mut pos, meta_count, &schema_ref, &schemas)?;
     let mut tail = parse_series_meta_tail_v4(
-        meta_bytes, &mut pos, footer, version, meta_count, run_total, limits, charge,
+        meta_bytes,
+        &mut pos,
+        footer,
+        version,
+        meta_count,
+        run_total,
+        &|_| true,
+        limits,
+        charge,
     )?;
     check_value_kind_pages_v4(footer, &tail.value_kind, &tail.run_count, &tail.runs)?;
-    let tail_provenance = provenance_bytes(&tail.per_sample_provenance);
 
     let mut resolver = DictResolver::new(dict_bytes, dict_index);
     let mut entries = Vec::with_capacity(series_ids.len());
@@ -2363,15 +2537,10 @@ pub(crate) fn decode_catalog_v4_from_decoded(
 
         let run_count = tail.run_count[i] as usize;
         let runs: Vec<RunEntry> = tail.runs[roff..roff + run_count].to_vec();
-        let per_sample_provenance: Vec<Option<Vec<SampleProvenance>>> =
-            if tail.per_sample_provenance.is_empty() {
-                Vec::new()
-            } else {
-                tail.per_sample_provenance[roff..roff + run_count]
-                    .iter_mut()
-                    .map(std::mem::take)
-                    .collect()
-            };
+        let per_sample_provenance = match tail.per_sample_provenance.as_mut_slice() {
+            [] => Vec::new(),
+            provenance => take_series_provenance(&mut provenance[roff..roff + run_count])?,
+        };
         roff += run_count;
 
         let mut sample_count: u32 = 0;
@@ -2401,31 +2570,7 @@ pub(crate) fn decode_catalog_v4_from_decoded(
             per_sample_provenance,
         });
     }
-    hand_over_provenance(&entries, tail, tail_provenance, charge)?;
     Ok(entries)
-}
-
-/// Moves the provenance a decode returns from the tail's admission to its
-/// own: admits what `entries` hold, then frees the tail and releases the
-/// `tail_provenance` bytes [`parse_provenance_extension`] admitted for it.
-/// The entries' provenance was moved out of the tail, so the two admissions
-/// overlap only until the tail is dropped here.
-fn hand_over_provenance(
-    entries: &[SeriesEntryV4],
-    tail: SeriesMetaTailV4,
-    tail_provenance: u64,
-    charge: &mut dyn CatalogCharge,
-) -> Result<(), SegmentError> {
-    let kept = entries
-        .iter()
-        .map(|e| provenance_bytes(&e.per_sample_provenance))
-        .fold(0, u64::saturating_add);
-    if !charge.admit(kept) {
-        return Err(SegmentError::CatalogChargeRefused);
-    }
-    drop(tail);
-    charge.release(tail_provenance);
-    Ok(())
 }
 
 /// Decodes only the series whose labels satisfy every `(name, value)`
@@ -2436,7 +2581,9 @@ fn hand_over_provenance(
 /// tail regardless of match, and `roff` (the flat run cursor) still
 /// advances for every series regardless of match, since
 /// `parse_series_meta_tail_v4` already parsed every series' runs
-/// up front.
+/// up front. Which series match is decided before that parse, so it builds
+/// per-sample provenance for the matching ones only; it still checks every
+/// series' columns.
 pub fn decode_catalog_matching_v4(
     footer: &Footer,
     version: u16,
@@ -2459,9 +2606,8 @@ pub fn decode_catalog_matching_v4(
 }
 
 /// [`decode_catalog_matching_v4`] with the per-sample provenance it
-/// materializes admitted to `charge` before it is allocated (see
-/// [`CatalogCharge`]). Only the matched series' provenance stays admitted
-/// once it returns.
+/// materializes, that of the matched series, admitted to `charge` before it is
+/// allocated (see [`CatalogCharge`]). It stays admitted once this returns.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_matching_v4_charged(
     footer: &Footer,
@@ -2542,6 +2688,24 @@ pub fn decode_catalog_matching_v4_charged(
         &schemas,
         &schema_plausible,
     )?;
+    // Per series, its value ordinals when it matches.
+    let matched: Vec<Option<&[u64]>> = value_ord
+        .iter()
+        .zip(&schema_ref)
+        .map(|(vals, &sref)| {
+            let vals = vals.as_deref()?;
+            let name_ords = &schemas[sref as usize].name_ords;
+            matcher_ords
+                .iter()
+                .all(|(name_ord, wanted_val_ord)| {
+                    name_ords
+                        .iter()
+                        .position(|n| n == name_ord)
+                        .is_some_and(|j| vals[j] == *wanted_val_ord)
+                })
+                .then_some(vals)
+        })
+        .collect();
     let mut tail = parse_series_meta_tail_v4(
         &meta_bytes,
         &mut pos,
@@ -2549,40 +2713,27 @@ pub fn decode_catalog_matching_v4_charged(
         version,
         meta_count,
         run_total,
+        &|series| matched[series].is_some(),
         limits,
         charge,
     )?;
     check_value_kind_pages_v4(footer, &tail.value_kind, &tail.run_count, &tail.runs)?;
-    let tail_provenance = provenance_bytes(&tail.per_sample_provenance);
 
     let mut resolver = DictResolver::new(&dict_bytes, &dict_index);
     let mut entries = Vec::new();
     let mut roff = 0usize;
     for i in 0..series_ids.len() {
-        let run_count = tail.run_count[i] as usize;
-        let run_slice = &tail.runs[roff..roff + run_count];
-        let prov_slice: &mut [Option<Vec<SampleProvenance>>] =
-            if tail.per_sample_provenance.is_empty() {
-                &mut []
-            } else {
-                &mut tail.per_sample_provenance[roff..roff + run_count]
-            };
-        roff += run_count;
-
-        let Some(vals) = &value_ord[i] else {
+        let run_range = roff..roff + tail.run_count[i] as usize;
+        roff = run_range.end;
+        let Some(vals) = matched[i] else {
             continue;
         };
+        let run_slice = &tail.runs[run_range.clone()];
+        let per_sample_provenance = match tail.per_sample_provenance.as_mut_slice() {
+            [] => Vec::new(),
+            provenance => take_series_provenance(&mut provenance[run_range])?,
+        };
         let schema = &schemas[schema_ref[i] as usize];
-        let is_match = matcher_ords.iter().all(|(name_ord, wanted_val_ord)| {
-            schema
-                .name_ords
-                .iter()
-                .position(|n| n == name_ord)
-                .is_some_and(|j| vals[j] == *wanted_val_ord)
-        });
-        if !is_match {
-            continue;
-        }
         let mut label_pairs = Vec::with_capacity(schema.name_ords.len());
         for (&name_ord, &val_ord) in schema.name_ords.iter().zip(vals) {
             let name = resolver.get(name_ord)?;
@@ -2618,10 +2769,9 @@ pub fn decode_catalog_matching_v4_charged(
                 hist_page: (0, 0),
             },
             runs: run_slice.to_vec(),
-            per_sample_provenance: prov_slice.iter_mut().map(std::mem::take).collect(),
+            per_sample_provenance,
         });
     }
-    hand_over_provenance(&entries, tail, tail_provenance, charge)?;
     Ok(entries)
 }
 
