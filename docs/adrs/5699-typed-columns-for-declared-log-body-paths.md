@@ -923,8 +923,12 @@ were equal to the generator's counts.
 | Wire bytes, column over regex, default fetch policy | 1.02 to 1.15 | 1.087 | result comment 8284839345 on #5699, measured 2027-01-01 |
 | Wire bytes, column over regex, `byte-minimal` | at most 0.35 | 1.079 to 1.081 (miss) | result comment 8284839345 on #5699, measured 2027-01-01 |
 | Server CPU, regex over column, default fetch policy | 2 to 25 | 1.90, 2.81, 3.12, 4.51 (the first is a miss) | result comment 8284839345 on #5699, measured 2027-01-01 |
-| Server CPU, fallback over regex, string equality | 1.2 to 2.5 | 1.73 | result comment 8284839345 on #5699, measured 2027-01-01 |
-| Wall time, regex over column, default fetch policy | 1.0 to 3.0 | 0.98 to 1.05 (no gain) | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Data GETs per object, column, `byte-minimal` | 2 to 6 | 2.89, 2.00, 1.98, 1.98 (the last two are misses) | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Server CPU, fallback over regex, default fetch policy | 1.2 to 2.5 for the first statement, none for the others | 1.73, 1.59, 1.36, 0.93 | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Wall time, regex over column, default fetch policy | 1.0 to 3.0 | 1.00, 0.98, 1.00, 1.05 (the second is a miss; no gain) | result comment 8284839345 on #5699, measured 2027-01-01 |
+
+Where a row has four results, they are in statement order: `user.id` equals a
+value, `status` equals a value, `ok` is true, and a count per `status`.
 
 **Why no bytes are saved.** The objects averaged 1.3 to 1.5 MB. The default
 policy reads an object whole up to 18,900,000 bytes. `byte-minimal` merges two
