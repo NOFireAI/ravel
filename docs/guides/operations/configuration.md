@@ -2571,16 +2571,21 @@ column name. The `logs` table then has a column of that name and type, in SQL,
 ES|QL, Flight SQL and the MCP tools, and a query reads the field without a
 regular expression over the body.
 
-There are two steps:
+There are four steps:
 
-1. Declare the path, with the command below. A query can name the column
+1. [Choose the paths](#choosing-body-paths-to-declare) with `ravel-cli body-path
+   suggest`, if you do not know them.
+2. Declare each path, with the command below. A query can name the column
    within about 60 seconds.
-2. Activate `rlog` at version 6
+3. Activate `rlog` at version 6
    ([rolling a format bump](maintenance.md#rolling-a-format-bump)). The ingest
    log flush then copies the field into a typed column of each log object it
    writes, which makes the query cheaper. Until then nothing is extracted, and
    a query reads the field from the body text. Read what the activation means for
    a rollback first: an earlier release cannot read an RLOG 6 object.
+4. Measure: run a query that names the column and read its three
+   `bodyPathFallback` figures (see "See that cost" below). They show how much the
+   query still read from body text.
 
 ```sh
 ravel-cli body-path declare --tenant <tenant> --key user --key id \
@@ -2602,7 +2607,8 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
 - **Do not use the name `message` or `@timestamp` if you query with ES|QL.** The
   command accepts both, and SQL has the column. In ES|QL, `message` is always the
   whole log body and `@timestamp` the record's time. For a body key `message`,
-  choose another name, such as `body_message`.
+  choose another name, such as `body_message`. `declare` prints a note when it
+  stores one of the two.
 - **The command cannot see attribute columns declared with server flags.** When
   a `--typed-attr-column` or `--typed-attr-column-tenant` flag declares an
   attribute under the name of a body path, the body path has the name and the
@@ -2709,6 +2715,96 @@ other step:
   `invalid_argument` ("malformed flight ticket") when an earlier replica redeems
   the ticket of an upgraded one, whether or not it reads `logs`. Run it again when
   every replica is upgraded.
+
+#### Choosing body paths to declare
+
+`ravel-cli body-path suggest` reads a sample of the tenant's stored logs and
+prints the JSON paths that the most records have. It writes nothing to the
+bucket.
+
+```sh
+ravel-cli body-path suggest --tenant <tenant>
+```
+
+```text
+sampled: 8 record(s) from 2 of 2 log object(s) in the window
+read: 1416 byte(s) in 2 request(s) from those objects, without the catalog and config reads
+no limit stopped the sample
+records whose body is a JSON object: 6
+distinct paths: 5
+  ["user","id"] records=5 share=62.5% str=1 i64=3 bool=0 other=1 type=i64 null=2
+  ["level"] records=4 share=50.0% str=4 i64=0 bool=0 other=0 type=str null=0
+```
+
+These are some of the lines. When a path can be declared, the output ends with a
+`declare` command for the first such path. The command has `--readers-rolled-out`,
+so run it only when every process that reads the bucket runs a release that reads
+tenant config record version 5.
+
+There is no `declare` command when the tenant already declares 64 paths, when its
+stored list is not valid (`ravel-cli body-path list` says why), or when no path of
+the sample can be declared: each is declared already, is refused, or has no value
+of a type that can be declared.
+
+- **The output shows key names from the log bodies, and a key name can be
+  personal data**, for example in a body that maps user names to counts. Treat
+  the output as you treat the logs. It shows no value.
+- `records` is how many sampled records have a value at the path, and `share` is
+  that number over all sampled records, with the ones whose body is not JSON. A
+  path whose value is an object is not in the list, its members are. The elements
+  of an array are not read.
+- `str`, `i64` and `bool` count the values a column of that type holds. `other`
+  counts the ones no column holds: a number with a fraction or an exponent or
+  outside the `i64` range, `null`, and an array. `1.0` is `other`.
+- `type` is the most frequent type that can be declared. `null` is how many of
+  the path's records read `NULL` in a column of that type.
+- A path that is declared already, or that `declare` refuses, is marked with the
+  name or the reason.
+- Control characters, characters without a width and characters that reorder text
+  are shown as `\u` escapes in paths and column names, here and in the output of
+  `declare`, `list` and `remove`. A quote or a backslash in a column name has a
+  backslash before it there, as in JSON.
+- The sample covers the 24 hours before the command runs. `--start` and `--end`
+  set another window, by event time. `--max-objects` (20) and `--max-records`
+  (10,000) limit it, and the output says when a limit left something out. The same
+  bucket, window and limits give the same sample.
+- **The objects are spread over time**, not over their number: old hours are
+  compacted into few objects, and the last hour has one for each flush and shard.
+  An object counts at the time of its last record, or at the end of the window when
+  that is earlier. The command takes the nearest objects to evenly spaced instants
+  between the first and the last of those times. It splits `--max-records` evenly
+  over them, and what a small object has no records for goes to larger ones. So
+  `share` gives a record of a small object more weight than one of a large object.
+- **What the limits do not bound.** `--max-objects` bounds how many log objects are
+  read, not their size, and a compacted object can be hundreds of MB.
+  `--max-records` bounds the bodies that are scanned, not the bytes that are read:
+  the command reads a small object whole, and from a large one at least the body
+  column of every block that the window overlaps, before it takes the first
+  record. Only a `--max-records` below the number of objects to read makes it read
+  fewer of them. To read less, lower `--max-objects` or set a shorter window. The `read:`
+  line has the bytes and the requests that the log objects took. A request that the
+  client sent again counts once, and the reads of the catalog and of the tenant's
+  config record are not in it.
+- When a compaction or retention removes an object after the command listed it, the
+  command fails and says so. Run it again.
+- The objects are the ones a query over the window reads, so a log that a
+  compaction replaced, that retention expired or that a pending erasure covers
+  does not count.
+- At most 10,000 distinct paths are held (and 16 MiB of key names). When a sample
+  has more, the output says so. Some paths first seen after that are left out: a
+  short one can still fit when a long one does not. The counts of the paths that
+  are held stay complete.
+- `--top` (20) sets how many paths are printed, and `--json` prints one JSON
+  document. There, `declare_command_requires` says what has to be true before
+  `declare_command` is run.
+- Give `--shards` and `--max-ingest-lag` the values of the deployment, as for
+  `export`. Like `export`, the command does not look at the tenant's lifecycle
+  state and needs no KMS flag: the store decrypts what the credential can read.
+
+A high share is not enough to declare a path. Declare the ones your queries
+filter, group or sort by, because each declared path stores its value again.
+
+#### Changes to a declaration
 
 `declare` and `remove` swap the record with a compare-and-set against the
 version they read. A refused declaration, or a record another command changed in

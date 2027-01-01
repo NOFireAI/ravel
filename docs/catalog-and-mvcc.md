@@ -737,8 +737,10 @@ that landed in between. `TenantConfig::write_if_unchanged` closes that window
 for a read-modify-write caller: it takes the version the caller read (or
 `None` for a record the caller found absent) and refuses with `CasConflict`,
 writing nothing, when the record now carries another version, was deleted,
-or was created since. The `ravel-cli clustering-key`, `bloom-scope` and
-`body-path` commands write through it. A tenant with no `config` record runs entirely on the
+or was created since. `ravel-cli clustering-key set` and `clear`, `bloom-scope
+set`, and `body-path declare` and `remove` write through it; `clustering-key
+show`, `bloom-scope show`, `body-path list` and `body-path suggest` only read the
+record. A tenant with no `config` record runs entirely on the
 deployment defaults (`read_config` returns `Ok(None)`). This record is durable
 control state only; the bounded-staleness refresh loop that reads it on a
 horizon and re-invokes the admission controller's `set_tenant_limits` is a

@@ -8,6 +8,7 @@
 pub mod agents;
 pub mod backlog;
 pub mod body_path;
+pub mod body_path_suggest;
 pub mod catalog;
 pub mod cidx;
 pub mod cli_profiling;

@@ -1,6 +1,7 @@
 //! `ravel-cli body-path declare|list|remove` (ADR-5699, issue #5759): a
 //! tenant's declared log body paths, field 16 of its config record at
-//! `t/<tenant_hash>/config`.
+//! `t/<tenant_hash>/config`. `body-path suggest`, which samples the logs, is
+//! [`crate::body_path_suggest`].
 //!
 //! The rules and the record belong to `ravel-catalog`: `declare` goes through
 //! [`TenantConfig::set_body_paths`], `remove` through
@@ -27,8 +28,13 @@ use ravel_catalog::{
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_types::TenantId;
+use serde_json::Value;
 
 use crate::typed_attr_column::spelling;
+
+/// The names ES|QL reads as the log body and the record's time, whatever column
+/// has them (`crates/ravel-sql/src/esql/binder.rs`, `natives`).
+pub(crate) const ESQL_RESERVED_NAMES: [&str; 2] = ["message", "@timestamp"];
 
 /// The path of a `declare`: exactly one of the two forms.
 #[derive(Debug, Clone, clap::Args)]
@@ -88,7 +94,10 @@ pub async fn declare_to(
         None => (TenantConfig::new(TenantLifecycleState::Active), None),
     };
     let mut paths = config.body_paths()?;
-    let line = path_line(&declared.name, spelling(declared.ty), &declared.path)?;
+    let line = path_line(&declared.name, spelling(declared.ty), &declared.path);
+    let esql_name = ESQL_RESERVED_NAMES
+        .into_iter()
+        .find(|name| *name == declared.name);
     paths.push(declared);
     config.set_body_paths(paths, write).map_err(|err| match err {
         BodyPathError::WriterCannotEmit => anyhow::anyhow!(
@@ -111,6 +120,14 @@ pub async fn declare_to(
         }
     }
     writeln!(out, "declared body path:\n{line}")?;
+    if let Some(name) = esql_name {
+        writeln!(
+            out,
+            "note: ES|QL cannot read this column: there `message` is the log body and \
+             `@timestamp` the record's time. SQL reads it. To use it in ES|QL, remove \
+             {name:?} and declare the path under another name"
+        )?;
+    }
     writeln!(
         out,
         "note: the record is now format version {TENANT_CONFIG_BODY_PATH_WRITER_VERSION}. A \
@@ -150,7 +167,7 @@ pub async fn list_to(
             Ok(ty) => spelling(ty).to_string(),
             Err(got) => format!("<invalid type {got}>"),
         };
-        writeln!(out, "{}", path_line(name, &ty, path)?)?;
+        writeln!(out, "{}", path_line(name, &ty, path))?;
     }
     if let Err(err) = config.body_paths() {
         anyhow::bail!(
@@ -188,15 +205,52 @@ pub async fn remove_to(
         .await?;
     writeln!(
         out,
-        "removed body path column {name} from tenant {tenant}'s config record"
+        "removed body path column {} from tenant {tenant}'s config record",
+        shown(name)
     )?;
     Ok(())
 }
 
 /// One declaration as `list` and `declare` print it: the SQL name, the type and
 /// the path in the form `--path-json` takes.
-fn path_line(name: &str, ty: &str, path: &[String]) -> anyhow::Result<String> {
-    Ok(format!("  {name}:{ty} {}", serde_json::to_string(path)?))
+fn path_line(name: &str, ty: &str, path: &[String]) -> String {
+    format!("  {}:{ty} {}", shown(name), path_json(path))
+}
+
+/// `path` as `--path-json` takes it, on one line.
+pub(crate) fn path_json(path: &[String]) -> String {
+    escape_hidden(&Value::from(path).to_string())
+}
+
+/// A column name, or a line with one in it, as text output shows it: as in a JSON
+/// string, without the quotes around it. A name of plain characters is unchanged.
+pub(crate) fn shown(name: &str) -> String {
+    let json = escape_hidden(&Value::from(name).to_string());
+    json[1..json.len() - 1].to_string()
+}
+
+/// The same JSON, with each character that moves the cursor of a terminal, has no
+/// width or reorders text as a `\u` escape. In JSON that serde_json wrote, such a
+/// character is inside a string, except the line breaks of the pretty form.
+pub(crate) fn escape_hidden(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        let hidden = c.is_control() && c != '\n'
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            );
+        if hidden {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn when_it_applies(out: &mut dyn Write) -> anyhow::Result<()> {

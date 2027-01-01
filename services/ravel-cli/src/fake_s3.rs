@@ -7,9 +7,11 @@
 //! what each PUT carried, each LIST asked for, which keys were read and
 //! deleted and which subresources were asked for, so a test can pin them.
 //!
-//! A second crate includes this file by `#[path]`:
-//! services/ravel-server/tests/format_window_refusal_binary.rs, so an edit
-//! here must keep that test compiling and passing too.
+//! A second crate includes this file by `#[path]`, in
+//! body_path_columns_e2e.rs, format_window_refusal_binary.rs,
+//! maintain_drained_stamp_binary.rs and shutdown_overrun_log_binary.rs of
+//! services/ravel-server/tests, so an edit here must keep those tests compiling
+//! and passing too.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

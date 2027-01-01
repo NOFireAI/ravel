@@ -548,7 +548,7 @@ enum Command {
         #[command(subcommand)]
         command: BloomScopeCommand,
     },
-    /// Declare, list or remove a tenant's log body paths (ADR-5699): fields
+    /// Suggest, declare, list or remove a tenant's log body paths (ADR-5699): fields
     /// inside a JSON log body, each with a type and a SQL column name, in field
     /// 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest
     /// log flush copies them into typed columns of the objects it writes once
@@ -1704,6 +1704,63 @@ enum BodyPathCommand {
         /// The SQL column name of the body path.
         #[arg(long)]
         name: String,
+    },
+    /// Read a bounded sample of the tenant's stored logs and print the JSON body
+    /// paths in the most records: for each path the records that have it, their
+    /// share of the sample and the types seen, then a `declare` command for the
+    /// first path that can be declared. Writes nothing to the bucket.
+    ///
+    /// The output shows key names of log bodies, which can be personal data. It
+    /// shows no value.
+    ///
+    /// The objects are the ones a query over the window reads, so a compacted
+    /// away or expired object and a record under a pending erasure do not count.
+    /// The sample is spread over the time that the objects of the window cover, and
+    /// is the same for the same bucket and flags. Give both `--start` and `--end`
+    /// to repeat a run.
+    ///
+    /// `--max-objects` bounds how many log objects are read and not their size,
+    /// and a compacted object can be hundreds of MB. `--max-records` bounds the
+    /// bodies that are scanned: a chosen object is read at least for every block
+    /// that the window overlaps, also when few of its records are sampled. The
+    /// output has the bytes and requests that the log objects took.
+    ///
+    /// At most 10,000 distinct paths (16 MiB of keys) are held. When a run
+    /// reaches that, some paths first seen later are left out and the output says
+    /// so; the counts of the paths it prints are complete.
+    Suggest {
+        /// The tenant whose logs to sample.
+        #[arg(long)]
+        tenant: String,
+        /// Inclusive start of the event-time window, RFC 3339. Unset, it is
+        /// 24 hours before `--end`.
+        #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
+        start: Option<i64>,
+        /// Exclusive end of the event-time window, RFC 3339. Unset, it is now.
+        #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
+        end: Option<i64>,
+        /// The most log objects to read: the nearest ones to evenly spaced
+        /// instants of the time that the objects of the window cover. It does not
+        /// bound their size.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
+        max_objects: u64,
+        /// The most records to sample, split evenly over the objects read. It
+        /// bounds the bodies that are scanned, not the bytes that are read.
+        #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..))]
+        max_records: u64,
+        /// The most paths to print.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
+        top: u64,
+        /// Print the report as one JSON document.
+        #[arg(long)]
+        json: bool,
+        /// Configured shard count, used to resolve the catalog, as for
+        /// `export`. Defaults to the server's default of 4.
+        #[arg(long, default_value_t = 4)]
+        shards: u32,
+        /// The deployment's `ravel-server --max-ingest-lag`, as for `export`.
+        #[arg(long, value_name = "DURATION", value_parser = ravel_cli::parse_max_ingest_lag_ns)]
+        max_ingest_lag: Option<i64>,
     },
 }
 
@@ -5304,9 +5361,43 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             .await
         }
         Command::BodyPath { command } => {
-            let store = store::build_store(&cli.store)?.control();
+            let stores = store::build_store(&cli.store)?;
+            let store = stores.control();
             let out = &mut std::io::stdout();
             match command {
+                BodyPathCommand::Suggest {
+                    tenant,
+                    start,
+                    end,
+                    max_objects,
+                    max_records,
+                    top,
+                    json,
+                    shards,
+                    max_ingest_lag,
+                } => {
+                    ravel_cli::body_path_suggest::suggest_to(
+                        stores.harness(),
+                        cli.store.selection(),
+                        &ravel_cli::body_path_suggest::SuggestOptions {
+                            tenant,
+                            start_ns: start,
+                            end_ns: end,
+                            max_objects,
+                            max_records,
+                            top,
+                            json,
+                            shards,
+                            max_ingest_lag_ns: max_ingest_lag,
+                        },
+                        &top_level_flags(&cli.store, &cli.tenancy, &|var| {
+                            std::env::var_os(var).is_some()
+                        }),
+                        now_ns()?,
+                        out,
+                    )
+                    .await
+                }
                 BodyPathCommand::Declare {
                     tenant,
                     path,
@@ -8551,6 +8642,7 @@ mod tests {
                 true,
             ),
             (&["ravel", "body-path", "list", "--tenant", "t"], false),
+            (&["ravel", "body-path", "suggest", "--tenant", "t"], false),
             (
                 &["ravel", "hold", "set", "--tenant", "t", "--scope", "t/x/"],
                 true,

@@ -403,6 +403,8 @@ out="${tmp}/workspace.out"
 check_eq "gates --dry-run: exit 0" "0" "${rc}"
 check_eq "gates --dry-run: workspace clippy" "1" \
   "$(count "${out}" '==> cargo clippy --locked --workspace --all-targets -- -D warnings')"
+check_eq "gates --dry-run: workspace tests require the ravel-cli they build" "1" \
+  "$(count "${out}" '==> env RAVEL_REQUIRE_CLI_BINARY=1 cargo nextest run --locked --workspace --cargo-profile ci')"
 check_eq "gates --dry-run: sql lane" "1" "$(count "${out}" "${sql_clippy}")"
 check_eq "gates --dry-run: flight-sql lane" "1" "$(count "${out}" "${flight_clippy}")"
 check_eq "gates --dry-run: esql lane" "1" "$(count "${out}" "${esql_clippy}")"

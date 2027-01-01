@@ -17,6 +17,11 @@ cli:agents list:--limit	100	count	clap
 cli:agents reconcile:--url	http://127.0.0.1:4318	text	clap
 cli:agents scaffold:--node	node	text	clap
 cli:agents scaffold:--scaffold-bin	sdk/typescript/packages/agents/bin/ravel-agents-scaffold.js	text	clap
+cli:body-path suggest:--max-ingest-lag	7200000000000	ns	ravel_catalog::CatalogConfig::default().max_ingest_lag_ns
+cli:body-path suggest:--max-objects	20	count	clap
+cli:body-path suggest:--max-records	10000	count	clap
+cli:body-path suggest:--shards	4	count	clap
+cli:body-path suggest:--top	20	count	clap
 cli:catalog fold:--batch-entries	250000	count	clap
 cli:catalog fold:--key-index-build-max-pairs	8000000	count	clap
 cli:catalog fold:--max-flush-lifetime	3600000000000	ns	ravel_catalog::CatalogConfig::default().max_flush_lifetime_ns

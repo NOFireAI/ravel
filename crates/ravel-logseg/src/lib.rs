@@ -63,7 +63,7 @@ pub use body_columns::BodyPathColumn;
 pub use body_match::{BodyMatch, BodyMatchError, BodyPattern};
 pub use body_path::{
     BodyJson, BodyPathScratch, BodyPathSet, BodyPathType, BodyPathValue, ExtractedBody,
-    MAX_BODY_JSON_DEPTH, body_path_value,
+    MAX_BODY_JSON_DEPTH, body_path_value, walk_body_paths,
 };
 pub use columnar::{
     AttrColumn, BodyPathSource, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor,

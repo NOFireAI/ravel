@@ -2606,8 +2606,8 @@ whatever group it is in, unless what it reads is control state or it is
 | `maintenance` | the `maintain` commands that write (`compact-bucket`, `compact-tenant`, `sweep` and `migrate`), `commit reconstruct`, `parquet sweep` and `parquet repair` |
 | `compaction` | the bucket compactions of `maintain compact-bucket` and `maintain compact-tenant` |
 | `ingest` | `load` |
-| `harness` | `segment inspect`, `rlog inspect`, `rlog footprint`, `rspan inspect`, the `commit decode` commands, the `inspect` commands, `catalog inspect`, `catalog list`, `catalog verify`, `parquet ls`, `erase verify`, `export`, `store inventory`, and `maintain status`, `backlog`, `copy-census`, `audit-versions` and `verify-custody` |
-| `control` | `compat`, `hold`, `erase submit`, `erase status`, `gc-config`, `provision`, `tenancy`, `tenant token`, `tenant parquet-grant`, `ipcrypt`, `idem`, `typed-attr-column`, `body-path`, `clustering-key`, `bloom-scope`, `store qualify`, `store verify-protection`, and the reads of `agents` |
+| `harness` | `segment inspect`, `rlog inspect`, `rlog footprint`, `rspan inspect`, the `commit decode` commands, the `inspect` commands, `catalog inspect`, `catalog list`, `catalog verify`, `body-path suggest`, `parquet ls`, `erase verify`, `export`, `store inventory`, and `maintain status`, `backlog`, `copy-census`, `audit-versions` and `verify-custody` |
+| `control` | `compat`, `hold`, `erase submit`, `erase status`, `gc-config`, `provision`, `tenancy`, `tenant token`, `tenant parquet-grant`, `ipcrypt`, `idem`, `typed-attr-column`, the other `body-path` commands, `clustering-key`, `bloom-scope`, `store qualify`, `store verify-protection`, and the reads of `agents` |
 
 A command that can write keeps its task when it is run to write nothing, as with
 `--dry-run` or as `parquet repair` with no delete flag. `sql explain` takes a

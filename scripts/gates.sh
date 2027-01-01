@@ -322,10 +322,12 @@ fi
 run_cargo_gates() {
   if [[ ${#crate_args[@]} -eq 0 ]]; then
     run cargo clippy --locked --workspace --all-targets -- -D warnings
+    # RAVEL_REQUIRE_CLI_BINARY: this command builds ravel-cli, so the
+    # ravel-server test that runs both binaries takes one of this build.
     if [[ ${have_nextest} -eq 1 ]]; then
-      run cargo nextest run --locked --workspace --cargo-profile ci
+      run env RAVEL_REQUIRE_CLI_BINARY=1 cargo nextest run --locked --workspace --cargo-profile ci
     else
-      run cargo test --locked --workspace
+      run env RAVEL_REQUIRE_CLI_BINARY=1 cargo test --locked --workspace
     fi
     run cargo test --locked --doc --profile ci --workspace
   else

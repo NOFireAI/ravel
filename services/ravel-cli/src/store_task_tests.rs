@@ -513,6 +513,34 @@ async fn rlog_footprint_counts_under_harness() {
     .await;
 }
 
+#[tokio::test]
+async fn body_path_suggest_counts_under_harness() {
+    // The tenant config, the provisioning record twice, HEAD, every commit
+    // record, and the ranges of every data object.
+    let get = 1 + 2 + 1 + L0 + L0;
+    // Commit records; deletion records.
+    let list = 1 + 1;
+    assert_calls(
+        &[
+            "body-path",
+            "suggest",
+            "--tenant",
+            TENANT,
+            "--shards",
+            "1",
+            "--start",
+            "1970-01-05T04:00:00Z",
+            "--end",
+            "1970-01-05T05:00:00Z",
+        ],
+        &[
+            ("harness", [0, get, 0, list, 0, 0]),
+            ("control", [0, TENANCY_GET, 0, 0, 0, 0]),
+        ],
+    )
+    .await;
+}
+
 /// A query handle names no task, so each call counts under its read phase.
 #[cfg(feature = "sql-explain")]
 #[tokio::test]

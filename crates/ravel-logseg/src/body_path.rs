@@ -2,7 +2,8 @@
 //! (ADR-5699 decision 3), and the encoding of a path as one string.
 //!
 //! [`body_path_value`] answers one path. [`BodyPathSet::extract`] answers any
-//! number of them in one pass and says whether the text was an object. Both run
+//! number of them in one pass and says whether the text was an object.
+//! [`walk_body_paths`] names the paths a text has. All run
 //! the same single-pass scanner. It builds no tree, keeps one bit per open
 //! container instead of recursing, and records where a value is while it checks
 //! the rest of the text.
@@ -23,6 +24,7 @@
 //!   null.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::error::LogSegError;
 use crate::record::FieldType;
@@ -153,6 +155,39 @@ pub fn body_path_value<'a, K: AsRef<str>>(
         BodyJson::Object => target.found?.value(),
         BodyJson::NotObject | BodyJson::Malformed => None,
     }
+}
+
+/// Calls `visit` with every path of the body `text` that leads to a value other
+/// than an object, in text order, and the type [`body_path_value`] reads it as:
+/// `None` for a value no declarable type reads (a number with a fraction or an
+/// exponent, or outside `i64`, `null`, an array). An array is not entered, and a
+/// repeated key counts its first occurrence, so no path is visited twice.
+///
+/// The number is how many keys the path has in common with the path visited
+/// before it, 0 for the first. A caller that keeps what it found for those looks
+/// at each key of the text once, where the whole path of every value can be
+/// quadratic in the size of the text.
+///
+/// The text is scanned twice, first to check all of it: `visit` is not called
+/// for a text that is not [`BodyJson::Object`].
+pub fn walk_body_paths(
+    text: &str,
+    visit: impl FnMut(&[String], usize, Option<BodyPathType>),
+) -> BodyJson {
+    let json = scan(text, &mut NoPath);
+    if json == BodyJson::Object {
+        scan(
+            text,
+            &mut EveryPath {
+                path: Vec::new(),
+                shared: 0,
+                seen: vec![HashSet::new()],
+                key: String::new(),
+                visit,
+            },
+        );
+    }
+    json
 }
 
 /// What a body text is to the scanner.
@@ -514,6 +549,71 @@ impl<'a> Targets<'a> for ManyPaths<'_> {
     #[inline(always)]
     fn leave(&mut self) {
         self.at = self.nodes[self.at].parent;
+    }
+}
+
+/// The target that matches nothing, for the scanner's verdict alone.
+struct NoPath;
+
+impl Targets<'_> for NoPath {
+    fn key(&mut self, _key: StrToken<'_>) -> bool {
+        false
+    }
+
+    fn value(&mut self, _token: Token<'_>) -> bool {
+        false
+    }
+
+    fn leave(&mut self) {}
+}
+
+/// [`walk_body_paths`]'s target.
+struct EveryPath<F> {
+    /// The keys from the outer object to the innermost one entered.
+    path: Vec<String>,
+    /// How many of them were in the last path visited.
+    shared: usize,
+    /// Per object entered and not left, the keys it has shown.
+    seen: Vec<HashSet<String>>,
+    /// The last key matched.
+    key: String,
+    visit: F,
+}
+
+impl<'a, F: FnMut(&[String], usize, Option<BodyPathType>)> Targets<'a> for EveryPath<F> {
+    fn key(&mut self, key: StrToken<'_>) -> bool {
+        let Some(BodyPathValue::Str(key)) = Found::Str(key).value() else {
+            return false;
+        };
+        self.key = key.into_owned();
+        // Only a key's first occurrence counts.
+        self.seen
+            .last_mut()
+            .is_some_and(|seen| seen.insert(self.key.clone()))
+    }
+
+    fn value(&mut self, token: Token<'a>) -> bool {
+        self.path.push(std::mem::take(&mut self.key));
+        let ty = match token {
+            Token::Object => {
+                self.seen.push(HashSet::new());
+                return true;
+            }
+            Token::Str(..) => Some(BodyPathType::Str),
+            Token::Integer(v) => v.parse::<i64>().ok().map(|_| BodyPathType::I64),
+            Token::Bool(_) => Some(BodyPathType::Bool),
+            Token::Array | Token::Decimal | Token::Null => None,
+        };
+        (self.visit)(&self.path, self.shared, ty);
+        self.path.pop();
+        self.shared = self.path.len();
+        false
+    }
+
+    fn leave(&mut self) {
+        self.seen.pop();
+        self.path.pop();
+        self.shared = self.shared.min(self.path.len());
     }
 }
 
@@ -1303,6 +1403,109 @@ mod tests {
         }
     }
 
+    type Visit = (Vec<String>, Option<BodyPathType>);
+
+    /// What [`walk_body_paths`] visits. Each path comes with the number of its
+    /// leading keys that the one before has too.
+    fn walked(text: &str) -> (BodyJson, Vec<Visit>) {
+        let mut visits: Vec<Visit> = Vec::new();
+        let json = walk_body_paths(text, |path, shared, ty| {
+            let before = visits.last().map_or(&[][..], |(path, _)| path);
+            let common = path.iter().zip(before).take_while(|(a, b)| a == b).count();
+            assert_eq!(shared, common, "{path:?} after {before:?}");
+            visits.push((path.to_vec(), ty));
+        });
+        (json, visits)
+    }
+
+    #[test]
+    fn a_walk_visits_every_value_that_is_not_an_object() {
+        let text = r#"{"s":"x","i":-0,"b":true,"f":1.0,"e":1e2,"big":9223372036854775808,
+            "n":null,"l":[{"in":1}],"o":{"a.b":1,"\u00e9\n\"":{"z":false},"":2},"none":{},
+            "i":"again","o":{"late":1}}"#;
+        let (json, visits) = walked(text);
+        assert_eq!(json, BodyJson::Object);
+        let want: &[(&[&str], Option<BodyPathType>)] = &[
+            (&["s"], Some(Str)),
+            (&["i"], Some(I64)),
+            (&["b"], Some(Bool)),
+            (&["f"], None),
+            (&["e"], None),
+            (&["big"], None),
+            (&["n"], None),
+            (&["l"], None),
+            (&["o", "a.b"], Some(I64)),
+            (&["o", "\u{e9}\n\"", "z"], Some(Bool)),
+            (&["o", ""], Some(I64)),
+        ];
+        let got: Vec<_> = visits
+            .iter()
+            .map(|(path, ty)| (path.iter().map(String::as_str).collect::<Vec<_>>(), *ty))
+            .collect();
+        let want: Vec<_> = want.iter().map(|(path, ty)| (path.to_vec(), *ty)).collect();
+        assert_eq!(got, want);
+
+        let limit = MAX_BODY_JSON_DEPTH as usize;
+        let deepest = nested(limit, |_| false, "1");
+        assert_eq!(
+            walked(&deepest).1,
+            [(vec!["k".to_string(); limit], Some(I64))]
+        );
+        for (text, json) in [
+            ("{}", BodyJson::Object),
+            ("plain", BodyJson::NotObject),
+            (r#"[{"a":1}]"#, BodyJson::NotObject),
+            (r#"{"a":1,"b":tru}"#, BodyJson::Malformed),
+            (r#"{"a":1} x"#, BodyJson::Malformed),
+            (&nested(limit + 1, |_| false, "1"), BodyJson::Malformed),
+        ] {
+            assert_eq!(walked(text), (json, Vec::new()), "{text}");
+        }
+    }
+
+    /// The path of every value of `at` that is not an object, a repeated key
+    /// standing for its first occurrence.
+    fn leaves(at: &Tree<'_>, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        let Tree::Object(entries) = at else {
+            return out.push(path.clone());
+        };
+        for (index, (key, value)) in entries.iter().enumerate() {
+            if entries[..index].iter().all(|(earlier, _)| earlier != key) {
+                path.push(key.clone());
+                leaves(value, path, out);
+                path.pop();
+            }
+        }
+    }
+
+    /// A walk visits the values a full parse has, and [`body_path_value`] reads
+    /// each at the visited type and at no other.
+    fn walk_agrees(text: &str) -> Result<(), TestCaseError> {
+        let (json, visits) = walked(text);
+        let mut want = Vec::new();
+        if let Some(tree @ Tree::Object(_)) = &parse(text, 0) {
+            leaves(tree, &mut Vec::new(), &mut want);
+            prop_assert_eq!(json, BodyJson::Object, "{}", text);
+        } else {
+            prop_assert_ne!(json, BodyJson::Object, "{}", text);
+        }
+        let paths: Vec<_> = visits.iter().map(|(path, _)| path.clone()).collect();
+        prop_assert_eq!(paths, want, "{}", text);
+        for (path, visited) in &visits {
+            for ty in [Str, I64, Bool] {
+                prop_assert_eq!(
+                    body_path_value(text, path, ty).is_some(),
+                    *visited == Some(ty),
+                    "{} at {:?} as {:?}",
+                    text,
+                    path,
+                    ty
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn body_bytes_that_are_not_utf_8_are_malformed_only_as_an_object() {
         let set = BodyPathSet::new([(&["a"][..], I64)]);
@@ -1433,6 +1636,19 @@ mod tests {
         ) {
             let mut scratch = BodyPathScratch::default();
             one_pass_agrees(&format!("{before}{text}"), &paths, &mut scratch)?;
+        }
+
+        #[test]
+        fn a_walk_agrees_with_one_call_per_path(
+            text in object(value()),
+            at in any::<prop::sample::Index>(),
+            byte in prop::sample::select(&b"{}[]\",:\\ut0-.e \n\x1f"[..]),
+        ) {
+            walk_agrees(&text)?;
+            let mut bytes = text.into_bytes();
+            let at = at.index(bytes.len());
+            bytes[at] = byte;
+            walk_agrees(&String::from_utf8_lossy(&bytes))?;
         }
 
         /// One scratch serves a valid text, a cut one and a corrupted one.
