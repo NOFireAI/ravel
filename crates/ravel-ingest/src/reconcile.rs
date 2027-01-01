@@ -124,9 +124,9 @@
 //! ## Idle tenants (ADR-0057, 2027-01-01 amendment)
 //!
 //! A tenant that was quiet in every cycle of the last hour (no active series or
-//! stream, no admitted byte, no created identity, a byte-rate share above zero,
-//! every snapshot PUT succeeded) is idle on this process, and a cycle sends no request for it.
-//! Its siblings then drop this process from `N` once its last snapshot is
+//! stream, no admitted byte, no created identity, no rate share of zero, every
+//! snapshot PUT succeeded) is idle on this process, and a cycle sends no request
+//! for it. Its siblings then drop this process from `N` once its last snapshot is
 //! stale. The first cycle after an admitted byte reconciles the tenant again.
 //! The decision is per tenant and not per signal, because `N` and the rate
 //! buckets are per tenant.
@@ -1835,6 +1835,43 @@ mod tests {
         }
         assert_eq!(rate(&a, &tenant), 1);
         admit_bytes(&a, &tenant, Signal::Spans, 1, T0 + 374 * R_NS);
+    }
+
+    /// The same for the creation rate: a process with a share of zero and no
+    /// token left admits a new series again once its sibling is gone.
+    #[tokio::test]
+    async fn a_tenant_with_a_creation_share_of_zero_does_not_become_idle() {
+        let tenant = TenantId::new("few");
+        let store = counting_store(FaultPlan::empty());
+        let limits = AdmissionLimits {
+            ingest_byte_rate: RateLimit::Unlimited,
+            series_creation_rate: RateLimit::Bounded {
+                per_sec: 1,
+                burst: 1,
+            },
+            ..rate_only_limits(1)
+        };
+        let a = process(limits);
+        let b = process(limits);
+        for p in [&a, &b] {
+            admit_bytes(p, &tenant, Signal::Metrics, 1, T0);
+            p.check_series_creation_rate(&tenant, &[series(1)], T0)
+                .expect("the burst holds one series");
+        }
+        for i in 0..=370 {
+            let now = T0 + i * R_NS;
+            reconcile_once(&b, &store, R, now).await;
+            assert_eq!(cycle(&a, &store, now).await, requests(1, 1, 1), "cycle {i}");
+        }
+        a.check_series_creation_rate(&tenant, &[series(2)], T0 + 370 * R_NS)
+            .expect_err("no token and no refill");
+
+        // The sibling's last snapshot is stale from the third cycle on.
+        for i in 371..=373 {
+            cycle(&a, &store, T0 + i * R_NS).await;
+        }
+        a.check_series_creation_rate(&tenant, &[series(2)], T0 + 374 * R_NS)
+            .expect("the share is the whole cap");
     }
 
     /// The first cycle after a resume reports exactly the flow since the last

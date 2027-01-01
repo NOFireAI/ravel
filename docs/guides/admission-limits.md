@@ -366,9 +366,9 @@ no byte, created no series or stream, and every snapshot write succeeded. From
 then on the process sends no reconciliation request for the tenant, and its
 siblings no longer count it in `N` once its last snapshot is stale. The first
 cycle after an admitted byte reconciles the tenant again. A rejected request
-does not end the idle state. While the process's share of the byte rate is
-zero, which takes a cap below `N` bytes per second, the tenant does not become
-idle, because only a cycle can raise that share.
+does not end the idle state. While the process's share of a rate cap is
+zero, which takes a cap below `N` per second, the tenant does not become idle,
+because only a cycle can raise that share.
 
 - For metrics and logs the requests stop 2 to 3 hours after the last sample,
   because a series or stream stays active for 1 to 2 hours first.
