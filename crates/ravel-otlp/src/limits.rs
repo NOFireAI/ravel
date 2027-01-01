@@ -357,7 +357,7 @@ pub enum Rejection {
     NativeHistogramCountOverflow,
 
     #[error(
-        "exponential histogram bucket offset {offset} is unsupported: the stored bucket index is one higher and does not fit 32 bits"
+        "exponential histogram bucket offset {offset} is unsupported: the stored index of the last bucket does not fit 32 bits"
     )]
     NativeHistogramOffsetOverflow { offset: i32 },
 
