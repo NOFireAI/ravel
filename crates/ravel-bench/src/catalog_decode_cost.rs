@@ -878,7 +878,7 @@ impl Verdict {
 ///
 /// The rule was fixed for the decoder that built a record for every sample,
 /// and is kept as it was. The decoder that replaced it was expected to give
-/// fails or partly. Over 14,398,560 samples it gives holds, at @@RATIO@@ times d
+/// fails or partly. Over 14,398,560 samples it gives holds, at 5.8 times d
 /// instead of 70: its time still grows with the samples of the part and not
 /// with what matches, since it reads every column to its end. The verdict is
 /// about that shape; the size of the cost is `median_ns`.

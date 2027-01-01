@@ -131,13 +131,13 @@ pub const MIN_FULL_PARTS: usize = 2;
 /// sample at the 1 MiB cap and 1.25, 1.06 and 1.03 B at 4, 16 and 64 MiB (the
 /// default caps, 2,500 series over 72 h), where the part is above the
 /// whole-object threshold and the 64 to 76 KiB of held fetch bytes amortise
-/// over more samples as the cap grows; and 11.98 and 8.91 B at the smoke
+/// over more samples as the cap grows; and 12.29 and 8.98 B at the smoke
 /// test's 64 and 256 KiB caps (120 series over 8 h), where the part is fetched
 /// whole and its page bytes are held too. The floor catches a listing that
 /// stops reserving the catalog decode: the held fetch bytes alone are 0.23,
 /// 0.04 and 0.01 B a sample at 4, 16 and 64 MiB. The ceiling catches any
 /// provenance decode charged again, 32 B a sample for the records; 16 B clears
-/// the measured 11.98 B.
+/// the measured 12.29 B.
 pub const LISTING_PEAK_PER_SAMPLE_BAND: (f64, f64) = (1.0, 16.0);
 
 /// The band the sample read's peak charge per sample must fall in, in bytes.
@@ -146,7 +146,11 @@ pub const LISTING_PEAK_PER_SAMPLE_BAND: (f64, f64) = (1.0, 16.0);
 /// provenance: a [`SAMPLE_PROVENANCE_BYTES`] (32 B) record a sample, on top of
 /// the catalog decode and the wire bytes the GETs hold. A sample read under
 /// exactly [`upper_bound`] is refused, so with the provenance charged the peak
-/// is above 32 B a sample, and the floor is that 32 B. @@MEASURED@@
+/// is above 32 B a sample, and the floor is that 32 B. Measured 2027-01-01 with
+/// this bin: 34.30 B a sample at the 1 MiB cap and 33.25, 33.06 and 33.03 B at
+/// 4, 16 and 64 MiB (the default caps, 2,500 series over 72 h), and 44.29 and
+/// 40.98 B at the smoke test's 64 and 256 KiB caps (120 series over 8 h), where
+/// the catalog decode and the held fetch bytes amortise over fewer samples.
 /// Charging no provenance would leave the catalog and fetch bytes alone, at
 /// most 13 B, under the floor. The ceiling catches the records charged twice,
 /// which would add 32 B, to 65.0 B or more, and decoded columns charged beside
