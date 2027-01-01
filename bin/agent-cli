@@ -801,7 +801,7 @@ def cmd_spec_lint(a):
         text = Path(f).read_text()
         report[f] = lint_spec_text(text)
         try:
-            spec_head_values(text)
+            spec_mem_floor(text, spec_head_values(text)[0])
         except CliError as e:
             report[f].append({"line": 0, "col": 0, "kind": str(e), "blocking": True})
     o.data = report
@@ -1108,9 +1108,27 @@ def spec_head_values(spec):
     return found["gate_tier"].pop(), int(found["disk_floor_gb"].pop())
 
 
+# Free memory, in GiB, a task asks of its host when the spec names none. A
+# tier that builds needs more than an 8 GB host has, where ld is killed
+# mid-link; a 16 GB host reports less than 16 free, hence 12.
+DEFAULT_MEM_FLOOR_GB = {"executor": 12, "merge": 12, "script-only": 0}
+
+
+def spec_mem_floor(spec, tier):
+    """The spec's optional mem_floor_gb line, or the default of its tier."""
+    values = {m.group(1) for m in re.finditer(r"^[ \t]*mem_floor_gb:[ \t]*(\S*)", spec, re.MULTILINE)}
+    if not values:
+        return DEFAULT_MEM_FLOOR_GB[tier]
+    if len(values) > 1 or not re.fullmatch(r"[0-9]+", next(iter(values))):
+        raise CliError("spec refused, nothing dispatched: mem_floor_gb "
+                       f"{', '.join(sorted(v or '(empty)' for v in values))} is not one whole number", 2)
+    return int(values.pop())
+
+
 def cmd_dispatch(a):
     spec = Path(a.spec).read_text()
     tier, floor = spec_head_values(spec)
+    mem_floor = spec_mem_floor(spec, tier)
     blocking = [h for h in lint_spec_text(spec) if h["blocking"]]
     if blocking and not a.allow_lint:
         raise CliError(f"spec has {len(blocking)} character(s) the dispatch service refuses (first: line "
@@ -1142,7 +1160,10 @@ def cmd_dispatch(a):
         raise CliError(f"intent refused rc={rc}: {last_line(err or out)}",
                        rc if rc in (64, 65, 66, 69) else 2)
     nonce = last_line(out)
-    arguments = {"spec": spec, "ref": ref_sha, "model": a.model, "expects_ref": not a.read_only}
+    # Hard floors: the task stays queued until a host with this much free
+    # claims it, where the label below falls back to any host.
+    arguments = {"spec": spec, "ref": ref_sha, "model": a.model, "expects_ref": not a.read_only,
+                 "min_disk_gb": floor, "min_mem_gb": mem_floor}
     if a.effort:
         arguments["effort"] = a.effort
     if a.label:
@@ -1717,7 +1738,10 @@ def build_parser():
              "Refuses (exit 2) a spec without its own gate_tier: <executor|merge|script-only> and "
              "disk_floor_gb: <N> lines, then lints the spec, runs fleet-dispatch-intent.sh intent against a fresh origin/main, calls "
              "the fleet_dispatch MCP tool, then records the task in the intent comments and the epic "
-             "body, whose ledger line carries tier=<t> floor=<n>. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
+             "body, whose ledger line carries tier=<t> floor=<n>. The disk floor and the memory floor "
+             "(an optional mem_floor_gb: <N> line; 12 for executor and merge, 0 for script-only) are "
+             "passed as min_disk_gb and min_mem_gb, so the task waits in the queue until a host with "
+             "that much free claims it. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
              "use it with scripts/fleet-watch-loop.sh \"$(cat FILE)\".")
     sp.add_argument("--epic", type=int, required=True)
     sp.add_argument("--ticket", type=int, required=True)
