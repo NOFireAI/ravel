@@ -730,6 +730,13 @@ of `(offset, run of counts)` spans. Int/float duality: all counts are u64
 absolutes or all f64 absolutes for one sample, never mixed. `min`/`max` and
 exemplars are not carried.
 
+Bucket indexes are Prometheus indexes. With `base = 2^(2^-scale)`, positive
+bucket `i` covers `(base^(i-1), base^i]` and negative bucket `i` covers
+`[-base^i, -base^(i-1))`. An OTLP bucket index is one lower for the same range,
+so OTLP ingest adds 1 to each offset. Releases up to v0.42.0 stored the OTLP
+offset unchanged. Such a sample reads one bucket too low, and nothing in the
+object marks it.
+
 A delta native histogram sample (kind 3) is written with `reset_hint` GAUGE,
 which is what Prometheus uses for a histogram that is not a counter. The
 producer of the sample sets it. The segment writer stores the hint it is given

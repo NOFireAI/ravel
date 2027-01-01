@@ -340,6 +340,7 @@ Every rejection reason:
 | `ComplexAttributeValue` | An attribute value is an array, kvlist, or bytes value, which has no label representation. For a resource attribute, this rejects every point under that resource. |
 | `MissingValue` | The data point has neither an int nor a double value set. |
 | `UnsupportedTemporality` | A Sum, Histogram, or ExponentialHistogram metric has a temporality this server does not store. Ravel rejects every point on that metric. The message names the reason: delta while `rseg` 8 is not active, delta on a deployment with no tenant-hash key, or `aggregation temporality is unspecified`. See [Delta temporality metrics](#delta-temporality-metrics). |
+| `NativeHistogramOffsetOverflow` | An `ExponentialHistogram` data point has the bucket offset 2147483647. Ravel stores an index one higher, which does not fit 32 bits. Only that data point is rejected. |
 | `ZeroTimestamp` | The data point's event timestamp is zero. |
 | `FutureSkew` | The event timestamp is ahead of ingest time by more than `max_future_skew_ns`. |
 | `TooOld` | The event timestamp is behind ingest time by more than `max_ingest_lag_ns`. |

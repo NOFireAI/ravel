@@ -285,6 +285,36 @@ pub fn exponential_histogram(
     )
 }
 
+/// One point of an exponential histogram of scale 0 with two observations in
+/// `[-2, -1)` and two in `(2, 4]`: OTLP bucket `i` covers `(2^i, 2^(i+1)]`, and
+/// its mirror image on the negative side.
+pub fn two_sided_exponential_histogram(
+    name: &str,
+    temporality: AggregationTemporality,
+    ts: i64,
+) -> Metric {
+    let side = |offset| {
+        Some(Buckets {
+            offset,
+            bucket_counts: vec![2],
+        })
+    };
+    metric(
+        name,
+        Data::ExponentialHistogram(ExponentialHistogram {
+            data_points: vec![ExponentialHistogramDataPoint {
+                time_unix_nano: (ts * NS_PER_SEC) as u64,
+                count: 4,
+                sum: Some(3.0),
+                positive: side(1),
+                negative: side(0),
+                ..Default::default()
+            }],
+            aggregation_temporality: temporality as i32,
+        }),
+    )
+}
+
 pub fn request(metrics: Vec<Metric>) -> ExportMetricsServiceRequest {
     ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {

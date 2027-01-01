@@ -20,7 +20,7 @@ use delta_ingest::{
     Cumulative, DEPLOYMENT_KEY, Delta, NOT_ACTIVE, NS_PER_SEC, TENANT, TOKEN, Transport, UNKEYED,
     activate_rseg_8, base_s, config, counter, exponential_histogram, export, gauge, histogram,
     init_at_rseg_7, query, scrape, start, stop, store_metrics, stored, stored_series, structural,
-    sum, values,
+    sum, two_sided_exponential_histogram, values,
 };
 use ravel_catalog::compat::COMPAT_KEY;
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, ScriptedFault, Sequence};
@@ -367,6 +367,33 @@ async fn a_mixed_request_is_stored_whole_while_rseg_active_is_8() {
         }
         stop(running).await;
     }
+}
+
+/// A quantile of an OTLP exponential histogram is inside the bucket the sender
+/// counted the observation in, on both sides of zero and for both
+/// temporalities. Quantiles 0 and 1 are the outer bounds of the outer buckets.
+/// An index that is one too low gives -1 and 2, and a shift of the positive side
+/// alone gives -1 and 4.
+#[tokio::test]
+async fn an_otlp_exponential_histogram_quantile_is_in_the_bucket_of_its_observations() {
+    let store = store_at_rseg_8().await;
+    let running = start(&store, config(Mode::All)).await;
+    let t = base_s();
+    store_metrics(
+        &running,
+        vec![
+            two_sided_exponential_histogram("total", Cumulative, t),
+            two_sided_exponential_histogram("change", Delta, t),
+        ],
+    )
+    .await;
+    for histogram in ["total", "increase(change[1m])"] {
+        for (quantile, want) in [("0", "-2"), ("1", "4")] {
+            let promql = format!("histogram_quantile({quantile}, {histogram})");
+            assert_eq!(values(&running, &promql, t + 20).await, [want], "{promql}");
+        }
+    }
+    stop(running).await;
 }
 
 /// An unkeyed server has no `sys/compat` view, so its text names the deployment

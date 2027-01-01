@@ -356,6 +356,11 @@ pub enum Rejection {
     #[error("exponential histogram zero_count plus bucket counts overflow u64")]
     NativeHistogramCountOverflow,
 
+    #[error(
+        "exponential histogram bucket offset {offset} is unsupported: the stored bucket index is one higher and does not fit 32 bits"
+    )]
+    NativeHistogramOffsetOverflow { offset: i32 },
+
     #[error("summary quantile value is NaN or infinite")]
     NonFiniteQuantile,
 
@@ -579,6 +584,7 @@ impl Rejection {
             | Rejection::NativeHistogramZeroThresholdInvalid { .. }
             | Rejection::NativeHistogramCountInconsistent
             | Rejection::NativeHistogramCountOverflow
+            | Rejection::NativeHistogramOffsetOverflow { .. }
             | Rejection::NonFiniteQuantile
             | Rejection::DuplicateQuantile
             | Rejection::TooManySummaryQuantiles { .. } => Some(AdmissionClass::Structural),
@@ -810,6 +816,7 @@ mod tests {
                 Rejection::NativeHistogramZeroThresholdInvalid { .. } => structural,
                 Rejection::NativeHistogramCountInconsistent => structural,
                 Rejection::NativeHistogramCountOverflow => structural,
+                Rejection::NativeHistogramOffsetOverflow { .. } => structural,
                 Rejection::NonFiniteQuantile => structural,
                 Rejection::DuplicateQuantile => structural,
                 Rejection::TooManySummaryQuantiles { .. } => structural,
@@ -897,6 +904,7 @@ mod tests {
             },
             Rejection::NativeHistogramCountInconsistent,
             Rejection::NativeHistogramCountOverflow,
+            Rejection::NativeHistogramOffsetOverflow { offset: i32::MAX },
             Rejection::NonFiniteQuantile,
             Rejection::DuplicateQuantile,
             Rejection::TooManySummaryQuantiles {
@@ -920,7 +928,7 @@ mod tests {
 
         // One entry per variant, each a distinct one, so no variant is
         // covered twice while another is missing.
-        assert_eq!(variants.len(), 35);
+        assert_eq!(variants.len(), 36);
         for (i, a) in variants.iter().enumerate() {
             for b in &variants[i + 1..] {
                 assert_ne!(
