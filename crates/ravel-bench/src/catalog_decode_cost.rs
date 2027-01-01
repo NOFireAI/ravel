@@ -51,9 +51,10 @@ use std::time::Instant;
 
 use ravel_codec::encoding::{Enc, decode_i64};
 use ravel_object_store::{GetRange, ObjectStoreBackend};
+use ravel_promql::{LabelMatcher, MatchOp, matches_series};
 use ravel_segment::{
     CatalogCharge, Footer, ReaderLimits, SAMPLE_PROVENANCE_BYTES, SegmentError, SeriesEntryV4,
-    decode_catalog_matching_v4_charged, open_from_full,
+    decode_catalog_matching_v4_charged, decode_catalog_v4_charged, open_from_full,
 };
 use ravel_types::{LabelSet, METRIC_NAME_LABEL};
 use serde_json::{Value, json};
@@ -205,6 +206,12 @@ pub enum CaseKind {
     WholeMetric,
     /// Case d: case b's selector through a charge that decodes no provenance.
     ListingOneSeries,
+    /// An equality on `__name__` and a regex on `instance`, which one series
+    /// matches (issue #5943).
+    Mixed,
+    /// [`Mixed`](Self::Mixed) with a regex on `__name__` too, so no matcher is
+    /// an equality. The same series matches.
+    RegexOnly,
 }
 
 impl CaseKind {
@@ -214,7 +221,14 @@ impl CaseKind {
             CaseKind::OneSeries => "b_one_series",
             CaseKind::WholeMetric => "c_whole_metric",
             CaseKind::ListingOneSeries => "d_listing_one_series",
+            CaseKind::Mixed => "mixed",
+            CaseKind::RegexOnly => "regex_only",
         }
+    }
+
+    /// Whether a matcher of the case is a regex.
+    fn has_regex(self) -> bool {
+        matches!(self, CaseKind::Mixed | CaseKind::RegexOnly)
     }
 
     /// What the case's charge returns from `decodes_provenance`.
@@ -224,7 +238,7 @@ impl CaseKind {
 }
 
 /// Every case of a run, in measuring order.
-pub const CASES: [(PartSize, CaseKind); 7] = [
+pub const CASES: [(PartSize, CaseKind); 9] = [
     (PartSize::Full, CaseKind::AbsentValue),
     (PartSize::Full, CaseKind::OneSeries),
     (PartSize::Full, CaseKind::WholeMetric),
@@ -232,15 +246,27 @@ pub const CASES: [(PartSize, CaseKind); 7] = [
     (PartSize::Quarter, CaseKind::AbsentValue),
     (PartSize::Quarter, CaseKind::OneSeries),
     (PartSize::Quarter, CaseKind::ListingOneSeries),
+    (PartSize::Full, CaseKind::Mixed),
+    (PartSize::Full, CaseKind::RegexOnly),
 ];
 
-/// The equality a case selects by, and the series of the fixture's own label
-/// sets that match it.
+/// The matchers a case selects by, and how many of the fixture's own label
+/// sets match them.
 #[derive(Debug, Clone)]
 struct Selector {
-    name: String,
-    value: String,
+    matchers: Vec<LabelMatcher>,
     matches: u64,
+}
+
+impl Selector {
+    /// The `(name, value)` pairs of the equalities among the matchers.
+    fn equals(&self) -> Vec<(&str, &str)> {
+        self.matchers
+            .iter()
+            .filter(|m| m.op == MatchOp::Eq)
+            .map(|m| (m.name.as_str(), m.value.as_str()))
+            .collect()
+    }
 }
 
 fn selector(labels: &[LabelSet], kind: CaseKind) -> Result<Selector, CatalogCostError> {
@@ -254,22 +280,44 @@ fn selector(labels: &[LabelSet], kind: CaseKind) -> Result<Selector, CatalogCost
             .map(|l| l.value.clone())
             .ok_or_else(|| CatalogCostError::Setup(format!("the first series has no {name}")))
     };
-    let (name, value) = match kind {
-        CaseKind::AbsentValue => (INSTANCE_LABEL, ABSENT_INSTANCE.to_string()),
+    let regex = |name: &str, pattern: String| {
+        LabelMatcher::regex(name, pattern).map_err(|e| setup(name, e))
+    };
+    // The fixture's names and values hold no regex metacharacter.
+    let instance_regex = || {
+        let instance = of_first(INSTANCE_LABEL)?;
+        regex(INSTANCE_LABEL, format!("{instance}|{ABSENT_INSTANCE}"))
+    };
+    let matchers = match kind {
+        CaseKind::AbsentValue => vec![LabelMatcher::equal(INSTANCE_LABEL, ABSENT_INSTANCE)],
         CaseKind::OneSeries | CaseKind::ListingOneSeries => {
-            (INSTANCE_LABEL, of_first(INSTANCE_LABEL)?)
+            vec![LabelMatcher::equal(
+                INSTANCE_LABEL,
+                of_first(INSTANCE_LABEL)?,
+            )]
         }
-        CaseKind::WholeMetric => (METRIC_NAME_LABEL, of_first(METRIC_NAME_LABEL)?),
+        CaseKind::WholeMetric => vec![LabelMatcher::equal(
+            METRIC_NAME_LABEL,
+            of_first(METRIC_NAME_LABEL)?,
+        )],
+        CaseKind::Mixed => vec![
+            LabelMatcher::equal(METRIC_NAME_LABEL, of_first(METRIC_NAME_LABEL)?),
+            instance_regex()?,
+        ],
+        CaseKind::RegexOnly => {
+            let metric = of_first(METRIC_NAME_LABEL)?;
+            let stem = metric.rsplit_once('_').map_or(metric.as_str(), |(s, _)| s);
+            vec![
+                regex(METRIC_NAME_LABEL, format!("{stem}_.*"))?,
+                instance_regex()?,
+            ]
+        }
     };
     let matches = labels
         .iter()
-        .filter(|set| set.iter().any(|l| l.name == name && l.value == value))
+        .filter(|set| matches_series(&matchers, set))
         .count() as u64;
-    Ok(Selector {
-        name: name.to_string(),
-        value,
-        matches,
-    })
+    Ok(Selector { matchers, matches })
 }
 
 /// One L1 part's catalog sections as stored, and what it holds.
@@ -325,6 +373,28 @@ impl Part {
             ReaderLimits::default(),
             charge,
         )
+    }
+
+    /// What a sample read runs for a matcher set that is not all equalities:
+    /// the whole decode, filtered afterwards.
+    fn decode_predicate(
+        &self,
+        matchers: &[LabelMatcher],
+        charge: &mut dyn CatalogCharge,
+    ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+        let entries = decode_catalog_v4_charged(
+            &self.footer,
+            self.version,
+            &self.label_dict,
+            &self.series_ids,
+            &self.series_meta,
+            ReaderLimits::default(),
+            charge,
+        )?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| matches_series(matchers, &e.entry.labels))
+            .collect())
     }
 
     /// `base_created_unix_ns`, which the created-delta column is relative to.
@@ -774,11 +844,15 @@ pub fn measure_case(
 ) -> Result<CaseFigures, CatalogCostError> {
     let part = fixture.part(size);
     let selector = selector(&fixture.labels, kind)?;
-    let equals = [(selector.name.as_str(), selector.value.as_str())];
+    let equals = selector.equals();
     let mut peak = 0;
     let (cost, entries) = time_reps(fixture.config.repetitions, probe, || {
         let mut charge = PeakCharge::new(kind.decodes_provenance());
-        let entries = part.decode(&equals, &mut charge)?;
+        let entries = if kind.has_regex() {
+            part.decode_predicate(&selector.matchers, &mut charge)?
+        } else {
+            part.decode(&equals, &mut charge)?
+        };
         peak = charge.peak;
         Ok(entries)
     })?;
@@ -1152,7 +1226,9 @@ impl Expected {
                 let samples = config.part_samples(size);
                 let matched = selector(&labels, kind)?.matches;
                 // The grid gives every series the same number of samples.
-                let kept = if kind.decodes_provenance() {
+                let kept = if kind.has_regex() {
+                    samples
+                } else if kind.decodes_provenance() {
                     matched * (samples / config.series as u64)
                 } else {
                     0
