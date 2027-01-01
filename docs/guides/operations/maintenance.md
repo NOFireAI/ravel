@@ -89,8 +89,9 @@ owns a `(tenant, signal, shard)` unit:
   process records and the compaction claims, and it writes and deletes nothing.
   It needs LIST and GET on `sys/maintain/workers/`, `sys/query/workers/`,
   `sys/gateway/workers/` and `sys/maintain/claims/compaction/`. With
-  `--tenant <id>` it also reads `sys/tenancy` and that tenant's provisioning records, and lists the tenant's
-  prefix when it finds no record. The Admin storage role allows all of these.
+  `--tenant <id>` it also reads `sys/tenancy` and that tenant's provisioning
+  records, and lists the tenant's prefix when it finds no record. The Admin
+  storage role allows all of these.
   With `--tenant <id>` it prints the tenant's hash and the owner of each unit
   of a signal whose shard count the bucket records; a signal without a
   recorded shard count is reported as not enumerated. Without `--tenant` it
