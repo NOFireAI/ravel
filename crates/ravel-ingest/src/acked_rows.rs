@@ -44,11 +44,14 @@ pub enum AckedLossCause {
     /// A buffer or a flush refused to merge the rows after they were
     /// acknowledged. Spans have no such refusal.
     MergeRefused,
+    /// A graceful drain ended in time, but gave up on joining the listeners and
+    /// could not join the shard actors. No shard decides this one.
+    ListenerJoinAbandoned,
 }
 
 impl AckedLossCause {
     /// Every cause, in declaration order.
-    pub const ALL: [AckedLossCause; 11] = [
+    pub const ALL: [AckedLossCause; 12] = [
         AckedLossCause::RetryExhausted,
         AckedLossCause::QueueDeadline,
         AckedLossCause::HourBound,
@@ -60,6 +63,7 @@ impl AckedLossCause {
         AckedLossCause::CompatRefused,
         AckedLossCause::ShutdownOverrun,
         AckedLossCause::MergeRefused,
+        AckedLossCause::ListenerJoinAbandoned,
     ];
 
     /// The `cause` label value.
@@ -76,6 +80,7 @@ impl AckedLossCause {
             AckedLossCause::CompatRefused => "compat_refused",
             AckedLossCause::ShutdownOverrun => "shutdown_overrun",
             AckedLossCause::MergeRefused => "merge_refused",
+            AckedLossCause::ListenerJoinAbandoned => "listener_join_abandoned",
         }
     }
 
@@ -172,28 +177,46 @@ impl AckedRowCounters {
     }
 
     /// Counts the rows the gauge holds under
-    /// [`AckedLossCause::ShutdownOverrun`], lowers the gauge by the same
-    /// number, writes one ERROR line, and returns the number. For the process
-    /// whose graceful drain `--shutdown-timeout` ended: the buffers' owner is
-    /// gone, so there is no shard or tenant to name. At a gauge of 0 it does
-    /// nothing. An upper bound: a flush still in flight can commit after this
-    /// read, or be dropped and counted again under its own cause, and the
-    /// gauge holds the rows of an enqueue that has not completed.
+    /// [`AckedLossCause::ShutdownOverrun`], for the process whose graceful
+    /// drain `--shutdown-timeout` ended. An upper bound: a flush still in
+    /// flight can commit after this read, or be dropped and counted again under
+    /// its own cause, and the gauge holds the rows of an enqueue that has not
+    /// completed.
     pub fn record_shutdown_overrun(&self, signal: Signal) -> u64 {
+        self.record_unwritten_lost(
+            signal,
+            AckedLossCause::ShutdownOverrun,
+            "ravel-ingest: the shutdown timeout ended the drain with rows acknowledged in \
+             buffered mode not yet written",
+        )
+    }
+
+    /// Counts the rows the gauge holds under
+    /// [`AckedLossCause::ListenerJoinAbandoned`], for the process whose drain
+    /// ended in time without joining its listeners and shard actors. Call it
+    /// after the whole drain. An upper bound for the reasons
+    /// [`Self::record_shutdown_overrun`] gives: the shard actors still run. A
+    /// row acknowledged after this read is not in it.
+    pub fn record_listener_join_abandoned(&self, signal: Signal) -> u64 {
+        self.record_unwritten_lost(
+            signal,
+            AckedLossCause::ListenerJoinAbandoned,
+            "ravel-ingest: the drain ended without joining the listeners, with rows acknowledged \
+             in buffered mode not yet written",
+        )
+    }
+
+    /// Moves the gauge's rows to `cause`, writes one ERROR line, and returns
+    /// their number. The buffers' owner is gone, so there is no shard or tenant
+    /// to name. At a gauge of 0 it does nothing.
+    fn record_unwritten_lost(&self, signal: Signal, cause: AckedLossCause, message: &str) -> u64 {
         let rows = self.snapshot().unwritten;
         if rows == 0 {
             return 0;
         }
-        let cause = AckedLossCause::ShutdownOverrun;
         self.counters.lost[cause.index()].fetch_add(rows, Ordering::Relaxed);
         self.sub_unwritten(rows);
-        tracing::error!(
-            signal = ?signal,
-            cause = cause.as_str(),
-            rows,
-            "ravel-ingest: the shutdown timeout ended the drain with rows acknowledged in \
-             buffered mode not yet written"
-        );
+        tracing::error!(signal = ?signal, cause = cause.as_str(), rows, "{message}");
         rows
     }
 
@@ -322,7 +345,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn causes_are_eleven_distinct_labels_at_their_own_index() {
+    fn causes_are_twelve_distinct_labels_at_their_own_index() {
         let labels: Vec<&str> = AckedLossCause::ALL.iter().map(|c| c.as_str()).collect();
         assert_eq!(
             labels,
@@ -338,9 +361,10 @@ mod tests {
                 "compat_refused",
                 "shutdown_overrun",
                 "merge_refused",
+                "listener_join_abandoned",
             ]
         );
-        assert_eq!(labels.iter().collect::<HashSet<_>>().len(), 11);
+        assert_eq!(labels.iter().collect::<HashSet<_>>().len(), 12);
         for (i, cause) in AckedLossCause::ALL.iter().enumerate() {
             assert_eq!(cause.index(), i);
         }
@@ -352,7 +376,7 @@ mod tests {
     #[test]
     fn a_loss_moves_its_own_cause_and_the_gauge() {
         let counters = AckedRowCounters::default();
-        let total: u64 = (1..=11).sum();
+        let total: u64 = (1..=12).sum();
         counters.raise_unwritten(total + 5).enqueued();
         for (i, cause) in AckedLossCause::ALL.into_iter().enumerate() {
             counters.clone().record_lost(
@@ -364,7 +388,7 @@ mod tests {
             );
         }
         let snap = counters.snapshot();
-        assert_eq!(snap.lost_by_cause, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(snap.lost_by_cause, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(snap.lost(AckedLossCause::HourBound), 3);
         assert_eq!(snap.unwritten, 5);
         counters.record_written(5);
@@ -388,7 +412,21 @@ mod tests {
         assert_eq!(counters.record_shutdown_overrun(Signal::Logs), 7);
         assert_eq!(counters.record_shutdown_overrun(Signal::Logs), 0);
         let snap = counters.snapshot();
-        assert_eq!(snap.lost_by_cause, [0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0]);
+        assert_eq!(snap.lost_by_cause, [0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0]);
+        assert_eq!(counters.unwritten_signed(), 0);
+    }
+
+    /// #5555: the abandoned-join cause counts the gauge the same way the
+    /// overrun does, under its own label.
+    #[test]
+    fn a_listener_join_abandoned_counts_the_gauge_once() {
+        let counters = AckedRowCounters::default();
+        assert_eq!(counters.record_listener_join_abandoned(Signal::Metrics), 0);
+        counters.raise_unwritten(5).enqueued();
+        assert_eq!(counters.record_listener_join_abandoned(Signal::Metrics), 5);
+        assert_eq!(counters.record_listener_join_abandoned(Signal::Metrics), 0);
+        let snap = counters.snapshot();
+        assert_eq!(snap.lost(AckedLossCause::ListenerJoinAbandoned), 5);
         assert_eq!(counters.unwritten_signed(), 0);
     }
 

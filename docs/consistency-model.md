@@ -370,12 +370,13 @@ request without a mode header or an idempotency key, and per request with the
   | No number: the flush-open deadline passed before a permit was taken | `queue_deadline` |
   | No number: the permit came past the hour bound | `hour_bound` |
   | No number: `--shutdown-timeout` expired with rows not yet written | `shutdown_overrun` |
+  | No number: a shutdown ended in time without joining its listeners, with rows not yet written | `listener_join_abandoned` |
   | No number: a merge refused after the acknowledgement, the next bullet and "Online resharding" | `merge_refused` |
 
   The counter is an upper bound: ADR-5479's lost-row correction lists the
   cases that add a row that was stored or that no client saw acknowledged. A
   crash is not in it. The rows of a shard actor that died are in it only if a
-  later shutdown overrun counts them.
+  later shutdown counts them as `shutdown_overrun` or `listener_join_abandoned`.
   `ravel_ingest_acknowledged_rows_unwritten{signal}` is the number of buffered
   rows in neither a published commit nor that counter.
 - A buffered log write can also be refused after the router returned

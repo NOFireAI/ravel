@@ -1743,6 +1743,15 @@ impl AckedRowHandles {
             counters.record_shutdown_overrun(signal);
         }
     }
+
+    /// Counts the rows a drain that ended in time left unwritten because it did
+    /// not join the listeners and the shard actors, with one ERROR line per
+    /// signal that had any.
+    fn record_listener_join_abandoned(&self) {
+        for (signal, counters) in self.counters() {
+            counters.record_listener_join_abandoned(signal);
+        }
+    }
 }
 
 /// Attempt to flush a router's buffers. Does nothing for a signal this process
@@ -1998,6 +2007,12 @@ impl Running {
             span_ingest_router.as_ref(),
         );
 
+        // Whether the drain gave up on the listener join and then could not join
+        // every shard actor. Such a listener can acknowledge rows until the
+        // process exits, so they are counted after the drain, not inside it.
+        let left_unjoined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let left_unjoined_writer = left_unjoined.clone();
+
         // Every deadline below counts from here, so a slow early step shortens
         // the later ones instead of moving them past `--shutdown-timeout`.
         let drain_started = tokio::time::Instant::now();
@@ -2068,7 +2083,7 @@ impl Running {
             // runs within the overall budget. A listener error is parked and
             // surfaced by the caller only after the whole drain has run, never
             // in place of it.
-            match tokio::time::timeout(
+            let listener_join_abandoned = match tokio::time::timeout(
                 listener_join_budget(shutdown_timeout),
                 join_listeners(listener_tasks),
             )
@@ -2078,13 +2093,17 @@ impl Running {
                     if let Ok(mut slot) = listener_err_writer.lock() {
                         *slot = Some(err);
                     }
+                    false
                 }
-                Ok(Ok(())) => {}
-                Err(_) => tracing::warn!(
-                    "listener join exceeded its shutdown sub-budget; abandoning the join and \
-                     proceeding to drain (the ingest flush already completed)"
-                ),
-            }
+                Ok(Ok(())) => false,
+                Err(_) => {
+                    tracing::warn!(
+                        "listener join exceeded its shutdown sub-budget; abandoning the join and \
+                         proceeding to drain (the ingest flush already completed)"
+                    );
+                    true
+                }
+            };
 
             // Stop the idle-tenant sweep, which holds a strong clone of each
             // ingest router; releasing those clones is what lets the best-effort
@@ -2109,8 +2128,10 @@ impl Running {
                 drain_router(log_ingest_router, "log"),
                 drain_router(span_ingest_router, "span"),
             );
-            shard_actors_joined.store(
-                metrics_joined && log_joined && span_joined,
+            let all_actors_joined = metrics_joined && log_joined && span_joined;
+            shard_actors_joined.store(all_actors_joined, Ordering::SeqCst);
+            left_unjoined_writer.store(
+                listener_join_abandoned && !all_actors_joined,
                 Ordering::SeqCst,
             );
             // Refused only when no stamp is due.
@@ -2199,6 +2220,8 @@ impl Running {
         if timed_out {
             record_drain_overrun();
             acked_rows.record_shutdown_overrun();
+        } else if left_unjoined.load(Ordering::SeqCst) {
+            acked_rows.record_listener_join_abandoned();
         }
         let drain_err = outcome.ok().and_then(anyhow::Result::err);
         let captured = listener_err_cell

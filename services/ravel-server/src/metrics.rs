@@ -2122,9 +2122,9 @@ fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestP
          retry_exhausted, and compat_refused between commit retries, count rows whose commit \
          landed with its reply lost; a buffered request that failed on another shard, or whose \
          client left before the response, had no 2xx, but its rows count if they are dropped; \
-         and shutdown_overrun counts every row not yet written, so also those of a flush in \
-         flight that still commits, or that is dropped and counted again under its own cause, \
-         and those of a request still waiting for its acknowledgement.",
+         and shutdown_overrun and listener_join_abandoned count every row not yet written, so \
+         also those of a flush in flight that still commits, or that is dropped and counted \
+         again under its own cause, and those of a request still waiting for its acknowledgement.",
         "counter",
     );
     for pipeline in pipelines {

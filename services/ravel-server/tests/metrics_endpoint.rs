@@ -423,13 +423,13 @@ async fn metrics_render_abandoned_stale_provisioning_family_per_signal() {
 }
 
 /// ADR-5479 decision 5: before any write, every ingest signal renders all
-/// eleven causes and one gauge at zero in the modes that run an ingest router,
-/// 33 and 3 samples in all, and query mode renders neither family.
+/// twelve causes and one gauge at zero in the modes that run an ingest router,
+/// 36 and 3 samples in all, and query mode renders neither family.
 #[tokio::test]
 async fn acknowledged_row_families_render_every_cause_from_zero() {
     const LOST: &str = "ravel_ingest_acknowledged_rows_lost_total";
     const UNWRITTEN: &str = "ravel_ingest_acknowledged_rows_unwritten";
-    const CAUSES: [&str; 11] = [
+    const CAUSES: [&str; 12] = [
         "retry_exhausted",
         "queue_deadline",
         "hour_bound",
@@ -441,6 +441,7 @@ async fn acknowledged_row_families_render_every_cause_from_zero() {
         "compat_refused",
         "shutdown_overrun",
         "merge_refused",
+        "listener_join_abandoned",
     ];
     for (mode, expect_ingest) in [
         (Mode::All, true),
@@ -466,7 +467,7 @@ async fn acknowledged_row_families_render_every_cause_from_zero() {
                     "{UNWRITTEN}{{mode=\"{label}\",signal=\"{signal}\"}} 0"
                 ));
             }
-            assert_eq!((lost.len(), unwritten.len()), (33, 3));
+            assert_eq!((lost.len(), unwritten.len()), (36, 3));
         }
         for (family, metric_type, expected) in
             [(LOST, "counter", lost), (UNWRITTEN, "gauge", unwritten)]

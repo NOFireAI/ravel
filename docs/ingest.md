@@ -2935,7 +2935,7 @@ Counters recorded today:
   `ravel_ingest_body_json_parse_failures_total` by `{mode, signal}`.
 - `acked_rows`: rows acknowledged in buffered mode, on the metrics, log and
   span snapshots alike. `lost_by_cause` counts those dropped before their
-  commit was confirmed, by one of eleven causes, and `unwritten` is the number
+  commit was confirmed, by one of twelve causes, and `unwritten` is the number
   neither stored nor counted as lost. Both count rows, where the `abandoned_*`
   counters count flushes of either mode. Exported as
   `ravel_ingest_acknowledged_rows_lost_total` by `{mode, signal, cause}` and

@@ -299,12 +299,15 @@ Acked buffered rows can be lost in these cases:
   when the timeout expires are lost with the process
   (`cause="shutdown_overrun"`), except those of a flush that still commits
   before it exits.
+- **A shutdown that ends in time with a connection still open.** Rows
+  acknowledged on it after the last flush are lost with the process
+  (`cause="listener_join_abandoned"`).
 
 The list is not complete: the
 [observability guide](observability.md#the-acknowledged-loss-alert) has all
-eleven causes. `ravel_ingest_acknowledged_rows_lost_total{signal,cause}` counts
+twelve causes. `ravel_ingest_acknowledged_rows_lost_total{signal,cause}` counts
 the lost rows, except those of a crash, of a shard actor that dies, and of a
-write acknowledged on a connection still open at the very end of a shutdown.
+write acknowledged after the shutdown took its last count.
 `ravel_ingest_acknowledged_rows_unwritten{signal}` is the size of the crash
 window in rows.
 

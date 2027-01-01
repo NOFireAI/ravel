@@ -354,7 +354,7 @@ in rows, by `signal`, and its `cause` label says why:
 | `format_floor` | A build older than the bucket's format floor | `ravel_format_floor_refused_total`, which also counts writes refused before they were acknowledged |
 | `compat_refused` | The `sys/compat` activation policy | `ravel_compat_publish_refused_total`, by `reason` |
 | `merge_refused` | Two identities under one series or stream id, or log rows that cannot be converted | `ravel_ingest_collisions_total`, `ravel_ingest_lines_refused_without_waiter_total` |
-| `shutdown_residue`, `shutdown_overrun` | A shutdown that could not write every row | [Shutdown lost acknowledged rows](#shutdown-lost-acknowledged-rows) |
+| `shutdown_residue`, `shutdown_overrun`, `listener_join_abandoned` | A shutdown that could not write every row | [Shutdown lost acknowledged rows](#shutdown-lost-acknowledged-rows) |
 
 The [consistency model](../../consistency-model.md), buffered mode, lists
 every case. The counter is an upper bound in the cases
@@ -366,8 +366,9 @@ actor dies with rows in its buffers (`ravel_ingest_shard_deaths_total`).
 **Confirm.** `increase(ravel_ingest_acknowledged_rows_lost_total[10m]) > 0` on
 the process, by signal and cause. Each loss also writes an ERROR line with
 `cause` and `rows`, which names the shard and the tenant hash for every cause
-except `shutdown_overrun`. For the two shutdown causes read the log of the
-process that exited: a scrape is unlikely to see them.
+except `shutdown_overrun` and `listener_join_abandoned`. For the three shutdown
+causes read the log of the process that exited: a scrape is unlikely to see
+them.
 
 **Action.**
 
@@ -1972,6 +1973,13 @@ counts the rows not yet written under
 `ravel_shutdown_drain_overrun_total`, and leaves
 `ravel_ingest_flush_all_residue_tenants_total` alone.
 
+A drain can also end in time and lose rows. A connection that stays open past
+the listeners' share of `--shutdown-timeout` (four fifths) makes the drain go on
+without them, and such a listener can still acknowledge a buffered write after
+the last flush. The process counts those rows under
+`ravel_ingest_acknowledged_rows_lost_total{cause="listener_join_abandoned"}`
+at the end of the drain. It raises neither of the other two counters.
+
 **Confirm.** `ravel_ingest_flush_all_residue_tenants_total` on `/metrics`, by
 signal.
 
@@ -1990,12 +1998,15 @@ signal.
   `signal`, `cause="shutdown_overrun"` and `rows`. It names no tenant. `rows`
   is an upper bound: a flush in flight can still commit before the process
   exits.
+- For a drain that did not join its listeners, grep for
+  `ravel-ingest: the drain ended without joining the listeners, with rows acknowledged in buffered mode not yet written`.
+  The line has the same fields, with `cause="listener_join_abandoned"`.
 
 **Action.** The rows already lost are not recoverable. Buffered mode returns
 no commit token, so this side has nothing to replay from.
 
 1. Find the time of the loss from the log line. The residue line gives the
-   shard and the number of tenants. The overrun line gives the signal and the
+   shard and the number of tenants. The other two lines give the signal and the
    number of rows, and no tenant.
 2. Check whether the client can detect the loss and resend. Buffered mode has
    no idempotency key for metrics. Logs and spans can dedup a resend with
@@ -2005,7 +2016,8 @@ no commit token, so this side has nothing to replay from.
    condition that leaves residue here, and `--shutdown-timeout` only bounds
    how long the process waits before it gives up. If an overrun recurs, do
    the opposite: find why the store is slow, or raise `--shutdown-timeout`
-   together with the termination grace period.
+   together with the termination grace period. If a `listener_join_abandoned`
+   loss recurs, find the client whose request stays open that long.
 
 ## Query cost and results
 

@@ -186,11 +186,12 @@ impl CapturedLog {
         )
     }
 
-    fn overrun_lines(&self) -> Vec<String> {
+    fn loss_lines(&self, cause: AckedLossCause) -> Vec<String> {
+        let cause = format!("cause=\"{}\"", cause.as_str());
         String::from_utf8(self.0.lock().expect("log buffer lock").clone())
             .expect("log bytes are utf-8")
             .lines()
-            .filter(|line| line.contains("shutdown_overrun"))
+            .filter(|line| line.contains(&cause))
             .map(str::to_string)
             .collect()
     }
@@ -218,19 +219,17 @@ impl<'a> MakeWriter<'a> for CapturedLog {
     }
 }
 
-/// `rows` lost to a shutdown overrun, nothing to any other cause, and nothing
-/// left unwritten.
-fn only_overrun(rows: u64) -> AckedRowsSnapshot {
+/// `rows` lost to `cause`, nothing to any other cause, and nothing left
+/// unwritten.
+fn only_lost_to(cause: AckedLossCause, rows: u64) -> AckedRowsSnapshot {
     AckedRowsSnapshot {
-        lost_by_cause: AckedLossCause::ALL.map(|cause| {
-            if cause == AckedLossCause::ShutdownOverrun {
-                rows
-            } else {
-                0
-            }
-        }),
+        lost_by_cause: AckedLossCause::ALL.map(|c| if c == cause { rows } else { 0 }),
         unwritten: 0,
     }
+}
+
+fn only_overrun(rows: u64) -> AckedRowsSnapshot {
+    only_lost_to(AckedLossCause::ShutdownOverrun, rows)
 }
 
 /// Build a server config with automatic flushes disabled, so only the shutdown
@@ -637,13 +636,13 @@ async fn drain_overrun_counter_increments_exactly_once_on_a_real_overrun() {
             (Signal::Spans, only_overrun(0)),
         ]
     );
-    let lines = log.overrun_lines();
+    let lines = log.loss_lines(AckedLossCause::ShutdownOverrun);
     assert_eq!(lines.len(), 2, "one line per signal with rows: {lines:#?}");
     for (line, signal, rows) in [
         (&lines[0], "signal=Metrics", "rows=3"),
         (&lines[1], "signal=Logs", "rows=5"),
     ] {
-        for part in ["ERROR", signal, "cause=\"shutdown_overrun\"", rows] {
+        for part in ["ERROR", signal, rows] {
             assert!(line.contains(part), "{part} missing: {line}");
         }
     }
@@ -830,6 +829,137 @@ async fn a_stalled_second_metrics_flush_does_not_keep_the_logs_flush_from_being_
     }
 }
 
+/// A shutdown that has given up on the listener join and has rows acknowledged
+/// after its last ingest flush.
+struct LateRows {
+    shutdown: tokio::task::JoinHandle<anyhow::Result<()>>,
+    acked: ravel_server::AckedRowHandles,
+    /// Holds the metadata sink's PUT, and with it the drain.
+    gate: ravel_object_store::fault::GateHandle,
+    /// Its request never completes, so the listener keeps its router clones and
+    /// the shard actors cannot write the late rows as they stop.
+    _open: tokio::net::TcpStream,
+}
+
+const LATE_METRIC_ROWS: u64 = 1;
+const LATE_LOG_ROWS: u64 = 2;
+
+/// Gets [`LATE_METRIC_ROWS`] and [`LATE_LOG_ROWS`] acknowledged after the
+/// drain's last ingest flush. The metadata sink writes its pending record later
+/// in the drain than that flush, so a held metadata PUT shows that the flush is
+/// over.
+async fn shutdown_with_rows_acked_after_the_last_flush() -> LateRows {
+    /// The listener join gets four fifths of this. The late exports complete in
+    /// a small part of the rest.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let gate = faults.hold(Op::Put, Some("/m/meta".to_string()), Occurrence::Always);
+    let running = start_server_configured(faults, Mode::Gateway, None, |config| {
+        config.shutdown_timeout = SHUTDOWN_TIMEOUT;
+    })
+    .await;
+    send_buffered_rows(&running, 3, 5).await;
+    let (metrics, logs) = export_bodies(LATE_METRIC_ROWS as i64, LATE_LOG_ROWS as i64);
+    let addr = running.http_addr;
+    let metrics_stream = begin_buffered_export(addr, "/v1/metrics", &metrics).await;
+    let logs_stream = begin_buffered_export(addr, "/v1/logs", &logs).await;
+    let open = begin_buffered_export(addr, "/v1/logs", &logs).await;
+    let acked = running.acked_row_handles();
+
+    let shutdown = tokio::spawn(running.shutdown());
+    tokio::time::timeout(SHUTDOWN_TIMEOUT, gate.wait_until_held(1))
+        .await
+        .expect("the drain reaches the metadata write after the abandoned join");
+    finish_buffered_export(metrics_stream, &metrics).await;
+    finish_buffered_export(logs_stream, &logs).await;
+    let waiting = |rows| AckedRowsSnapshot {
+        unwritten: rows,
+        ..Default::default()
+    };
+    assert_eq!(
+        acked.snapshots(),
+        [
+            (Signal::Metrics, waiting(LATE_METRIC_ROWS)),
+            (Signal::Logs, waiting(LATE_LOG_ROWS)),
+            (Signal::Spans, waiting(0)),
+        ],
+        "the first rows are stored and the late rows are not"
+    );
+    LateRows {
+        shutdown,
+        acked,
+        gate,
+        _open: open,
+    }
+}
+
+/// Issue #5555: a drain that ends in time after it gave up on the listener join
+/// counts the rows acknowledged after its last ingest flush, with one ERROR
+/// line for each signal that had any.
+#[tokio::test]
+async fn rows_acked_after_the_last_flush_of_an_abandoned_join_are_counted() {
+    let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
+    let log = CapturedLog::default();
+    let _subscriber = log.install();
+    let overruns = ravel_server::drain_overrun_total();
+
+    let late = shutdown_with_rows_acked_after_the_last_flush().await;
+    for id in late.gate.held() {
+        assert!(late.gate.release(id), "releasing a held call must succeed");
+    }
+    late.shutdown
+        .await
+        .expect("shutdown task")
+        .expect("the drain ends within the timeout");
+
+    assert_eq!(ravel_server::drain_overrun_total(), overruns);
+    let cause = AckedLossCause::ListenerJoinAbandoned;
+    assert_eq!(
+        late.acked.snapshots(),
+        [
+            (Signal::Metrics, only_lost_to(cause, LATE_METRIC_ROWS)),
+            (Signal::Logs, only_lost_to(cause, LATE_LOG_ROWS)),
+            (Signal::Spans, only_lost_to(cause, 0)),
+        ]
+    );
+    let lines = log.loss_lines(cause);
+    assert_eq!(lines.len(), 2, "one line per signal with rows: {lines:#?}");
+    for (line, signal, rows) in [
+        (&lines[0], "signal=Metrics", "rows=1"),
+        (&lines[1], "signal=Logs", "rows=2"),
+    ] {
+        for part in ["ERROR", signal, rows] {
+            assert!(line.contains(part), "{part} missing: {line}");
+        }
+    }
+}
+
+/// A drain that gives up on the listener join and then overruns
+/// `--shutdown-timeout` counts its late rows once, as an overrun.
+#[tokio::test]
+async fn an_overrun_after_an_abandoned_join_counts_its_rows_as_an_overrun() {
+    let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
+
+    let late = shutdown_with_rows_acked_after_the_last_flush().await;
+    late.shutdown
+        .await
+        .expect("shutdown task")
+        .expect_err("the held metadata write outlasts the timeout");
+
+    assert_eq!(
+        late.acked.snapshots(),
+        [
+            (Signal::Metrics, only_overrun(LATE_METRIC_ROWS)),
+            (Signal::Logs, only_overrun(LATE_LOG_ROWS)),
+            (Signal::Spans, only_overrun(0)),
+        ]
+    );
+    for id in late.gate.held() {
+        assert!(late.gate.release(id), "releasing a held call must succeed");
+    }
+}
+
 /// A gateway with one buffered row, for the two tests that measure how long
 /// the drain waits for the flush of that row. The gate holds the first l0 PUT,
 /// which is the drain's.
@@ -970,7 +1100,10 @@ async fn drain_overrun_counter_stays_zero_on_a_clean_drain() {
             (Signal::Spans, only_overrun(0)),
         ]
     );
-    assert_eq!(log.overrun_lines(), Vec::<String>::new());
+    assert_eq!(
+        log.loss_lines(AckedLossCause::ShutdownOverrun),
+        Vec::<String>::new()
+    );
 }
 
 /// Readiness flips to 503 before the first listener closes: a probe issued
