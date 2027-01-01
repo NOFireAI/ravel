@@ -5092,8 +5092,11 @@ baseline: `rseg` (8), `rlog` (6), `compaction-record` (2, for
 `--reencode-compaction-parts`, and 3), `rewrite-record` (2) and `didx` (1).
 Activating the last three follows the order in
 [Activating the count index](#activating-the-count-index-didx). `rseg` at 8
-needs no other family first, and no data needs it yet: RSEG 8 adds the value
-kinds of delta-temporality metrics, which this release does not ingest. `rlog`
+needs no other family first. RSEG 8 adds the value kinds of delta-temporality
+metrics, so activating it is what makes a server
+[accept delta metrics](../ingest.md#delta-temporality-metrics). Activate it for
+that reason only: it changes nothing for cumulative metrics, and once one RSEG 8
+object exists a release that reads only RSEG 7 cannot read it. `rlog`
 at 6 needs no other family first either. RLOG 6 adds typed columns for
 [declared log body paths](configuration.md#declared-log-body-paths): once it is
 active, the ingest log flush writes them for a tenant that declares a path, the

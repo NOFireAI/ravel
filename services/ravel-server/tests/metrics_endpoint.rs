@@ -706,7 +706,7 @@ async fn the_collisions_help_names_the_value_kind_mismatch_it_counts() {
 
 /// `ravel_ingest_delta_timestamp_collisions_total` is on the scrape of a
 /// running server with its HELP line, for metrics only: logs and spans have no
-/// temporality. It reads 0, since no wire protocol sends a delta point.
+/// temporality. It reads 0, since this server received no delta point.
 #[tokio::test]
 async fn the_delta_timestamp_collisions_family_renders_for_metrics_only() {
     let running = start_test_server(Mode::All, u64::MAX, false).await;

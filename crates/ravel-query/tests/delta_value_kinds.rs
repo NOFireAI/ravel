@@ -3,8 +3,9 @@
 //! whose callers read a sample as cumulative: `ravel-cli export` refuses it that
 //! way. SQL `samples` asks for delta samples by a fetch of their own and names
 //! each row's temporality. The PromQL engine reads them tagged as such, and
-//! evaluates them by the rules of decision 7. Nothing writes a delta kind in
-//! production, so the segment writer builds the objects here.
+//! evaluates them by the rules of decision 7. The segment writer builds the
+//! objects here; `ravel-server`'s delta ingest tests cover the ones ingest
+//! writes.
 //!
 //! Cumulative series read the same from an RSEG 7 and an RSEG 8 object.
 #![allow(clippy::expect_used, clippy::unwrap_used)]

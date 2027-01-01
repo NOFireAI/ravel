@@ -150,8 +150,9 @@ numbers.
   `n-12` to `n-9`
   (`v8_object_without_delta_series_differs_from_v7_only_in_version_field`). The
   object's content hash, which its commit record holds, differs with them.
-- No writer in this build produces kind 2 or 3: ingest rejects delta points, and
-  a rewrite only carries a kind its input already has. PromQL evaluates
+- The ingest flush produces kinds 2 and 3, from delta points that ingest accepts
+  only while `rseg` is active at 8 or more. A rewrite carries the kind its input
+  has. PromQL evaluates
   a series of kind 2 or 3. SQL `samples` returns a series of kind 2 with
   `delta` in its `temporality` column and leaves out kind 3, as it does kind 1.
   `ravel-cli export` refuses kinds 2 and 3 as unsupported and names the kind

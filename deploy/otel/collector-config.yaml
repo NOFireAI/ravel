@@ -46,18 +46,20 @@ receivers:
       network:
 
 processors:
-  # Ravel stores cumulative metrics only: a delta-temporality Sum or Histogram
-  # is rejected whole at normalization (counted under
-  # `ravel_admission_rejected_total{reason="structural"}`), because converting
-  # delta to cumulative needs per-series state across requests and every Ravel
-  # compute process is disposable. This processor holds that state in the
-  # collector, which is the right place for it, and emits cumulative points.
-  # It runs before `batch` so batching sees the converted points.
+  # Ravel stores delta-temporality metrics only after `rseg` version 8 is
+  # activated on a deployment with a tenant-hash key. The quickstart server runs
+  # with `--tenant-hash-unkeyed`, so it cannot be activated and rejects delta
+  # points (counted under
+  # `ravel_admission_rejected_total{reason="structural"}`). This processor turns
+  # them into cumulative points, with the running total of each series in the
+  # memory of the collector. It runs before `batch` so batching sees the
+  # converted points.
   #
   # `hostmetrics` emits cumulative sums already, so this is a no-op for the
-  # quickstart's own pipeline. It is here because it is the piece any real
-  # deployment needs the moment an exporter that defaults to delta (the
-  # OpenTelemetry SDKs for .NET, Go, and Python among them) points at Ravel.
+  # quickstart's own pipeline. It is here for an exporter with delta
+  # temporality that somebody directs at this collector. On a keyed deployment,
+  # activate `rseg` 8 first and remove this processor after:
+  # docs/guides/ingest.md, "Delta temporality metrics".
   deltatocumulative:
     # Drop a series' accumulated state after this long without a new point, so
     # a churning series set cannot grow memory without bound.

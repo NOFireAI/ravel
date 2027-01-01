@@ -10468,8 +10468,8 @@ and its rejected alternatives.
 
 ## Delta value kinds: which surfaces evaluate them (ADR-5698)
 
-RSEG 8 can hold delta scalar and delta histogram series. No production path
-writes one yet, and no server accepts a delta point. PromQL evaluates them. SQL
+RSEG 8 can hold delta scalar and delta histogram series. OTLP and OTAP ingest
+write them once `rseg` 8 is active. PromQL evaluates them. SQL
 `samples` returns their samples and names the temporality of each row.
 `ravel-cli export` refuses them, because its output does not say which samples
 are delta.

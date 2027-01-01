@@ -1346,15 +1346,24 @@ checks, byte for byte as before.
 
 `IngestValue` has four variants: `Scalar`, `Histogram`, `DeltaScalar` and
 `DeltaHistogram`. A delta point holds the change over its own interval, and is
-stored with the value and timestamp it carries. No wire protocol sends one yet:
-the OTLP and OTAP normalizers reject delta metrics while the `delta` gate of
-`IngestLimits` is closed, which is its default and which no server opens yet,
-and Remote Write carries no temporality. A normalized point carries its
-temporality, and its conversion into an `IngestPoint` picks the variant. So what
-follows is reached only by a direct caller of the router that passes a delta
-`IngestPoint` (`write_values`, `submit_values` and their siblings) or a
-normalized point marked delta (`write`, `submit`).
+stored with the value and timestamp it carries. A normalized point carries its
+temporality, and its conversion into an `IngestPoint` picks the variant. The
+OTLP and OTAP normalizers produce a delta point only while the `delta` gate of
+`IngestLimits` is open. Remote Write carries no temporality, and `ravel-cli load`
+builds cumulative points.
 
+- **The gate of a request.** The default of `IngestLimits` is a closed gate.
+  `ravel-server` decides it for each request (`IngestState::request_limits`): a
+  request that holds a delta metric asks `IngestRouter::check_delta`, which
+  answers from the policy view that the write itself asks. `Ok` opens the gate,
+  `DeltaRefused` closes it with the cause, and any other error ends the request
+  with that error, before it is normalized. The label-byte projection and the
+  normalizer of the request get the same limits. An OTLP metric with no data
+  points does not ask, and an OTAP one does.
+- **A view that never read.** `check_delta`, and the router's check of a write
+  with delta points, treat it as stale. A write of cumulative points keeps the
+  blind-view exemption above, because every version stores them. For delta points
+  the baseline would be a permanent refusal on a store where 8 may be active.
 - **Buffer and flush.** The shard buffer keeps the four kinds apart, and the
   flush writes each series under its own RSEG `value_kind`, 2 for a delta
   scalar and 3 for a delta histogram. A delta histogram is written with
@@ -1372,9 +1381,10 @@ normalized point marked delta (`write`, `submit`).
   `DeltaRefusal::NoActivationPolicy` when the router has no policy and writes
   its built-in version 7. The activation-policy checks above come first, so a
   stale view still answers with the retryable `CompatRefused`. The transports
-  map `DeltaRefused` to HTTP 400 or `INVALID_ARGUMENT`. After an operator
-  activates `rseg` 8, a process keeps refusing until its next refresh of
-  `sys/compat`, and a sender drops what is refused in that window.
+  map `DeltaRefused` to HTTP 400 or `INVALID_ARGUMENT`. Only a direct caller of
+  the router that skips the gate above gets it. After an operator activates
+  `rseg` 8, a process keeps refusing until its next refresh of `sys/compat`, and a
+  sender drops what is refused in that window.
 - **A flush granted a lower version.** The flush takes its version at permit
   grant, so rows admitted under 8 can meet a grant of 7. One `CompatView` does
   not go back to a lower version; a second policy installed on the router, whose

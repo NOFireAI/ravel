@@ -501,7 +501,7 @@ pub enum Error {
     /// evaluator has rules for every kind RSEG 8 stores and does not return
     /// this; `ravel-query` keeps mapping it beside its fetch refusal of the
     /// same text.
-    #[error("a matched series has value kind {value_kind}, which queries do not support")]
+    #[error("a matched series has value kind {value_kind}, which this read does not support")]
     UnsupportedValueKind { value_kind: &'static str },
     #[error("series source error: {0}")]
     Source(#[from] SourceError),

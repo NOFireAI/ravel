@@ -3,8 +3,8 @@
 //! `ravel_server::start` server, compared with what `/api/v1/query_range` and
 //! `ravel_query_promql` answer for the same query, range and step (#5928).
 //!
-//! No wire protocol writes delta points yet, so the segments are written
-//! straight to the store. Times are in minutes. Every series has one sample a
+//! The segments are written straight to the store, so that this needs no
+//! activation of `rseg` 8. Times are in minutes. Every series has one sample a
 //! minute and grows by 1 in it, so `increase(...[5m])` is 5 wherever its window
 //! holds samples of one temporality.
 
