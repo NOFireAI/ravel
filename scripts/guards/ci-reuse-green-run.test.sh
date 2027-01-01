@@ -103,7 +103,7 @@ jobs() {
   for spec in lint "check-shard (1)" "check-shard (2)" "sql-shard (endpoints, 1/2)" \
     "flight-sql-shard (1)" features-agents features-mcp promql-difftest \
     object-store-contract "tla-models (commit)" sdk supply-chain compat-tests \
-    doc-scripts-rest "doc-scripts-suite (metricsbench)" \
+    doc-scripts-rest "doc-scripts-suite (metricsbench-1)" "doc-scripts-suite (metricsbench-2)" \
     "doc-scripts-suite (clickbench-kit)" "doc-scripts-suite (investigations)" \
     check sql flight-sql features tla coverage doc-scripts; do
     printf '%s=success\n' "${spec}"
@@ -384,7 +384,7 @@ jobs 1 compat-tests=skipped
 pr "green run skipped compat-tests" full "${DOC1}"
 jobs 1 compat-tests=failure
 pr "green run in which compat-tests failed" full "${DOC1}"
-for leg in metricsbench clickbench-kit investigations; do
+for leg in metricsbench-1 metricsbench-2 clickbench-kit investigations; do
   jobs 1 "doc-scripts-suite (${leg})=failure"
   pr "green run in which the ${leg} suite failed" full "${DOC1}"
   jobs 1 "doc-scripts-suite (${leg})=skipped"
