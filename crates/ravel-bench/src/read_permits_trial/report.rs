@@ -526,7 +526,8 @@ fn rss_line(figs: &TrialFigures, clients: usize, writes: Writes) -> RuleLine {
 
 /// One read gate decode per part for every query that succeeded, and for every
 /// query when none failed; none inline. A failed query may stop part way, so
-/// with failures the jobs lie between the two.
+/// with failures the jobs lie between the two. Proves nothing when no query
+/// succeeded.
 fn decode_line(figs: &TrialFigures, cell: &Cell, parts: usize) -> RuleLine {
     let parts = parts as f64;
     let read = || -> Result<_, TrialFigureError> {
@@ -1136,6 +1137,13 @@ mod tests {
         );
         undecided(
             &[("p1/c4/none/read_gate_decode_inline", Some(1.0))],
+            &["decode_proof@p1/c4/none"],
+        );
+        undecided(
+            &[
+                ("p1/c4/none/query_failed", Some(120.0)),
+                ("p1/c4/none/read_gate_decode_jobs", Some(0.0)),
+            ],
             &["decode_proof@p1/c4/none"],
         );
 

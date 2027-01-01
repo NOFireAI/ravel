@@ -61,6 +61,46 @@ fn a_tiny_trial_emits_every_figure_once() {
     assert_eq!(doc["verdict"]["answer"], "could_not_measure");
 }
 
+/// A part always runs one cell, so two parts too short for any run the smoke
+/// trial's two cells, and only the second one reports.
+#[test]
+fn a_trial_in_parts_goes_on_where_the_last_part_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = |write_rate: &str| {
+        Command::new(BIN)
+            .args(["--smoke", "--part-minutes", "0.001"])
+            .args(["--write-rate", write_rate])
+            .arg("--fixture-dir")
+            .arg(dir.path().join("fixture"))
+            .arg("--progress-file")
+            .arg(dir.path().join("progress"))
+            .output()
+            .unwrap()
+    };
+    let first = part("5");
+    let stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert_eq!(first.status.code(), Some(4), "{stderr}");
+    assert!(first.stdout.is_empty());
+    let other = part("6");
+    assert_eq!(other.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&other.stderr).contains("other settings"));
+    let second = part("5");
+    let stderr = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert_eq!(second.status.code(), Some(3), "{stderr}");
+    let doc: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    let names: Vec<_> = doc["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["cell"].as_str().unwrap(), c["repetitions"].as_u64()))
+        .collect();
+    assert_eq!(
+        names,
+        [("p1/c1/strict", Some(1)), ("p2/c1/strict", Some(1))]
+    );
+    assert_eq!(doc["stamp"]["invocations"], 2);
+}
+
 fn small_fixture(dir: &Path) {
     let config = FixtureConfig {
         parts: 1,

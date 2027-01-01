@@ -45,6 +45,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 pub mod fixture;
 pub mod load;
 pub mod report;
@@ -61,7 +63,7 @@ pub const MIN_HOST_CORES: usize = 6;
 pub const WRITE_TARGET_CORES: f64 = 0.3;
 
 /// The write load of a cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Writes {
     None,
     Strict,
@@ -81,7 +83,7 @@ impl Writes {
 }
 
 /// What the server of a cell is started with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Arm {
     /// One read permit, the default on two cores.
     One,
@@ -109,7 +111,7 @@ impl Arm {
 }
 
 /// One cell of the trial.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Cell {
     pub arm: Arm,
     pub clients: usize,
@@ -153,8 +155,20 @@ pub struct TrialConfig {
     pub write_rate: Option<f64>,
     /// No extra repetition starts that would end past this.
     pub budget: Duration,
+    /// Runs the trial in parts, for a caller that cannot wait for all of it.
+    pub parts: Option<Parts>,
     /// Fewest cores the host must offer.
     pub min_cores: usize,
+}
+
+/// How a trial is split over several invocations.
+#[derive(Debug, Clone)]
+pub struct Parts {
+    /// Keeps every sample taken so far between invocations.
+    pub progress_file: PathBuf,
+    /// After its first cell, an invocation starts none that would end past
+    /// this.
+    pub length: Duration,
 }
 
 impl TrialConfig {

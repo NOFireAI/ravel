@@ -13,7 +13,8 @@
 //!
 //! One JSON document goes to stdout, a table to stderr. Exit 0 for the verdict
 //! `flip` or `keep`, 1 when the report fails its own check, 2 when the run
-//! itself fails or the host is refused, 3 for `could_not_measure`.
+//! itself fails or the host is refused, 3 for `could_not_measure`, 4 when
+//! `--part-minutes` left cells for the next invocation.
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -30,7 +31,7 @@ use ravel_bench::read_permits_trial::report::{
 };
 use ravel_bench::read_permits_trial::run::run_trial;
 use ravel_bench::read_permits_trial::server::{leave_server_cores, own_exe, serve};
-use ravel_bench::read_permits_trial::{MIN_HOST_CORES, TrialConfig, Writes};
+use ravel_bench::read_permits_trial::{MIN_HOST_CORES, Parts, TrialConfig, Writes};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -60,6 +61,15 @@ struct Args {
     /// set.
     #[arg(long)]
     fixture_dir: Option<PathBuf>,
+    /// Keeps every sample here after each cell, and goes on from what is there.
+    /// Use it with a kept `--fixture-dir`, or each part builds the fixture
+    /// again.
+    #[arg(long, requires = "part_minutes")]
+    progress_file: Option<PathBuf>,
+    /// Starts no cell, after the first, that would end past this many minutes,
+    /// and exits with 4 when cells are left. Repeat the command to go on.
+    #[arg(long, requires = "progress_file")]
+    part_minutes: Option<f64>,
     /// Two short cells over a small fixture, on three cores or more.
     #[arg(long)]
     smoke: bool,
@@ -111,6 +121,17 @@ fn config(args: &Args, fixture_dir: PathBuf) -> anyhow::Result<TrialConfig> {
         window: Duration::try_from_secs_f64(args.seconds)?,
         write_rate: args.write_rate,
         budget: Duration::try_from_secs_f64(args.budget_minutes * 60.0)?,
+        parts: args
+            .progress_file
+            .clone()
+            .zip(args.part_minutes)
+            .map(|(progress_file, minutes)| {
+                anyhow::Ok(Parts {
+                    progress_file,
+                    length: Duration::try_from_secs_f64(minutes * 60.0)?,
+                })
+            })
+            .transpose()?,
         min_cores: MIN_HOST_CORES,
     };
     if !args.smoke {
@@ -149,7 +170,9 @@ fn trial(args: &Args) -> anyhow::Result<ExitCode> {
     if temporary && fixture_dir.exists() {
         std::fs::remove_dir_all(&fixture_dir)?;
     }
-    let report = report?;
+    let Some(report) = report? else {
+        return Ok(ExitCode::from(4));
+    };
     let text = report_json(&report);
     println!("{text}");
     eprint!("{}", report_table(&report));

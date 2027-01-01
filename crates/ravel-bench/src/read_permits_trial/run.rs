@@ -1,10 +1,12 @@
 //! The whole run: fixture, write rate, cells, extra repetitions, report.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::fixture::{FixtureIndex, ensure_fixture};
@@ -124,10 +126,135 @@ fn host_stamp(load_cores: &str) -> Value {
     })
 }
 
-/// Runs the trial. `exe` is started as the server process of every cell, and
-/// `load_cores` is the list this process was limited to.
-pub fn run_trial(config: &TrialConfig, exe: &Path, load_cores: &str) -> anyhow::Result<Report> {
+/// What a trial has done so far: what a part of it leaves for the next.
+#[derive(Serialize, Deserialize)]
+struct Progress {
+    /// What the parts must agree on.
+    settings: Value,
+    /// Invocations so far, and the time they took together.
+    parts: usize,
+    spent: Duration,
+    /// The write rate and, by write mode, the cores writes alone used.
+    rate: Option<f64>,
+    alone: BTreeMap<String, f64>,
+    /// What the first server came up as.
+    server: Option<Ready>,
+    /// Every cell to run with its repetition, in order. `runs` holds the
+    /// results of the first ones.
+    queue: Vec<(usize, Cell)>,
+    runs: Vec<CellRun>,
+}
+
+impl Progress {
+    /// The progress in the config's file, or a trial not yet begun.
+    fn resume(config: &TrialConfig, exe: &Path) -> anyhow::Result<Progress> {
+        let exe = std::fs::metadata(exe)?;
+        let settings = json!({
+            "fixture": config.fixture,
+            "clients": config.clients,
+            "writes": config.writes,
+            "control_clients": config.control_clients,
+            "repetitions": config.repetitions,
+            "max_extra_repetitions": config.max_extra_repetitions,
+            "warmup": config.warmup,
+            "window": config.window,
+            "write_rate": config.write_rate,
+            "budget": config.budget,
+            "exe_bytes": exe.len(),
+            "exe_modified": exe.modified()?,
+        });
+        if let Some(parts) = &config.parts
+            && parts.progress_file.exists()
+        {
+            let text = std::fs::read(&parts.progress_file)?;
+            let progress: Progress = serde_json::from_slice(&text)
+                .with_context(|| format!("read {}", parts.progress_file.display()))?;
+            ensure!(
+                progress.settings == settings,
+                "{} holds a trial with other settings or of another build",
+                parts.progress_file.display()
+            );
+            return Ok(progress);
+        }
+        Ok(Progress {
+            settings,
+            parts: 0,
+            spent: Duration::ZERO,
+            rate: None,
+            alone: BTreeMap::new(),
+            server: None,
+            queue: (0..config.repetitions)
+                .flat_map(|r| config.cells(r).into_iter().map(move |cell| (r, cell)))
+                .collect(),
+            runs: Vec::new(),
+        })
+    }
+
+    /// Writes the progress to the config's file, if it has one, by a rename,
+    /// so a part that dies leaves the last complete state.
+    fn save(&self, config: &TrialConfig) -> anyhow::Result<()> {
+        let Some(parts) = &config.parts else {
+            return Ok(());
+        };
+        let partial = parts.progress_file.with_extension("partial");
+        std::fs::write(&partial, serde_json::to_vec(self)?)?;
+        std::fs::rename(&partial, &parts.progress_file)?;
+        Ok(())
+    }
+
+    /// Extra repetitions queued for the control cells under `writes`.
+    fn extra(&self, config: &TrialConfig, writes: Writes) -> usize {
+        self.queue
+            .iter()
+            .filter(|(r, c)| {
+                *r >= config.repetitions && c.writes == writes && c.arm == Arm::Control
+            })
+            .count()
+    }
+
+    /// Queues one more repetition of the control cells of each write mode that
+    /// needs one and has room for it. Repetitions beyond the planned ones go
+    /// only to the cells with a control, the ones whose noise is known.
+    fn queue_extra(&mut self, config: &TrialConfig) {
+        let Some(control_clients) = config.control_clients else {
+            return;
+        };
+        let one_set = cell_time(config) * 3;
+        let now = Report::new(config, Value::Null, &self.runs);
+        let mut ends = self.spent;
+        for &writes in &config.writes {
+            let n = self.extra(config, writes);
+            if n < config.max_extra_repetitions
+                && ends + one_set <= config.budget
+                && wants_more(&now, control_clients, writes)
+            {
+                ends += one_set;
+                let repetition = config.repetitions + n;
+                let cells = config.arms(repetition, control_clients, writes);
+                self.queue
+                    .extend(cells.into_iter().map(|c| (repetition, c)));
+            }
+        }
+    }
+}
+
+/// How long a cell takes, its server's start and its drain included.
+fn cell_time(config: &TrialConfig) -> Duration {
+    config.warmup + config.window + Duration::from_secs(10)
+}
+
+/// Runs the trial, or the next part of it. `exe` is started as the server
+/// process of every cell, and `load_cores` is the list this process was limited
+/// to. `None` when cells are left for another part.
+pub fn run_trial(
+    config: &TrialConfig,
+    exe: &Path,
+    load_cores: &str,
+) -> anyhow::Result<Option<Report>> {
     let started = Instant::now();
+    let mut progress = Progress::resume(config, exe)?;
+    progress.parts += 1;
+    let before = progress.spent;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -151,63 +278,60 @@ pub fn run_trial(config: &TrialConfig, exe: &Path, load_cores: &str) -> anyhow::
         exe,
         fixture: Arc::clone(&fixture),
         runtime: &runtime,
-        server: None,
+        server: progress.server.take(),
     };
-    let rate = match config.write_rate {
+    let rate = match progress.rate {
         Some(rate) => rate,
-        None => trial.calibrate()?,
+        None => {
+            let rate = match config.write_rate {
+                Some(rate) => rate,
+                None => trial.calibrate()?,
+            };
+            for &writes in config.writes.iter().filter(|w| **w != Writes::None) {
+                let cores = trial.write_cores(writes, rate)?;
+                progress.alone.insert(writes.name().to_owned(), cores);
+            }
+            progress.rate = Some(rate);
+            rate
+        }
     };
-    let mut alone = serde_json::Map::new();
-    for &writes in config.writes.iter().filter(|w| **w != Writes::None) {
-        let cores = trial.write_cores(writes, rate)?;
-        alone.insert(writes.name().to_owned(), json!(cores));
-    }
-
-    let measuring = Instant::now();
     let load = CellLoad {
         warmup: config.warmup,
         window: config.window,
         write_rate: rate,
         patience: PATIENCE,
     };
-    let mut runs: Vec<CellRun> = Vec::new();
-    for repetition in 0..config.repetitions {
-        for cell in config.cells(repetition) {
-            runs.push(trial.cell_logged(cell, &load, repetition, started)?);
+    let mut cells_here = 0;
+    loop {
+        if progress.runs.len() == progress.queue.len() {
+            progress.queue_extra(config);
         }
-    }
-
-    // Repetitions beyond the planned ones go only to the cells with a control,
-    // the ones whose noise is known.
-    let mut extra: Vec<(Writes, usize)> = config.writes.iter().map(|w| (*w, 0)).collect();
-    if let Some(control_clients) = config.control_clients {
-        let one_set = (config.warmup + config.window + Duration::from_secs(10)) * 3;
-        loop {
-            let now = Report::new(config, Value::Null, &runs);
-            let mut added = false;
-            for (writes, n) in &mut extra {
-                if *n >= config.max_extra_repetitions
-                    || started.elapsed() + one_set > config.budget
-                    || !wants_more(&now, control_clients, *writes)
-                {
-                    continue;
-                }
-                let repetition = config.repetitions + *n;
-                for cell in config.arms(repetition, control_clients, *writes) {
-                    runs.push(trial.cell_logged(cell, &load, repetition, started)?);
-                }
-                *n += 1;
-                added = true;
-            }
-            if !added {
-                break;
-            }
+        let Some(&(repetition, cell)) = progress.queue.get(progress.runs.len()) else {
+            break;
+        };
+        if let Some(parts) = &config.parts
+            && cells_here > 0
+            && started.elapsed() + cell_time(config) > parts.length
+        {
+            eprintln!(
+                "{} of {} cells done",
+                progress.runs.len(),
+                progress.queue.len()
+            );
+            return Ok(None);
         }
+        let run = trial.cell_logged(cell, &load, repetition, started)?;
+        progress.runs.push(run);
+        cells_here += 1;
+        progress.server.clone_from(&trial.server);
+        progress.spent = before + started.elapsed();
+        progress.save(config)?;
     }
-    let server = trial.server.as_ref().context("no server was started")?;
-    let extra: serde_json::Map<String, Value> = extra
+    let server = progress.server.as_ref().context("no server was started")?;
+    let extra: serde_json::Map<String, Value> = config
+        .writes
         .iter()
-        .map(|(w, n)| (w.name().to_owned(), json!(n)))
+        .map(|w| (w.name().to_owned(), json!(progress.extra(config, *w))))
         .collect();
     let stamp = json!({
         "host": host_stamp(load_cores),
@@ -224,16 +348,16 @@ pub fn run_trial(config: &TrialConfig, exe: &Path, load_cores: &str) -> anyhow::
             "rate_per_s": rate,
             "points_per_write": POINTS_PER_WRITE,
             "max_in_flight": load::MAX_WRITES_IN_FLIGHT,
-            "server_cores_writes_alone": alone,
+            "server_cores_writes_alone": progress.alone,
         },
         "warmup_s": config.warmup.as_secs_f64(),
         "window_s": config.window.as_secs_f64(),
         "repetitions": config.repetitions,
         "extra_repetitions": extra,
-        "cells_wall_s": measuring.elapsed().as_secs_f64().round(),
-        "run_wall_s": started.elapsed().as_secs_f64().round(),
+        "invocations": progress.parts,
+        "run_wall_s": progress.spent.as_secs_f64().round(),
     });
-    Ok(Report::new(config, stamp, &runs))
+    Ok(Some(Report::new(config, stamp, &progress.runs)))
 }
 
 fn ms(samples: &[Duration], q: f64) -> f64 {

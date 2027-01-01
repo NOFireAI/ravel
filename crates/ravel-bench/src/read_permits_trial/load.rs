@@ -15,6 +15,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use ravel_server::otlp_http::{EFFECTIVE_INGEST_MODE_HEADER, INGEST_MODE_HEADER};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::fixture::FixtureIndex;
@@ -42,7 +43,7 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 pub const OTHER_WORK_CORES: f64 = 0.5;
 
 /// What one probed endpoint did in a window.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProbeTally {
     pub sent: u64,
     /// Probes answered 200.
@@ -66,7 +67,7 @@ impl ProbeTally {
 }
 
 /// What one repetition of one cell measured.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellRun {
     pub cell: Cell,
     pub window_s: f64,
