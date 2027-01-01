@@ -121,6 +121,11 @@ On shutdown, the server stops every listener first. Then it drains the
 buffered records in one last group write. After that write, no query surface
 can submit again. The drain is bounded at `--audit-max-age` plus five seconds.
 
+A query or an alert evaluation tick that did not stop in time can still try to
+submit a record after that write. The record is refused. [Graceful
+shutdown](operations/deployment.md#graceful-shutdown) says what an alert rule
+does then.
+
 - A slow store finishes well inside the bound. The write is one object PUT
   plus one commit record, and each retries a few times before the pipeline
   stops.
