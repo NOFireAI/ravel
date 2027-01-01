@@ -6,7 +6,8 @@ description: Use when the user gives a paragraph of feature intent and wants the
 # Delivering an epic end to end
 
 One paragraph of intent in, merged epic out. Five stages; exactly one
-human gate (ADR approval, end of stage 1). Every other decision is yours.
+human gate (ADR approval, end of stage 1), and one question before it when
+an earlier ADR says not to build this. Every other decision is yours.
 The ledger in the epic issue is the source of truth for resume: write it
 before acting, not after, so a dropped session loses nothing.
 
@@ -54,7 +55,9 @@ skip it, say so in the epic body and say why.
    docs/adrs/ for an earlier decision on the same thing. If one says not
    to build it, or to fix something else first, tell the user before any
    design work: quote its reason and offer "fix that first" as a choice,
-   also when you had no question of your own to ask.
+   also when you had no question of your own to ask. Wait for the answer.
+   This is the one stop before the approval in step 4, and only such an
+   ADR causes it.
 2. Open the epic issue FIRST:
    `gh issue create --title "Epic: <feature>" --body-file <body>`
    Body: intent paragraph, Stage 0 numbers, empty `## Tasks` checklist,
@@ -77,8 +80,9 @@ skip it, say so in the epic body and say why.
 4. STOP. Present ADR summary, rejected alternatives, and issue number.
    Put first a list of every goal the user stated, in their words, each
    marked kept, changed or dropped. A changed or dropped goal gets one
-   full sentence on what they get instead, or that they get nothing. Write the list in plain sentences even when a terse style
-   is on: a dropped goal in a fragment gets approved unread.
+   full sentence on what they get instead, or that they get nothing. Write
+   the list in plain sentences even when a terse style is on: a dropped
+   goal in a fragment gets approved unread.
    Nothing is committed yet: there is no stub to land, because the issue
    number already reserves the ADR number. This is the only mandatory
    human gate; on approval, commit the ADR
