@@ -346,6 +346,16 @@ See the entries for #5673, #5713, #5718, #5759, #5760, #5790, #5817, #5835,
   requests. `GET /api/v1/admin/cluster` has the section too, always `unavailable`
   with the new reason `admin_role_only`, because no server reads the records
   (ADR-5812, issue #5843).
+- **`ravel-cli maintain migrate --body-paths` adds a tenant's declared log body
+  paths to objects already stored (#5762).** It reads the declaration, reads the
+  footer of each log object, and rewrites a bucket when an object lacks a declared
+  path under its declared type. It needs `--tenant-hash-key-file` and is refused
+  with exit 5 unless `rlog` is active at version 6. Buckets that are already
+  compacted are rewritten only with `--reencode-compaction-parts`, which also
+  needs `compaction-record` active at 2 or 3. Each bucket it leaves is reported
+  with the reason. `--dry-run` reports what it would rewrite and writes nothing.
+  The job keeps no cursor, so each run reads the footers of the finished buckets
+  again. No query reads the columns yet (ADR-5699).
 
 ### Changed
 
