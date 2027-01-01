@@ -258,15 +258,53 @@ pub(crate) struct BucketGrid {
 }
 
 impl BucketGrid {
-    fn interval_ns(&self) -> i64 {
+    pub(crate) fn interval_ns(&self) -> i64 {
         self.scrape_secs * NS_PER_SEC
     }
 
     /// The event-time window that holds every sample of the grid.
     pub(crate) fn window(&self) -> TimeRange {
-        TimeRange {
-            start_ns: hour_start() - self.steps * self.interval_ns(),
+        BucketPlace::default().window(self)
+    }
+}
+
+/// Whose bucket the flushes are written into and where its event time ends.
+/// [`BucketPlace::default`] is the one bucket this bench measures;
+/// `read_permits_trial` writes one per part.
+#[derive(Debug, Clone)]
+pub(crate) struct BucketPlace {
+    pub(crate) tenant: TenantId,
+    /// The ingest hour every flush commits into.
+    pub(crate) hour: u32,
+    /// The instant one scrape interval after the grid's last scrape.
+    pub(crate) end_ns: i64,
+}
+
+impl Default for BucketPlace {
+    fn default() -> Self {
+        BucketPlace {
+            tenant: tenant(),
+            hour: HOUR,
             end_ns: hour_start(),
+        }
+    }
+}
+
+impl BucketPlace {
+    fn hour_start_ns(&self) -> i64 {
+        i64::from(self.hour) * NS_PER_HOUR
+    }
+
+    /// The clock compaction and listing run at: past the sealing horizon.
+    fn now_ns(&self) -> i64 {
+        self.hour_start_ns() + 3 * NS_PER_HOUR
+    }
+
+    /// The event-time window that holds every sample of `grid` written here.
+    pub(crate) fn window(&self, grid: &BucketGrid) -> TimeRange {
+        TimeRange {
+            start_ns: self.end_ns - grid.steps * grid.interval_ns(),
+            end_ns: self.end_ns,
         }
     }
 }
@@ -332,7 +370,7 @@ fn hour_start() -> i64 {
 
 /// The clock compaction and listing run at: past the sealing horizon.
 fn now_ns() -> i64 {
-    hour_start() + 3 * NS_PER_HOUR
+    BucketPlace::default().now_ns()
 }
 
 fn tenant() -> TenantId {
@@ -385,7 +423,7 @@ fn label(name: &str, value: &str) -> Label {
 /// 400 permille CPU gauge, 300 counter, 150 classic histogram, 100 native
 /// histogram, 50 build-info gauge. Classic histograms take whole groups of
 /// [`CLASSIC_SERIES`]; the remainder goes to the CPU gauge.
-fn series_specs(count: usize) -> Result<Vec<SeriesSpec>, ListingChargeError> {
+fn series_specs(tenant: &TenantId, count: usize) -> Result<Vec<SeriesSpec>, ListingChargeError> {
     let counters = count * 300 / 1000;
     let classic_groups = count * 150 / 1000 / CLASSIC_SERIES;
     let natives = count * 100 / 1000;
@@ -400,7 +438,6 @@ fn series_specs(count: usize) -> Result<Vec<SeriesSpec>, ListingChargeError> {
     }
     roles.extend((0..natives).map(|_| Role::Native));
     roles.extend((0..build_info).map(|_| Role::BuildInfo));
-    let tenant = tenant();
     roles
         .into_iter()
         .enumerate()
@@ -447,7 +484,7 @@ fn series_specs(count: usize) -> Result<Vec<SeriesSpec>, ListingChargeError> {
             labels.sort_by(|a, b| a.name.cmp(&b.name));
             let labels = LabelSet::new(labels).map_err(|e| setup("label set", e))?;
             let id =
-                SeriesId::compute(&tenant, &name, &labels).map_err(|e| setup("series id", e))?;
+                SeriesId::compute(tenant, &name, &labels).map_err(|e| setup("series id", e))?;
             let key = match role {
                 Role::Classic { group, .. } => 1_000_000 + group as u64,
                 _ => i as u64,
@@ -531,6 +568,17 @@ pub struct L0Bucket {
     pub series: usize,
 }
 
+#[cfg(any(feature = "saturation", test))]
+impl L0Bucket {
+    /// The keys of the bucket's flushes: each one's data object and commit
+    /// record, which the compaction record that names them supersedes.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.objects
+            .iter()
+            .flat_map(|o| [o.data_key.as_str(), o.commit_key.as_str()])
+    }
+}
+
 /// Writes `config`'s history as L0 flushes through `SegmentWriter`.
 pub fn build_bucket(config: &RunConfig) -> Result<L0Bucket, ListingChargeError> {
     build_bucket_of(config, None)
@@ -550,7 +598,10 @@ pub fn build_bucket_of(
 /// The label set of every series [`build_bucket_on`] writes for a bucket of
 /// `count` series.
 pub(crate) fn series_labels(count: usize) -> Result<Vec<LabelSet>, ListingChargeError> {
-    Ok(series_specs(count)?.into_iter().map(|s| s.labels).collect())
+    Ok(series_specs(&tenant(), count)?
+        .into_iter()
+        .map(|s| s.labels)
+        .collect())
 }
 
 /// Writes `grid`'s scrapes as L0 flushes, restricted to the series in `keep`
@@ -559,7 +610,16 @@ pub(crate) fn build_bucket_on(
     grid: &BucketGrid,
     keep: Option<&HashSet<SeriesId>>,
 ) -> Result<L0Bucket, ListingChargeError> {
-    let mut specs = series_specs(grid.series)?;
+    build_bucket_at(grid, &BucketPlace::default(), keep)
+}
+
+/// [`build_bucket_on`] with the bucket at `place`.
+pub(crate) fn build_bucket_at(
+    grid: &BucketGrid,
+    place: &BucketPlace,
+    keep: Option<&HashSet<SeriesId>>,
+) -> Result<L0Bucket, ListingChargeError> {
+    let mut specs = series_specs(&place.tenant, grid.series)?;
     if let Some(keep) = keep {
         specs.retain(|spec| keep.contains(&spec.id));
     }
@@ -571,8 +631,9 @@ pub(crate) fn build_bucket_on(
     let steps = grid.steps;
     let per_flush = grid.steps_per_flush;
     let interval = grid.interval_ns();
-    let origin = hour_start() - steps * interval;
-    let tenant_hash = tenant_hash();
+    let origin = place.window(grid).start_ns;
+    let hour_start = place.hour_start_ns();
+    let tenant_hash = place.tenant.hash();
     let mut objects = Vec::new();
     let mut l0_bytes = 0u64;
     let mut samples = 0u64;
@@ -619,9 +680,9 @@ pub(crate) fn build_bucket_on(
             writer_epoch: 1,
             writer_seq: seq,
         };
-        let created = hour_start() + seq as i64 * grid.created_step_ns;
+        let created = hour_start + seq as i64 * grid.created_step_ns;
         let bounds = IngestBounds {
-            min_ingest_ts_ns: hour_start(),
+            min_ingest_ts_ns: hour_start,
             max_ingest_ts_ns: created,
         };
         let written = SegmentWriter::write_histograms(inputs, identity, bounds)
@@ -639,11 +700,11 @@ pub(crate) fn build_bucket_on(
             series_count: written.summary.series_count,
             min_event_ts_ns: written.summary.min_event_ts_ns,
             max_event_ts_ns: written.summary.max_event_ts_ns,
-            min_ingest_ts_ns: hour_start(),
+            min_ingest_ts_ns: hour_start,
             max_ingest_ts_ns: created,
             segment_format_version: u32::from(VERSION_V7),
             created_unix_ns: created,
-            ingest_hour_bucket: HOUR,
+            ingest_hour_bucket: place.hour,
         })
         .map_err(|e| setup("commit record", e))?;
         let commit_key = commit_key_for_record(&rec).map_err(|e| setup("commit key", e))?;
@@ -687,6 +748,17 @@ pub(crate) async fn compact_window(
     window: TimeRange,
     cap: u64,
 ) -> Result<Compacted, ListingChargeError> {
+    compact_window_at(bucket, &BucketPlace::default(), window, cap).await
+}
+
+/// [`compact_window`] for a bucket written at `place`.
+pub(crate) async fn compact_window_at(
+    bucket: &L0Bucket,
+    place: &BucketPlace,
+    window: TimeRange,
+    cap: u64,
+) -> Result<Compacted, ListingChargeError> {
+    let tenant_hash = place.tenant.hash();
     let store = Arc::new(MemoryStore::new());
     for object in &bucket.objects {
         for (key, bytes) in [
@@ -705,9 +777,9 @@ pub(crate) async fn compact_window(
     };
     let outcome = compact_bucket(
         store.as_ref(),
-        &FixedClock::new(now_ns()),
+        &FixedClock::new(place.now_ns()),
         &compactor,
-        &Bucket::new(tenant_hash(), Signal::Metrics, 0, HOUR),
+        &Bucket::new(tenant_hash, Signal::Metrics, 0, place.hour),
     )
     .await
     .map_err(|e| setup("compact_bucket", e))?;
@@ -726,7 +798,7 @@ pub(crate) async fn compact_window(
     let catalog =
         Catalog::new(backend, CatalogConfig::default()).map_err(|e| setup("catalog", e))?;
     let snapshot = catalog
-        .resolve(&tenant_hash(), Signal::Metrics, window, &[], now_ns())
+        .resolve(&tenant_hash, Signal::Metrics, window, &[], place.now_ns())
         .await
         .map_err(|e| setup("resolve", e))?;
     let mut parts = Vec::new();

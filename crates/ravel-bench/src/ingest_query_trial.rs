@@ -147,6 +147,14 @@ impl TrialFigures {
         }
     }
 
+    /// Every value recorded under `name`, in recording order.
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = f64> + 'a {
+        self.entries
+            .iter()
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
+
     /// One line per expected figure, `<name> <value>` or `<name> ERROR
     /// <reason>`, and every error in the order the lines name them.
     pub fn report(&self, expected: &[String]) -> (Vec<String>, Vec<TrialFigureError>) {
