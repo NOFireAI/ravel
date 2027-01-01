@@ -849,15 +849,18 @@ enum Command {
         /// `0` is rejected.
         ///
         /// To get objects of a given number of rows, set the target to that
-        /// number times the estimated bytes per row the load prints. On the
-        /// ClickBench corpus the estimate is 2,177 bytes, and 980,000,000 gave
-        /// objects of about 450,000 rows. A logs target tuned on a release
-        /// before 0.39.0 has to be set again (issue #5835): the buffer was then
-        /// charged more than three times as much per row, so the same value now
-        /// writes larger objects. The summary, the stderr geometry line and the
-        /// JSON load report print the derived target and the bytes per row it
-        /// came from. Rows wider than the first batch's reach the target
-        /// sooner, so only they move the size trigger.
+        /// number times the estimated bytes per row the load prints, and for
+        /// more than about 312,500 rows raise `--pipeline-depth` too, because
+        /// the derived depth does not follow an explicit target. On the
+        /// ClickBench corpus the estimate is 2,177 bytes, and 980,000,000 with
+        /// 4 shards, 100,000-row batches and a depth of 56 gave objects of
+        /// about 450,000 rows. A logs target tuned on a release before 0.39.0
+        /// has to be set again (issue #5835): the buffer was then charged more
+        /// than three times as much per row, so the same value now writes
+        /// larger objects. The summary, the stderr geometry line and the JSON
+        /// load report print the derived target and the bytes per row it came
+        /// from. Rows wider than the first batch's reach the target sooner, so
+        /// only they move the size trigger.
         ///
         /// `--target-bytes 1 --batch-rows N` restores the layout every load
         /// had before issue #2753, when `1` was the default: every batch
@@ -955,7 +958,7 @@ enum Command {
         /// plus the flush target divided by 100,000,000 bytes per second
         /// (`ENCODE_BYTES_PER_SECOND`), the time a flush released by the age
         /// trigger may spend encoding a target-sized object before its PUT
-        /// starts. At the 60 s default delay the stock 1,850,000,000 target
+        /// starts. At the 60 s default delay a 1,850,000,000 target
         /// adds 18.5 s, a 138.5 s deadline; only `--target-bytes 1` adds
         /// nothing. Given,
         /// it replaces that whole margin. The stderr geometry line prints the
