@@ -113,6 +113,16 @@ See the entries for #5673, #5713, #5718, #5759, #5760, #5790, #5817, #5835,
   the same time now share one provisioning read, and a client that disconnects
   does not cancel it. A write with no cached view, or one past the grace window,
   still waits for the read to end.
+- **An alert rule no longer evaluates as if a series that switched between
+  cumulative and delta did not exist (ADR-5698, issue #5881).** While the window
+  of a PromQL rule holds both kinds of samples for one series, the rule is
+  refused: its alerts keep their state, no transition is written, `health` on
+  `/api/v1/rules` is `err`, `lastError` names the series, and
+  `ravel_alert_rules_failed_total` rises by one per tick. Before, a firing alert
+  could resolve and a `sum` could be too low. One series that switches holds
+  back every alert of the rule until the old samples leave its window, as
+  `docs/guides/alerting.md` describes. No ingest path writes delta series yet,
+  so no rule changes today.
 
 ### Added
 
