@@ -2933,13 +2933,16 @@ mod dict_resolver_tests {
     }
 }
 
+#[cfg(test)]
+mod provenance_selection_tests;
+
 /// Corrupt- and truncated-input coverage for the per-sample provenance
 /// extension parser (ADR-0092 decision 1): every malformed shape must yield a
 /// typed [`SegmentError`], never a panic and never a wrong key.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod provenance_extension_tests {
-    use super::{SampleProvenance, parse_provenance_extension, take_encoded_i64_block};
+    use super::{SampleProvenance, take_encoded_i64_block, take_series_provenance};
     use crate::catalog_charge::Uncharged;
     use crate::error::SegmentError;
     use crate::reader::ReaderLimits;
@@ -2963,6 +2966,20 @@ mod provenance_extension_tests {
             base_created_unix_ns,
             ..Default::default()
         }
+    }
+
+    /// The parser keeping every run, in the form a catalog entry carries.
+    fn parse_provenance_extension(
+        meta: &[u8],
+        pos: &mut usize,
+        footer: &Footer,
+        sample_count: &[u32],
+        limits: ReaderLimits,
+        charge: &mut dyn crate::CatalogCharge,
+    ) -> Result<Vec<Option<Vec<SampleProvenance>>>, SegmentError> {
+        let keep = std::iter::repeat(true);
+        super::parse_provenance_extension(meta, pos, footer, sample_count, keep, limits, charge)
+            .and_then(|mut runs| take_series_provenance(&mut runs))
     }
 
     #[test]
@@ -3060,11 +3077,10 @@ mod provenance_extension_tests {
         (meta, [2, 1])
     }
 
-    /// Issue #4118: the columns and the structs are admitted before either is
-    /// allocated, the columns released once freed, and the structs left
-    /// admitted for the tail that holds them. Both admits see only the
-    /// presence column decoded, so an admit moved after the four column
-    /// decodes fails here.
+    /// Issue #4118: the records are admitted before they are allocated, and
+    /// left admitted for the tail that holds them. The admit sees only the
+    /// presence column decoded, so an admit moved after the first column, which
+    /// allocates the records, fails here.
     #[test]
     fn the_extension_admits_its_decode_before_allocating_it() {
         let (meta, sample_count) = two_flagged_samples();
@@ -3079,15 +3095,11 @@ mod provenance_extension_tests {
             &mut ledger,
         )
         .expect("valid extension parses");
-        let columns = 2 * crate::PROVENANCE_COLUMN_BYTES_PER_SAMPLE;
         let structs = 2 * crate::SAMPLE_PROVENANCE_BYTES;
         assert_eq!(crate::PROVENANCE_COLUMN_BYTES_PER_SAMPLE, 64);
         assert_eq!(crate::SAMPLE_PROVENANCE_BYTES, 32);
-        assert_eq!(
-            ledger.events,
-            vec![("admit", columns), ("admit", structs), ("release", columns)]
-        );
-        assert_eq!(ledger.blocks_decoded_at, vec![1, 1, 5]);
+        assert_eq!(ledger.events, vec![("admit", structs)]);
+        assert_eq!(ledger.blocks_decoded_at, vec![1]);
         assert_eq!(ledger.held, structs);
         assert_eq!(crate::catalog_charge::provenance_bytes(&out), structs);
     }
@@ -3098,7 +3110,7 @@ mod provenance_extension_tests {
     fn a_refused_admit_stops_the_extension_before_its_columns() {
         let (meta, sample_count) = two_flagged_samples();
         let presence_len = encoded_block(&[1, 0]).len();
-        for limit in [0, 2 * crate::PROVENANCE_COLUMN_BYTES_PER_SAMPLE] {
+        for limit in [0, 2 * crate::SAMPLE_PROVENANCE_BYTES - 1] {
             let mut ledger = Ledger::new(limit);
             let mut pos = 0usize;
             let err = parse_provenance_extension(

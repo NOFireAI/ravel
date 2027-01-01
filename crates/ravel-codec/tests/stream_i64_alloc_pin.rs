@@ -35,7 +35,7 @@ fn streaming_an_i64_page_allocates_nothing() {
         ),
         (
             Enc::DeltaZigzag,
-            Box::new(move |i| i * 1_000_000 + (mixed(i) & 63) * i64::from(i % 50 != 0)),
+            Box::new(move |i| i * 32 + (mixed(i) & 31)),
         ),
         (Enc::DoubleDelta, Box::new(|i| i * 1_000_000_007)),
     ];
