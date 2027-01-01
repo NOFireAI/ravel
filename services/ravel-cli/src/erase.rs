@@ -416,7 +416,7 @@ fn signal_name(signal: SignalArg) -> String {
 
 /// `word` as one shell word: unchanged when it holds only characters a shell
 /// leaves alone, single-quoted otherwise.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .chars()

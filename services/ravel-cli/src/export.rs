@@ -601,7 +601,7 @@ pub async fn export_logs(
 /// record at exactly `--end` out of the fetch. `saturating_sub` leaves an
 /// `end_ns` of `i64::MIN` alone; `export_logs` has already refused an empty
 /// window by then, so no reachable call is at that bound.
-fn fetch_range_end_ns(end_ns: i64) -> i64 {
+pub(crate) fn fetch_range_end_ns(end_ns: i64) -> i64 {
     end_ns.saturating_sub(1)
 }
 
@@ -638,7 +638,7 @@ fn check_window(start_ns: i64, end_ns: i64) -> anyhow::Result<()> {
 /// scanned across, instead of short-circuiting to generation 0 and
 /// under-scanning `0..--shards` after a reshard-increase.
 #[allow(clippy::too_many_arguments)]
-async fn resolve_snapshot(
+pub(crate) async fn resolve_snapshot(
     store: &Arc<dyn ObjectStoreBackend>,
     tenant_hash: &TenantHash,
     signal: Signal,

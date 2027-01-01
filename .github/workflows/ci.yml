@@ -1608,7 +1608,12 @@ jobs:
       # leg runs. That holds only while `shard` is the matrix's one dimension.
       # A second dimension multiplies job-total and not the shard numbers, so
       # it has to come with a fixed denominator here.
+      # RAVEL_REQUIRE_CLI_BINARY: this command builds ravel-cli beside
+      # ravel-server, so the body_path_columns_e2e test that runs both runs the
+      # ravel-cli of this build. Where the variable is not set it is skipped.
       - name: Test
+        env:
+          RAVEL_REQUIRE_CLI_BINARY: "1"
         run: cargo nextest run --locked --workspace --cargo-profile ci-opt --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}
       # nextest does not run doctests; keep them covered separately, in one
       # leg, since they are not partitioned. Same profile as the step above

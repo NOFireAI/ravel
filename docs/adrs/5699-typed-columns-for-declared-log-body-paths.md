@@ -3,9 +3,10 @@
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
 decision 9, the function of decision 3, the RLOG 6 object of decision 5,
 extraction at ingest flush, decision 7 with the backfill in every rewrite and
-the operator job, and the columns of decision 6 with block pruning, on every
-query surface of the server and in the operator tools; not their statistics or
-key index).
+the operator job, the columns of decision 6 with block pruning, on every
+query surface of the server and in the operator tools, and the `suggest`
+command of decision 2; not the statistics or key index of the columns, and the
+run on a real object store is open).
 Epic #5699.
 The number is the epic issue number. It bumps the RLOG trailer to version 6
 (class A, family `rlog`) and adds a version-stamped member to the tenant
@@ -109,7 +110,8 @@ flowchart LR
    and get none here (the path limits and the same-path rule are in the
    declaration amendment below). Automatic selection of the most
    frequent keys is rejected below. To make declaring cheap,
-   `ravel-cli logs body-paths suggest` reads a bounded sample of a
+   `ravel-cli logs body-paths suggest` (built as `ravel-cli body-path
+   suggest`, see the suggest amendment below) reads a bounded sample of a
    tenant's objects and prints the most frequent paths with the types
    seen and the share of records carrying each. It writes nothing.
 
@@ -824,3 +826,78 @@ tools can name them. Six points are settled:
 6. **Describe is an MCP tool and a service call.** `ravel_describe_data` lists a
    body column with the declared columns and adds its path as an array of keys. No
    HTTP route answers a describe call.
+
+## Amendment (2027-01-01): the suggest command as built (issue #5764)
+
+<!-- amendment-applies: sections="Decision" pointer="suggest amendment" -->
+<!-- amendment-supersedes: phrase="`ravel-cli logs body-paths suggest`" pointer="suggest amendment" -->
+
+Decision 2 names the command `ravel-cli logs body-paths suggest`. It is
+`ravel-cli body-path suggest`, beside `declare`, `list` and `remove`
+(`services/ravel-cli/src/body_path_suggest.rs`).
+
+**What a path and a type are.** `walk_body_paths` in `ravel-logseg` visits every
+value of a body that is not an object, with the scanner that `body_path_value`
+runs, and a property test holds the two to each other on generated bodies. So an
+object is not a value and its members are paths, an array is a value of no
+declarable type and is not entered, and of a repeated key the first occurrence
+counts.
+
+**The share is over the sampled records**, and a record whose body is not JSON is
+one of them. A share over the records with a JSON body would call a path common
+in a tenant that mostly sends text.
+
+**The sample.** The objects are those of one catalog snapshot over the window, as
+`export` resolves it: retention tombstones, superseded objects and pending
+erasures are applied as for a query. `--max-objects` (20) of them are chosen by
+time: old hours are compacted into few objects and the last hour has one for each
+flush and shard, so a choice at even distances in a sorted list would come almost
+whole from the last hour. The time of an object is that of its last record, or the
+end of the window when that is earlier, because one late record stretches the range
+of a new object back over old hours. The span from the first to the last of these
+times has one evenly spaced instant for each object to take, and each instant,
+oldest first, takes the nearest object not taken yet, of two equally near the
+earlier, and at the same time the one with the smaller key. `--max-records` (10,000) is split evenly over the objects
+taken, and what a small one has no records for goes to larger ones; a split by
+record count would give one compacted object almost all of it. The price is that the
+share gives a record of a small object more weight. Inside an object, blocks and
+then the records of a block are taken at even distances, because an object is
+sorted by log stream. There is no random choice, so the same bucket, window and
+limits give the same sample. The output says how many objects the window has, how
+many objects and records were read, and which limit left something out.
+
+**What is read.** `--max-objects` does not bound the size of the objects, and
+`--max-records` bounds the bodies scanned and not the bytes read: the fetcher has
+every block that the window overlaps before the first record is taken. Each object
+taken gives at least one record, so a `--max-records` below `--max-objects` limits
+the objects too. The output gives the GET
+calls of the log objects and the bytes they returned.
+
+**The limit on distinct paths** is 10,000, and 16 MiB of key bytes, for a tenant
+that uses identifiers as keys. A path is held from its first record or never, so
+the counts of a path that is printed are complete. Some paths first seen after a
+limit is reached are left out; a short one can still fit under the limit on key
+bytes. The output gives the number of records that had a path the limits left out,
+which bounds the count of each missing one. The price is that a frequent path that
+first appears late can be missing. The held paths are a tree by key, and each key
+of a body is looked up once below the one before it, so the work for a body is
+linear in its size.
+
+**Names.** The command printed for the first path that can be declared uses
+`body_` and the ASCII letters and digits of the keys in lower case, with a number
+when that is taken. No SQL keyword starts with `body_`, so the name needs no
+quotes, and it is never `message` or `@timestamp`, which ES|QL reads as the log
+body and the record time. `body-path declare` stores those two names if asked,
+and prints a note.
+
+**It writes nothing**: no audit object, no claim, no config record. Like `export`
+it does not check the lifecycle state of the tenant, and it takes no KMS flag,
+because a GET names no key. Its output shows key names, which can be personal
+data, and no value.
+
+**The end-to-end proof.** A test of `services/ravel-server` runs the built
+`ravel-cli` and `ravel-server` as processes over one S3 endpoint: activate
+`rlog` 6, declare, send a map body and a JSON string body, and filter over HTTP
+SQL, with the three fallback figures 0 for logs sent after the declaration and
+exact for logs sent before it. The measurement of requests and wire bytes on a
+real object store (decision 1) is not done and stays open on #5699.

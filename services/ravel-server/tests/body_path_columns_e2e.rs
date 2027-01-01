@@ -13,12 +13,26 @@
 //!
 //! `scripts/gates.sh` runs this binary in the `sql`, `mcp`, `flight-sql` and
 //! `esql` lanes; the `mcp` lane names its binaries one by one.
+//!
+//! One test runs the built `ravel-cli` and `ravel-server` as processes of their
+//! own. Cargo gives a test the path of its own package's binary alone, so that
+//! test takes the `ravel-cli` beside it, which can be of an earlier build. So it
+//! runs only with `RAVEL_REQUIRE_CLI_BINARY` set, as CI and `scripts/gates.sh`
+//! do where the same command builds the workspace, and prints a skip line
+//! without it.
 #![cfg(feature = "sql")]
 #![allow(clippy::expect_used)]
 
+#[allow(clippy::expect_used, dead_code)]
+#[path = "../../ravel-cli/src/fake_s3.rs"]
+mod fake_s3;
+
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
@@ -45,6 +59,7 @@ const TOKEN: &str = "testtoken";
 const TENANT: &str = "acme";
 const DEPLOYMENT_KEY: [u8; 32] = [0x4d; 32];
 const NS_PER_MIN: i64 = 60_000_000_000;
+const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The value of the attribute `user_id` on every record.
 const ATTRIBUTE: i64 = 1_000;
@@ -398,8 +413,12 @@ async fn start(
 }
 
 async fn export(running: &ravel_server::Running, body: Vec<u8>) {
+    export_to(&running.http_addr.to_string(), body).await;
+}
+
+async fn export_to(addr: &str, body: Vec<u8>) {
     let answer = reqwest::Client::new()
-        .post(format!("http://{}/v1/logs", running.http_addr))
+        .post(format!("http://{addr}/v1/logs"))
         .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
@@ -440,25 +459,10 @@ impl Fixture {
         }
     }
 
-    /// `POST /api/v1/sql` for the events from `start_ns` to now.
+    /// [`sql_at`] for the events from `start_ns` to now.
     async fn sql_from(&self, start_ns: i64, query: &str) -> serde_json::Value {
-        let seconds = |ns: i64| ns as f64 / 1e9;
-        let response = self
-            .http
-            .post(format!("http://{}/api/v1/sql", self.running.http_addr))
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .json(&json!({
-                "query": query,
-                "start": seconds(start_ns),
-                "end": seconds(now_ns()),
-            }))
-            .send()
-            .await
-            .expect("sql request sent");
-        let code = response.status();
-        let answer: serde_json::Value = response.json().await.expect("a JSON answer");
-        assert_eq!(code, 200, "{query}: {answer}");
-        answer
+        let addr = self.running.http_addr.to_string();
+        sql_at(&self.http, &addr, (start_ns, now_ns()), query).await
     }
 
     /// The same over both objects.
@@ -469,6 +473,31 @@ impl Fixture {
     async fn stop(self) {
         self.running.shutdown().await.expect("graceful shutdown");
     }
+}
+
+/// `POST /api/v1/sql` for the events of `[start, end)`.
+async fn sql_at(
+    http: &reqwest::Client,
+    addr: &str,
+    (start_ns, end_ns): (i64, i64),
+    query: &str,
+) -> serde_json::Value {
+    let seconds = |ns: i64| ns as f64 / 1e9;
+    let response = http
+        .post(format!("http://{addr}/api/v1/sql"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&json!({
+            "query": query,
+            "start": seconds(start_ns),
+            "end": seconds(end_ns),
+        }))
+        .send()
+        .await
+        .expect("sql request sent");
+    let code = response.status();
+    let answer: serde_json::Value = response.json().await.expect("a JSON answer");
+    assert_eq!(code, 200, "{query}: {answer}");
+    answer
 }
 
 fn rows(answer: &serde_json::Value) -> &serde_json::Value {
@@ -955,4 +984,215 @@ mod with_mcp {
         assert_eq!(declared_rows(&running).await, json!([subject]));
         running.shutdown().await.expect("graceful shutdown");
     }
+}
+
+/// How to run the test that needs both binaries, both of the profile the gates
+/// use.
+const RUN_WITH_CLI: &str = "cargo build --locked --profile ci -p ravel-cli && \
+    RAVEL_REQUIRE_CLI_BINARY=1 cargo nextest run --locked --cargo-profile ci -p ravel-server \
+    --features sql --test body_path_columns_e2e";
+
+/// The `ravel-cli` beside this package's binary, or `None` when the caller does
+/// not say that it is of this build.
+fn cli_binary() -> Option<PathBuf> {
+    if std::env::var_os("RAVEL_REQUIRE_CLI_BINARY").is_none() {
+        println!("SKIP: RAVEL_REQUIRE_CLI_BINARY is not set. To run this test: {RUN_WITH_CLI}");
+        return None;
+    }
+    let binary = Path::new(env!("CARGO_BIN_EXE_ravel-server"))
+        .with_file_name(format!("ravel-cli{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        binary.is_file(),
+        "RAVEL_REQUIRE_CLI_BINARY is set and {} is not built. To run this test: {RUN_WITH_CLI}",
+        binary.display()
+    );
+    Some(binary)
+}
+
+/// A bucket behind an S3 endpoint, the flags with which both binaries open it,
+/// and its deployment key.
+struct Bucket {
+    flags: Vec<String>,
+    key_file: tempfile::NamedTempFile,
+}
+
+impl Bucket {
+    async fn start() -> Bucket {
+        let (endpoint, _) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+        let key_file = tempfile::NamedTempFile::new().expect("key file");
+        std::fs::write(key_file.path(), DEPLOYMENT_KEY).expect("write the key");
+        let flags = [
+            "--store",
+            "s3",
+            "--s3-bucket",
+            "body-paths",
+            "--s3-endpoint",
+            &endpoint,
+            "--s3-access-key",
+            "test",
+            "--s3-secret-key",
+            "test",
+        ]
+        .map(str::to_string)
+        .into();
+        Bucket { flags, key_file }
+    }
+
+    /// `binary` with the store flags and without a flag variable of the caller.
+    fn command(&self, binary: &Path) -> Command {
+        let mut command = Command::new(binary);
+        for (var, _) in std::env::vars() {
+            if var.starts_with("RAVEL_") {
+                command.env_remove(var);
+            }
+        }
+        command
+            .args(&self.flags)
+            .arg("--tenant-hash-key-file")
+            .arg(self.key_file.path())
+            .env("NO_COLOR", "1")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Runs one `ravel-cli` command, which must succeed.
+    async fn cli(&self, binary: &Path, args: &[&str]) {
+        let mut command = self.command(binary);
+        command.args(args);
+        let output = tokio::task::spawn_blocking(move || command.output())
+            .await
+            .expect("join")
+            .expect("ravel-cli runs");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Starts `ravel-server` and returns once it listens, or fails after
+    /// [`STARTUP_DEADLINE`].
+    async fn server(&self) -> ServerProcess {
+        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_ravel-server")));
+        command
+            .args(["--tenant-token", &format!("{TOKEN}={TENANT}")])
+            .args(["--listen-http", "127.0.0.1:0"])
+            .args(["--listen-grpc", "127.0.0.1:0"])
+            .stdout(Stdio::piped());
+        tokio::task::spawn_blocking(move || {
+            let mut child = command.spawn().expect("ravel-server runs");
+            let stdout = BufReader::new(child.stdout.take().expect("piped"));
+            let mut server = ServerProcess {
+                child,
+                addr: String::new(),
+            };
+            let (sender, lines) = mpsc::channel();
+            // Reads to the end: the pipe must not fill up while the process
+            // serves.
+            std::thread::spawn(move || {
+                for line in stdout.lines().map_while(Result::ok) {
+                    let _ = sender.send(line);
+                }
+            });
+            let deadline = Instant::now() + STARTUP_DEADLINE;
+            let mut log = String::new();
+            while server.addr.is_empty() {
+                let line = lines
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|err| panic!("the server did not listen ({err}): {log}"));
+                if let Some((_, fields)) = line.split_once("ravel-server listening http=") {
+                    server.addr = fields.split(' ').next().expect("an address").to_string();
+                }
+                log.push_str(&line);
+                log.push('\n');
+            }
+            server
+        })
+        .await
+        .expect("join")
+    }
+}
+
+/// A running `ravel-server`, killed when it is dropped: what it acknowledged is
+/// in the bucket.
+struct ServerProcess {
+    child: Child,
+    addr: String,
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The steps of an operator with the two shipped binaries over one bucket:
+/// `ravel-cli` activates `rlog` 6 and declares the paths, and a filter over HTTP
+/// SQL reads them from a map body and from a JSON string body. Logs sent after
+/// the declaration come from the columns alone. Logs sent before it come from
+/// the body text, and the three figures count that object exactly.
+///
+/// FLIP: `compat activate` left out, which answers the first figures with the
+/// object of `after`. FLIP: `body-path declare` left out, which refuses the
+/// column.
+#[tokio::test(flavor = "multi_thread")]
+async fn declared_body_column_filters_map_body_logs_through_the_sql_endpoint() {
+    let Some(cli) = cli_binary() else { return };
+    let bucket = Bucket::start().await;
+    bucket.cli(&cli, &["store", "qualify"]).await;
+    bucket.cli(&cli, &["compat", "init"]).await;
+    bucket
+        .cli(
+            &cli,
+            &[
+                "compat",
+                "activate",
+                "--family",
+                "rlog",
+                "--version",
+                "6",
+                "--pre-baseline-processes-terminated",
+                "--writer-roles-can-read-compat",
+            ],
+        )
+        .await;
+
+    let now_ns = now_ns();
+    let (before_ns, after_ns) = (now_ns - 20 * NS_PER_MIN, now_ns - 2 * NS_PER_MIN);
+    let first = bucket.server().await;
+    export_to(&first.addr, request(before(), before_ns)).await;
+    drop(first);
+    for path in [
+        &[
+            "--key", "user", "--key", "id", "--type", "i64", "--name", "user_id",
+        ][..],
+        &["--path-json", r#"["ok"]"#, "--type", "bool", "--name", "ok"],
+    ] {
+        let declare = [
+            "body-path",
+            "declare",
+            "--tenant",
+            TENANT,
+            "--readers-rolled-out",
+        ];
+        bucket.cli(&cli, &[&declare[..], path].concat()).await;
+    }
+    let second = bucket.server().await;
+    export_to(&second.addr, request(after(), after_ns)).await;
+
+    let http = reqwest::Client::new();
+    let query = "SELECT user_id, ok FROM logs WHERE user_id < 100 ORDER BY ts";
+    let window = (after_ns - NS_PER_MIN, now_ns);
+    let answer = sql_at(&http, &second.addr, window, query).await;
+    assert_eq!(rows(&answer), &json!([[7, false], [-4, true]]));
+    assert_eq!(fallback(&answer), [0, 0, 0]);
+
+    let window = (before_ns - NS_PER_MIN, after_ns - NS_PER_MIN);
+    let answer = sql_at(&http, &second.addr, window, query).await;
+    assert_eq!(rows(&answer), &json!([[7, true], [3, false]]));
+    let old = before();
+    let bytes: usize = old.iter().map(|case| case.stored.len()).sum();
+    assert_eq!(fallback(&answer), [1, old.len() as u64, bytes as u64]);
 }

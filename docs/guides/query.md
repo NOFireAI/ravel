@@ -1153,7 +1153,9 @@ An operator can also declare a field inside a JSON log body as a column of the
 `logs` table, with a type (`str`, `i64` or `bool`) and a name
 ([declared log body paths](operations/configuration.md#declared-log-body-paths)).
 It works the same for a map body and for a string body that holds a JSON
-object.
+object. `ravel-cli body-path suggest` shows an operator which paths a tenant's
+logs have
+([choosing body paths](operations/configuration.md#choosing-body-paths-to-declare)).
 
 With the path `user`, `id` declared as the `i64` column `user_id`, and the key
 `http.route` declared as the `str` column `http.route`, take these three log

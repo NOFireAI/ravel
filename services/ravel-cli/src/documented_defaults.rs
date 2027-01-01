@@ -62,6 +62,7 @@ macro_rules! constant {
 /// record the command reads. Each one's help states the rule.
 const DERIVED: &[(&str, &[&str])] = &[
     ("", &["--azure-endpoint", "--s3-endpoint"]),
+    ("body-path suggest", &["--end", "--start"]),
     (
         "catalog fold",
         &["--field", "--key-index-repair-hold-bytes"],
@@ -255,6 +256,13 @@ fn resolved_args() -> Vec<ArgDefault> {
             "--cursor",
             count,
             ravel_cli::agents::FIRST_EVENT_CURSOR
+        ),
+        resolved!(
+            "body-path suggest",
+            "--max-ingest-lag",
+            duration_ns,
+            CatalogConfig::default().max_ingest_lag_ns,
+            from ravel_catalog::CatalogConfig::default().max_ingest_lag_ns
         ),
         resolved!(
             "catalog fold",

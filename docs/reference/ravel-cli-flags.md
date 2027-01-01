@@ -946,7 +946,7 @@ Set the tenant's bloom scope, writing a version-3 config record. A change increm
 
 ## body-path
 
-Declare, list or remove a tenant's log body paths (ADR-5699): fields inside a JSON log body, each with a type and a SQL column name, in field 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest log flush copies them into typed columns of the objects it writes once `rlog` is active at version 6. Objects already stored get the columns from `maintain migrate --body-paths`. Each path is a column of the `logs` table under its SQL name; for an object without the column a query reads the body text
+Suggest, declare, list or remove a tenant's log body paths (ADR-5699): fields inside a JSON log body, each with a type and a SQL column name, in field 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest log flush copies them into typed columns of the objects it writes once `rlog` is active at version 6. Objects already stored get the columns from `maintain migrate --body-paths`. Each path is a column of the `logs` table under its SQL name; for an object without the column a query reads the body text
 
 _No flags._
 
@@ -979,6 +979,22 @@ Remove one body path by its SQL column name. Needs no opt-in: without its last b
 | --- | --- | --- | --- |
 | `--name` |  | required | The SQL column name of the body path |
 | `--tenant` |  | required | The tenant to remove the body path from |
+
+### body-path suggest
+
+Read a bounded sample of the tenant's stored logs and print the JSON body paths in the most records: for each path the records that have it, their share of the sample and the types seen, then a `declare` command for the first path that can be declared. Writes nothing to the bucket
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--end` |  | derived | Exclusive end of the event-time window, RFC 3339. Unset, it is now |
+| `--json` |  | off | Print the report as one JSON document |
+| `--max-ingest-lag` |  | `2h` (resolved at startup) | The deployment's `ravel-server --max-ingest-lag`, as for `export` |
+| `--max-objects` |  | `20` | The most log objects to read: the nearest ones to evenly spaced instants of the time that the objects of the window cover. It does not bound their size |
+| `--max-records` |  | `10000` | The most records to sample, split evenly over the objects read. It bounds the bodies that are scanned, not the bytes that are read |
+| `--shards` |  | `4` | Configured shard count, used to resolve the catalog, as for `export`. Defaults to the server's default of 4 |
+| `--start` |  | derived | Inclusive start of the event-time window, RFC 3339. Unset, it is 24 hours before `--end` |
+| `--tenant` |  | required | The tenant whose logs to sample |
+| `--top` |  | `20` | The most paths to print |
 
 ## tenant
 
