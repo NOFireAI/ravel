@@ -138,6 +138,15 @@ pub enum ScrubResult {
         /// decode inconsistency, which a retry would only hit again.
         retryable: bool,
     },
+    /// The object's content is verified (structural and content tiers passed)
+    /// but it is not found in the covering postings' covered entries, so the
+    /// postings tier could not run. This is the normal case for an L0 object
+    /// committed after the last fold: postings only cover segments that
+    /// existed when the fold ran. Not an anomaly and not a read error.
+    NotInCoveringPostings {
+        /// Why the postings tier could not run, rendered for reporting.
+        detail: String,
+    },
     /// A GET of the object itself (the footer probe, the footer range chase,
     /// or the whole-object read) failed with a store error retrying cannot
     /// clear: anything but `NotFound` and the retryable kinds, such as
@@ -446,13 +455,16 @@ async fn check_postings(
         .map_err(|err| inconsistent(format!("covering postings failed to decode: {err}")))?;
 
     // Locate this object's ordinal in the concatenated covered-entry list.
+    // An L0 object committed after the last fold is not in the covering
+    // postings; that is normal, not an error (#5554).
     let ordinal = match self_ordinal(covering.covered_entries, record) {
         Some(index) => index as u64,
         None => {
-            return Err(inconsistent(
-                "this object's entry was not found among the covering postings' covered entries"
+            return Err(ScrubResult::NotInCoveringPostings {
+                detail: "this object's entry was not found among the covering \
+                         postings' covered entries"
                     .to_string(),
-            ));
+            });
         }
     };
     let entry = &covering.covered_entries[ordinal as usize];
@@ -1344,6 +1356,59 @@ mod tests {
             ScrubResult::PostingsDisagreement {
                 name: "mem".to_string(),
                 ordinal: 1,
+            }
+        );
+    }
+
+    /// #5554: a verified object not in the covering postings gives
+    /// `NotInCoveringPostings`, not `ReadError`.
+    #[tokio::test]
+    async fn object_not_in_covering_postings_is_not_a_read_error() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(0);
+        let record = publish_metric_segment(&store, Uuid::new_v4(), 1, &["cpu", "mem"]).await;
+        // A different object owns the only entry; the scrubbed object is not
+        // in the covering list (as happens for an L0 committed after the fold).
+        let other = publish_metric_segment(&store, Uuid::new_v4(), 2, &["disk"]).await;
+        let entries = vec![entry_for(&other)];
+        let (bytes, part_blake3) = encode_postings_for(entries.len() as u64, &[("disk", &[0])]);
+
+        let result = scrub_one_object(
+            &store,
+            &clock,
+            &record,
+            Some(covering(&bytes, &part_blake3, &entries)),
+        )
+        .await;
+        assert!(
+            matches!(result, ScrubResult::NotInCoveringPostings { .. }),
+            "expected NotInCoveringPostings, got {result:?}"
+        );
+    }
+
+    /// #5554: an object the postings do cover, with a name missing, still
+    /// gives a postings disagreement even after the new variant.
+    #[tokio::test]
+    async fn covered_object_with_missing_name_still_disagrees() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(0);
+        let record = publish_metric_segment(&store, Uuid::new_v4(), 1, &["cpu", "mem"]).await;
+        let entries = vec![entry_for(&record)];
+        // Postings omit "mem".
+        let (bytes, part_blake3) = encode_postings_for(entries.len() as u64, &[("cpu", &[0])]);
+
+        let result = scrub_one_object(
+            &store,
+            &clock,
+            &record,
+            Some(covering(&bytes, &part_blake3, &entries)),
+        )
+        .await;
+        assert_eq!(
+            result,
+            ScrubResult::PostingsDisagreement {
+                name: "mem".to_string(),
+                ordinal: 0,
             }
         );
     }
