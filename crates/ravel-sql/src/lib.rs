@@ -326,10 +326,10 @@ pub use validate::{
     statement_kind, validate_ddl, validate_query,
 };
 
-/// The internal provenance column names, in scan-output order after the
-/// four public columns. Consumed by [`dedup::RsegDedupExec`] and dropped
+/// The public column positions and, after them in scan-output order, the
+/// internal provenance columns. The provenance ones are consumed by [`dedup::RsegDedupExec`] and dropped
 /// before any public operator sees them.
 pub use schema::{
-    COL_CREATED_UNIX_NS, COL_IN_PAGE_INDEX, COL_LABELS, COL_SERIES_ID, COL_TS, COL_VALUE,
-    COL_WRITER_EPOCH, COL_WRITER_SEQ,
+    COL_CREATED_UNIX_NS, COL_IN_PAGE_INDEX, COL_LABELS, COL_SERIES_ID, COL_TEMPORALITY, COL_TS,
+    COL_VALUE, COL_WRITER_EPOCH, COL_WRITER_SEQ, TEMPORALITY_CUMULATIVE, TEMPORALITY_DELTA,
 };

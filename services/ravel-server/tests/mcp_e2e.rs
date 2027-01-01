@@ -2638,7 +2638,7 @@ mod with_mcp {
         for page in &pages {
             assert_eq!(
                 page["scope"]["order_by"],
-                serde_json::json!(["\"ts\" ASC", "\"series_id\" ASC"]),
+                serde_json::json!(["\"ts\" ASC", "\"series_id\" ASC", "\"temporality\" ASC"]),
                 "{page}"
             );
             assert_eq!(

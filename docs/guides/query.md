@@ -323,7 +323,9 @@ values around the gap and return the same warning.
 are rejected with a 422. Put the function inside the subquery instead:
 `max_over_time(rate(m[5m])[1h:1m])` is answered for a float series.
 
-SQL over `samples` and `ravel-cli export` refuse a delta series.
+SQL names the temporality of each row in a column of
+[the `samples` table](#the-samples-table). `ravel-cli export` refuses a delta
+series.
 [The query engine spec](../query-engine.md#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)
 has the full rules.
 
@@ -924,8 +926,33 @@ bound. An operator removes it with `ravel-cli parquet repair` (see
 ### The `samples` table
 
 The `samples` table columns are `ts` (`Timestamp(ns)`), `value` (`Float64`),
-`series_id` (`FixedSizeBinary(16)`), and `labels` (a dictionary-encoded
-`Map(Utf8, Utf8)`).
+`series_id` (`FixedSizeBinary(16)`), `labels` (a dictionary-encoded
+`Map(Utf8, Utf8)`), and `temporality` (`Utf8`). None of them is null.
+
+`temporality` says how to read `value`: in a `cumulative` row it is a running
+total or a gauge, in a `delta` row it is the change over one interval. No server
+accepts delta points yet, so every row holds `cumulative` today.
+
+A series whose sender switched has rows of both. If it has a cumulative and a
+delta sample at one timestamp, those are two rows. A retry of a request adds no
+row.
+
+`SUM(value)` over rows of both temporalities adds running totals to changes, and
+Ravel does not refuse it. On a tenant that holds both, filter on `temporality`
+or group by it. The sum of delta points is the change over the period they
+cover:
+
+```sql
+SELECT sum(value) AS requests
+FROM samples
+WHERE label(labels, '__name__') = 'http_requests_total'
+  AND temporality = 'delta'
+  AND ts >= TIMESTAMP '2027-01-01T00:00:00'
+  AND ts < TIMESTAMP '2027-01-01T01:00:00'
+```
+
+The same sum over the `cumulative` rows of a counter adds its running totals
+together. For the change of a cumulative counter use `increase` in PromQL.
 
 No column can hold a native histogram, so **native-histogram samples are not
 rows in `samples` and no query over it can see them**:

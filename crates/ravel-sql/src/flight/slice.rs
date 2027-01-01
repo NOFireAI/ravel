@@ -274,7 +274,7 @@ mod tests {
             .encode(&slice_ticket(), TicketSurface::Slice)
             .expect("encode");
         let mut body = encoded[..encoded.len() - 32].to_vec();
-        let newer = crate::flight_ticket::VERSION_BODY_COLUMNS + 1;
+        let newer = crate::flight_ticket::VERSION_SAMPLES_SLICE + 1;
         body[4] = newer;
         let tag = blake3::keyed_hash(keys.mint_key(TicketSurface::Slice), &body);
         body.extend_from_slice(tag.as_bytes());

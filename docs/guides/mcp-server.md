@@ -635,7 +635,9 @@ Paging order differs per tool:
 
 - `ravel_query_sql` pages by keyset over the statement's `ORDER BY`,
   together with the tiebreak that the tool appends where the table has a
-  row identity (`series_id` on `samples`). When that order is total, the
+  row identity (`series_id` and `temporality` on `samples`, where the
+  statement projects them; without `temporality` the order is not total).
+  When that order is total, the
   cursor resumes after the page's last row. When it is not, a warning says
   so, the equal-group rule applies as for `ravel_search_logs`, and cursor
   paging continues. A page whose last row has no cursor position (a NaN

@@ -129,8 +129,10 @@
 //!
 //! `samples` is registered as a plain in-memory table over
 //! `ravel_sql::public_schema()`. The planner's row-identity claim is about what
-//! the `samples` scan emits (at most one row per `(series_id, ts)`, which the
-//! fixture respects), and everything a page walk depends on above that -- name
+//! the `samples` scan emits (at most one row per `(series_id, ts, temporality)`,
+//! which the fixture respects: every row in it is cumulative, and a pair that
+//! differs in `temporality` alone is walked over published objects in
+//! `tests/delta_value_kinds.rs`), and everything a page walk depends on above that -- name
 //! resolution, wildcard expansion, positional column aliases, keyset
 //! comparison, NULL semantics -- is DataFusion's, which a `MemTable` exercises
 //! exactly as the real provider would.
@@ -201,9 +203,9 @@ use ravel_query::LogSegmentFetcher;
 use ravel_sql::{
     ALERTS_TABLE, AlertsTableProvider, CeilingBreach, LOGS_TABLE, NotTotalOrder, PagePlan,
     PagePlanError, ResumePosition, ResumeValue, SAMPLES_TABLE, SPANS_TABLE, SessionPrincipal,
-    SessionTable, SpillDecision, SqlConfig, SqlError, TenantDelegatingPool, TenantMemoryAccountant,
-    alerts_schema, build_session, logs_schema, plan_page, public_schema, resume_value,
-    spans_schema,
+    SessionTable, SpillDecision, SqlConfig, SqlError, TEMPORALITY_CUMULATIVE, TenantDelegatingPool,
+    TenantMemoryAccountant, alerts_schema, build_session, logs_schema, plan_page, public_schema,
+    resume_value, spans_schema,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::QueryAccounting;
@@ -403,6 +405,7 @@ fn samples_batch(rows: &[FixtureRow]) -> RecordBatch {
             Arc::new(value),
             Arc::new(series_id),
             Arc::new(labels),
+            Arc::new(StringArray::from(vec![TEMPORALITY_CUMULATIVE; rows.len()])),
         ],
     )
     .expect("fixture batch")
@@ -757,30 +760,30 @@ const DISTINCT_ON_STATEMENT: &str =
 ///
 /// A `--` comment runs to the end of the line, so everything appended after
 /// this statement's text is inside it. The statement carries no `ORDER BY`, so
-/// the reference has a whole `ORDER BY "ts" ASC, "series_id" ASC` to append,
-/// and a concatenating builder puts all of it in the comment: the reference is
-/// then the statement itself, unordered, which is [`FIXTURE`]'s deliberately
-/// unsorted insertion order rather than any ordering the walk produces.
+/// the reference has a whole `ORDER BY "ts" ASC, "series_id" ASC,
+/// "temporality" ASC` to append, and a concatenating builder puts all of it in
+/// the comment: the reference is then the statement itself, unordered, which is
+/// [`FIXTURE`]'s deliberately unsorted insertion order rather than any ordering
+/// the walk produces.
 ///
 /// Chosen over a trailing comment on a statement that DOES carry an `ORDER BY`
 /// because that form would leave the reference ordered by the caller's own
 /// terms and differ from the walk only on the tied pair, which puts the
 /// assertion at the mercy of whether a sort happens to be stable. Here the
 /// reference and the walk disagree on the first row.
-const COMMENT_TERMINATED_STATEMENT: &str =
-    "SELECT ts, series_id FROM samples -- the ordering is appended after this, not into it";
+const COMMENT_TERMINATED_STATEMENT: &str = "SELECT ts, series_id, temporality FROM samples -- the ordering is appended after this, not into it";
 
 /// A window whose value is a property of the WHOLE statement's row set: the
 /// count of every row it returns, which is [`FIXTURE`]'s seven on every page.
 const WINDOW_COUNT_STATEMENT: &str =
-    "SELECT ts, series_id, count(*) OVER () AS n FROM samples ORDER BY ts, series_id";
+    "SELECT ts, series_id, count(*) OVER () AS n, temporality FROM samples ORDER BY ts, series_id";
 
 /// A window whose value is each row's position in the whole statement's row
 /// set. Its `ORDER BY ts` ties the two rows at [`TIED_TS`], so the ranks it
 /// produces are not the row numbers and a walk cannot reproduce them by
 /// counting pages.
-const WINDOW_RANK_STATEMENT: &str =
-    "SELECT ts, series_id, rank() OVER (ORDER BY ts) AS rk FROM samples ORDER BY ts, series_id";
+const WINDOW_RANK_STATEMENT: &str = "SELECT ts, series_id, rank() OVER (ORDER BY ts) AS rk, temporality FROM samples \
+     ORDER BY ts, series_id";
 
 /// What [`WINDOW_COUNT_STATEMENT`] reports on every one of its rows: the
 /// fixture's row count, spelled out rather than derived from `FIXTURE.len()`,
@@ -795,11 +798,12 @@ const WINDOW_COUNTS: [&str; 7] = ["7", "7", "7", "7", "7", "7", "7"];
 const WINDOW_RANKS: [&str; 7] = ["1", "2", "2", "4", "5", "6", "7"];
 
 /// A `DESC` term with no tiebreak of its own: the planner appends
-/// `series_id ASC`, so the effective ordering runs its two terms in opposite
+/// `series_id ASC` and `temporality ASC`, so the effective ordering mixes
 /// directions and the keyset predicate has to compare each term in its own.
 /// Over [`FIXTURE`] the pair tied at [`TIED_TS`] is where the two directions
 /// meet: the walk crosses it from [`REPEATED_SERIES`] to [`TIED_HIGH_SERIES`].
-const DESC_TIEBREAK_STATEMENT: &str = "SELECT ts, series_id FROM samples ORDER BY ts DESC";
+const DESC_TIEBREAK_STATEMENT: &str =
+    "SELECT ts, series_id, temporality FROM samples ORDER BY ts DESC";
 
 /// [`DESC_TIEBREAK_STATEMENT`]'s `series_id` column in its ordering over
 /// [`FIXTURE`]: `ts` descending is 1234567, 4000, 3000, 2000, 1000, 1000,
@@ -842,19 +846,20 @@ const STATEMENTS: &[&str] = &[
     // The statement whose text does not survive concatenation. See
     // [`COMMENT_TERMINATED_STATEMENT`].
     COMMENT_TERMINATED_STATEMENT,
-    "SELECT ts, series_id FROM samples ORDER BY ts",
-    "SELECT ts, series_id, value FROM samples ORDER BY ts DESC, series_id",
+    "SELECT ts, series_id, temporality FROM samples ORDER BY ts",
+    "SELECT ts, series_id, value, temporality FROM samples ORDER BY ts DESC, series_id",
     // A DESC term the planner appends an ASC tiebreak to. See
     // [`DESC_TIEBREAK_STATEMENT`].
     DESC_TIEBREAK_STATEMENT,
-    "SELECT ts, series_id FROM samples ORDER BY series_id",
+    "SELECT ts, series_id, temporality FROM samples ORDER BY series_id",
     "SELECT * FROM samples WHERE value > 0.5 ORDER BY ts",
     // An order term whose output name is a reserved word under a quoted alias
     // that is not all lowercase. The rewrite quotes every name it emits, and
     // this is what asserts that behaviourally rather than by reading the
     // rendered text: emitted bare, `ORDER BY Select ASC` re-parses as syntax
     // and the page does not plan at all.
-    "SELECT ts, series_id, ts AS \"Select\" FROM samples ORDER BY \"Select\", ts, series_id",
+    "SELECT ts, series_id, temporality, ts AS \"Select\" FROM samples \
+     ORDER BY \"Select\", ts, series_id",
     // Two window statements. Both plan with a total-order claim, and both are
     // correct only because the keyset predicate sits OUTSIDE the derived
     // table: the window sees all the statement's rows on every page. What each
@@ -1105,10 +1110,10 @@ async fn a_desc_term_under_an_appended_tiebreak_walks_every_row_once_in_order() 
             .iter()
             .map(|term| term.render())
             .collect::<Vec<String>>(),
-        ["\"ts\" DESC", "\"series_id\" ASC"],
+        ["\"ts\" DESC", "\"series_id\" ASC", "\"temporality\" ASC"],
         "the effective ordering",
     );
-    assert_eq!(plan.tiebreak_appended, ["series_id"]);
+    assert_eq!(plan.tiebreak_appended, ["series_id", "temporality"]);
     assert_eq!(plan.not_total, None);
 
     let ctx = context();
@@ -1148,8 +1153,8 @@ async fn a_desc_term_under_an_appended_tiebreak_walks_every_row_once_in_order() 
 
 /// A statement ordered first by `-9223372036854775808`, which DataFusion types
 /// `Int64` by its signed value.
-const NEGATED_MIN_STATEMENT: &str =
-    "SELECT ts, series_id, -9223372036854775808 AS neg FROM samples ORDER BY neg, ts, series_id";
+const NEGATED_MIN_STATEMENT: &str = "SELECT ts, series_id, temporality, -9223372036854775808 AS neg FROM samples \
+     ORDER BY neg, ts, series_id";
 
 /// A negated literal term takes the kind of the value DataFusion computes for
 /// it, so the cursor minted from page one's last row the way `ravel_query_sql`
@@ -1181,7 +1186,7 @@ async fn a_negated_i64_min_term_pages_past_its_first_page() {
             resume_value(column.as_ref(), offset).expect("a resume value")
         })
         .collect::<Vec<_>>();
-    assert_eq!(tuple.len(), 3, "{:?}", first.order_by);
+    assert_eq!(tuple.len(), 4, "{:?}", first.order_by);
     let second = plan_page(NEGATED_MIN_STATEMENT, Some(&ResumePosition::new(tuple)));
     assert!(second.is_ok(), "page two should plan, got {second:?}");
 
@@ -1364,7 +1369,7 @@ async fn the_fixture_can_expose_a_broken_keyset_predicate() {
     let distinct_identity = rows_of(
         &execute(
             &ctx,
-            "SELECT count(*) AS n FROM (SELECT DISTINCT ts, series_id FROM samples)",
+            "SELECT count(*) AS n FROM (SELECT DISTINCT ts, series_id, temporality FROM samples)",
         )
         .await,
     );
@@ -1474,14 +1479,15 @@ fn the_four_defect_statements_are_classified_exactly() {
     let must_stay_total = [
         "SELECT * FROM samples ORDER BY ts",
         "SELECT * FROM samples",
-        "SELECT ts, series_id FROM samples ORDER BY ts",
+        "SELECT ts, series_id, temporality FROM samples ORDER BY ts",
         // A DESC term, so a fix that reads every term as ASC is not a fix that
         // passes here. `value DESC` used to be this case and is now refused
         // outright: a float term admits NaN, which no keyset disjunct places.
-        "SELECT ts, series_id, value FROM samples ORDER BY ts DESC, series_id",
-        "SELECT ts, series_id FROM samples ORDER BY series_id",
+        "SELECT ts, series_id, value, temporality FROM samples ORDER BY ts DESC, series_id",
+        "SELECT ts, series_id, temporality FROM samples ORDER BY series_id",
         "SELECT * FROM samples WHERE value > 0.5 ORDER BY ts",
-        "SELECT ts, series_id, ts AS \"Select\" FROM samples ORDER BY \"Select\", ts, series_id",
+        "SELECT ts, series_id, temporality, ts AS \"Select\" FROM samples \
+         ORDER BY \"Select\", ts, series_id",
         COMMENT_TERMINATED_STATEMENT,
         WINDOW_COUNT_STATEMENT,
         WINDOW_RANK_STATEMENT,

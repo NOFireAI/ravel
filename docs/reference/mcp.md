@@ -537,7 +537,7 @@ it reads anything:
 | not a read-only `SELECT` | `unsupported` |
 | fails SQL validation | `validation`, with the engine's text and a `next_steps` entry naming `ravel_query_promql` |
 | cannot be paged: for example its own `LIMIT`, `OFFSET`, `FETCH` or `TOP`, an `ORDER BY` term that is not a projected column or may be NULL, or a float `ORDER BY` term | `invalid_argument` naming the planner's reason, with a `rewrite_the_statement` next step |
-| no `ORDER BY`, and no projected row identity to order by (only `samples` has one: `ts` and `series_id`) | runs as written, unpaged |
+| no `ORDER BY`, and no projected row identity to order by (only `samples` has one: `ts`, `series_id` and `temporality`; projecting the first two is enough to page) | runs as written, unpaged |
 | an `ORDER BY` term that is a `count(...)`, such as `count(*)`, `count(DISTINCT x)`, a count with `FILTER`, `-count(*)` or `count(*) OVER ()`, through an alias or written as the expression a projected column is defined as | runs, paged over page one's segment set |
 | an `ORDER BY` term that is a `min(col)` or `max(col)` under a plain `GROUP BY`, where `col` is a NOT NULL column of the table of a signed or unsigned integer, string or nanosecond timestamp type with no time zone, such as `max(ts)` on `samples` or `max(severity_num)` on `logs`, through an alias or written as the expression a projected column is defined as | runs, paged over page one's segment set |
 | an `ORDER BY` term that is a `sum(col)` or `sum(DISTINCT col)` under a plain `GROUP BY`, where `col` is a NOT NULL column of the table of a signed or unsigned integer type, such as `sum(duration_ns)` on `spans` or `sum(severity_num)` on `logs`, through an alias or written as the expression a projected column is defined as | runs, paged over page one's segment set; a page whose sum overflows `Int64` (signed column) or `UInt64` (unsigned) fails the call with the overflow error |
@@ -601,8 +601,11 @@ outside the half-open window is not returned, even when its segment
 overlaps the window.
 
 A page holds at most `max_rows` rows. The tool appends a tiebreak to the
-statement's `ORDER BY` where the table has one (`series_id` on `samples`)
-and reports the whole order in `scope.order_by`. Under a total order the
+statement's `ORDER BY` where the table has one (`series_id` and
+`temporality` on `samples`) and reports the whole order in
+`scope.order_by`. A `samples` statement that does not project `temporality`
+is not under a total order, because a series can have a cumulative and a
+delta sample at one timestamp. Under a total order the
 cursor resumes after the page's last row. Under an order that is not
 total, a warning says so, and the page ends before the last group of rows
 equal under the order; see [Page order](#page-order).

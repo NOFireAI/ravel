@@ -287,26 +287,35 @@ fn batch_rows(batch: &RecordBatch) -> Vec<Row> {
         .downcast_ref::<FixedSizeBinaryArray>()
         .expect("series_id");
     let created = batch
-        .column(4)
+        .column(5)
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("created_unix_ns");
     let epoch = batch
-        .column(5)
+        .column(6)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .expect("writer_epoch");
     let seq = batch
-        .column(6)
+        .column(7)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .expect("writer_seq");
     let in_page = batch
-        .column(7)
+        .column(8)
         .as_any()
         .downcast_ref::<UInt32Array>()
         .expect("in_page_index");
     let (names, keys) = labels_column(batch);
+    let temporality = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("temporality");
+    assert!(
+        temporality.iter().all(|t| t == Some("cumulative")),
+        "these fixtures store cumulative series only"
+    );
 
     (0..batch.num_rows())
         .map(|i| {

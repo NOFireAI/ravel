@@ -1,9 +1,10 @@
 //! RSEG 8 on the query path (ADR-5698). A series stored under a delta kind is
-//! a typed [`FetchError::UnsupportedValueKind`] on every public sample fetch,
-//! whose callers read a sample as cumulative: SQL `samples` and `ravel-cli
-//! export` refuse it that way. The PromQL engine reads delta samples tagged as
-//! such, and evaluates them by the rules of decision 7. Nothing writes a delta
-//! kind in production, so the segment writer builds the objects here.
+//! a typed [`FetchError::UnsupportedValueKind`] on every public sample fetch
+//! whose callers read a sample as cumulative: `ravel-cli export` refuses it that
+//! way. SQL `samples` asks for delta samples by a fetch of their own and names
+//! each row's temporality. The PromQL engine reads them tagged as such, and
+//! evaluates them by the rules of decision 7. Nothing writes a delta kind in
+//! production, so the segment writer builds the objects here.
 //!
 //! Cumulative series read the same from an RSEG 7 and an RSEG 8 object.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -18,7 +19,9 @@ use ravel_commit::{keys, publish, record};
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::memory::MemoryStore;
 use ravel_promql::{Annotations, FloatHistogram, RangeValue, Value};
-use ravel_query::{EngineConfig, FetchError, QueryEngine, QueryError, SegmentFetcher};
+use ravel_query::{
+    EngineConfig, FetchError, PhaseAccounting, QueryEngine, QueryError, SegmentFetcher,
+};
 use ravel_segment::{
     HistogramCounts, HistogramSample, HistogramValue, IngestBounds, ResetHint, SegmentIdentity,
     SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues, ValueKind,
@@ -232,6 +235,45 @@ async fn every_sample_fetch_refuses_a_delta_series() {
             ]
         );
     }
+}
+
+/// The fetch under SQL `samples` returns each scalar series under the kind it is
+/// stored as, and counts a histogram of either temporality as skipped.
+///
+/// FLIP: `fetch_soa_with_delta_phase_accounted` passing `DeltaSeries::Refuse`
+/// fails the fetch.
+#[tokio::test]
+async fn the_fetch_for_delta_samples_tags_every_series_with_its_kind() {
+    let tenant = TenantId::new(TENANT).hash();
+    let store = Arc::new(MemoryStore::new());
+    let inputs = vec![
+        series("c", ValueKind::Scalar),
+        series("ch", ValueKind::Histogram),
+        series("d", ValueKind::DeltaScalar),
+        series("dh", ValueKind::DeltaHistogram),
+    ];
+    let token = publish(&store, 1, SegmentVersion::V8, inputs).await;
+    let segments = segments(&store, &[token]).await;
+    let (fetched, stats) = SegmentFetcher::new(store.clone())
+        .fetch_soa_with_delta_phase_accounted(tenant, &segments[0], &[], &PhaseAccounting::new())
+        .await
+        .expect("fetch");
+    let mut got: Vec<_> = fetched
+        .iter()
+        .map(|s| {
+            let metric = s.labels.get(METRIC_NAME_LABEL).expect("name").to_string();
+            (metric, s.value_kind, s.values.clone())
+        })
+        .collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got,
+        [
+            ("c".to_string(), ValueKind::Scalar, vec![SCALAR; 2]),
+            ("d".to_string(), ValueKind::DeltaScalar, vec![SCALAR; 2]),
+        ]
+    );
+    assert_eq!(stats.histogram_series_skipped, 2);
 }
 
 async fn instant_annotated(

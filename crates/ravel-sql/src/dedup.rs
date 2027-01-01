@@ -1,13 +1,17 @@
 //! `RsegDedupExec`: single-partition streaming dedup over the merged,
 //! `(series_id, ts)`-sorted stream.
 //!
-//! For each `(series_id, ts)` group of adjacent rows it emits the winning
-//! candidate under [`ravel_query::serves_over`], the same total order the
-//! PromQL engine's merge applies. Because that order is total, the winner
-//! does not depend on arrival order within a group, so merge interleaving at
-//! equal keys cannot change the result. The operator holds one candidate of
-//! state per in-flight group, strips the provenance columns, emits the public
-//! schema, and counts yielded (post-dedup) rows against `max_samples`.
+//! For each `(series_id, ts)` group of adjacent rows it emits one winning
+//! candidate per temporality under [`ravel_query::serves_over`], the same
+//! total order the PromQL engine's merge applies. The dedup key is `(series_id,
+//! ts, temporality)` (ADR-5698 decision 5): a cumulative and a delta sample at
+//! one timestamp are not compared, and both are emitted, the cumulative one
+//! first. Because the order is total, the winner does not depend on arrival
+//! order within a group, so merge interleaving at equal keys, of the two
+//! temporalities included, cannot change the result. The operator holds at
+//! most two candidates of state for the in-flight group, strips the provenance
+//! columns, emits the public schema, and counts yielded (post-dedup) rows
+//! against `max_samples`.
 
 use std::fmt;
 use std::pin::Pin;
@@ -15,7 +19,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, DictionaryArray, FixedSizeBinaryArray, Float64Array, Int64Array,
+    Array, ArrayRef, DictionaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, StringArray,
     TimestampNanosecondArray, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::compute::SortOptions;
@@ -40,9 +44,12 @@ use datafusion::physical_plan::{
 };
 use futures::{Stream, StreamExt};
 use ravel_query::{DedupKey, serves_over};
+use ravel_segment::merge::Temporality;
 
 use crate::error::SqlError;
-use crate::schema::{COL_LABELS, PUBLIC_COLUMNS, public_schema};
+use crate::schema::{
+    COL_LABELS, PUBLIC_COLUMNS, TEMPORALITY_CUMULATIVE, TEMPORALITY_DELTA, public_schema,
+};
 
 /// Streaming dedup operator. Input is the single-partition, `(series_id,
 /// ts)`-sorted stream produced by `SortPreservingMergeExec`.
@@ -201,11 +208,40 @@ impl ExecutionPlan for RsegDedupExec {
     }
 }
 
-/// One in-flight group's winner: the group key plus a one-row slice of the
-/// internal-schema batch it came from (kept alive by refcount, no copy).
+/// The in-flight `(series_id, ts)` group: the best candidate so far of each
+/// temporality. At least one is present.
 struct Pending {
     series: [u8; 16],
     ts: i64,
+    cumulative: Option<Candidate>,
+    delta: Option<Candidate>,
+}
+
+impl Pending {
+    /// Keep the candidate `key` if it serves over the group's current one of
+    /// the same temporality, or if there is none. `row` is called only then.
+    fn offer(
+        &mut self,
+        temporality: Temporality,
+        key: DedupKey,
+        row: impl FnOnce() -> RecordBatch,
+    ) {
+        let held = match temporality {
+            Temporality::Cumulative => &mut self.cumulative,
+            Temporality::Delta => &mut self.delta,
+        };
+        if held
+            .as_ref()
+            .is_none_or(|held| serves_over(&key, &held.key))
+        {
+            *held = Some(Candidate { key, row: row() });
+        }
+    }
+}
+
+/// A candidate row: its dedup key plus a one-row slice of the internal-schema
+/// batch it came from (kept alive by refcount, no copy).
+struct Candidate {
     key: DedupKey,
     row: RecordBatch,
 }
@@ -268,16 +304,24 @@ struct LabelsMemo {
 }
 
 impl DedupStream {
-    /// Emit `pending` as a winner: project to the public schema, track its
-    /// labels dictionary's pointer against the rest of `self.out` (see
+    /// Emit `pending`'s winners, the cumulative one first.
+    fn finalize(&mut self, pending: Pending) -> DFResult<()> {
+        for winner in [pending.cumulative, pending.delta].into_iter().flatten() {
+            self.emit(winner)?;
+        }
+        Ok(())
+    }
+
+    /// Emit one winner: project to the public schema, track its labels
+    /// dictionary's pointer against the rest of `self.out` (see
     /// [`Self::track_out_dict`]), count it, and enforce the sample budget.
     ///
     /// Unlike an earlier version of this operator, this does not compact the
     /// row's labels dictionary itself: whether that is worth doing at all
     /// depends on what the *other* rows accumulated in this flush window
     /// look like, which only [`Self::flush`] can see. See its docs.
-    fn finalize(&mut self, pending: Pending) -> DFResult<()> {
-        let public = pending
+    fn emit(&mut self, winner: Candidate) -> DFResult<()> {
+        let public = winner
             .row
             .project(&(0..PUBLIC_COLUMNS).collect::<Vec<_>>())
             .map_err(DataFusionError::from)?;
@@ -423,23 +467,22 @@ impl DedupStream {
                 cols.in_page(i),
                 cols.value(i),
             );
+            let temporality = cols.temporality(i)?;
+            let row = || batch.slice(i, 1);
             match &mut self.pending {
-                Some(p) if p.series == series && p.ts == ts => {
-                    if serves_over(&key, &p.key) {
-                        p.key = key;
-                        p.row = batch.slice(i, 1);
-                    }
-                }
+                Some(p) if p.series == series && p.ts == ts => p.offer(temporality, key, row),
                 _ => {
                     if let Some(prev) = self.pending.take() {
                         self.finalize(prev)?;
                     }
-                    self.pending = Some(Pending {
+                    let mut next = Pending {
                         series,
                         ts,
-                        key,
-                        row: batch.slice(i, 1),
-                    });
+                        cumulative: None,
+                        delta: None,
+                    };
+                    next.offer(temporality, key, row);
+                    self.pending = Some(next);
                 }
             }
         }
@@ -508,6 +551,7 @@ struct InternalCols<'a> {
     ts: &'a TimestampNanosecondArray,
     value: &'a Float64Array,
     series_id: &'a FixedSizeBinaryArray,
+    temporality: &'a StringArray,
     created: &'a Int64Array,
     epoch: &'a UInt64Array,
     seq: &'a UInt64Array,
@@ -517,8 +561,8 @@ struct InternalCols<'a> {
 impl<'a> InternalCols<'a> {
     fn new(batch: &'a RecordBatch) -> DFResult<Self> {
         use crate::schema::{
-            COL_CREATED_UNIX_NS, COL_IN_PAGE_INDEX, COL_SERIES_ID, COL_TS, COL_VALUE,
-            COL_WRITER_EPOCH, COL_WRITER_SEQ,
+            COL_CREATED_UNIX_NS, COL_IN_PAGE_INDEX, COL_SERIES_ID, COL_TEMPORALITY, COL_TS,
+            COL_VALUE, COL_WRITER_EPOCH, COL_WRITER_SEQ,
         };
         fn cast<'b, T: 'static>(batch: &'b RecordBatch, idx: usize, what: &str) -> DFResult<&'b T> {
             batch
@@ -535,6 +579,7 @@ impl<'a> InternalCols<'a> {
             ts: cast(batch, COL_TS, "ts")?,
             value: cast(batch, COL_VALUE, "value")?,
             series_id: cast(batch, COL_SERIES_ID, "series_id")?,
+            temporality: cast(batch, COL_TEMPORALITY, "temporality")?,
             created: cast(batch, COL_CREATED_UNIX_NS, "created_unix_ns")?,
             epoch: cast(batch, COL_WRITER_EPOCH, "writer_epoch")?,
             seq: cast(batch, COL_WRITER_SEQ, "writer_seq")?,
@@ -554,6 +599,18 @@ impl<'a> InternalCols<'a> {
             DataFusionError::from(SqlError::Internal("series_id is not 16 bytes".into()))
         })
     }
+    /// The row's temporality. A value that names neither is a typed error, so
+    /// a batch from another process is never deduplicated under a guess.
+    fn temporality(&self, i: usize) -> DFResult<Temporality> {
+        match self.temporality.value(i) {
+            TEMPORALITY_CUMULATIVE => Ok(Temporality::Cumulative),
+            TEMPORALITY_DELTA => Ok(Temporality::Delta),
+            other => Err(SqlError::Internal(format!(
+                "dedup: a sample has the unknown temporality {other:?}"
+            ))
+            .into()),
+        }
+    }
     fn created(&self, i: usize) -> i64 {
         self.created.value(i)
     }
@@ -571,7 +628,7 @@ impl<'a> InternalCols<'a> {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use datafusion::arrow::array::{MapArray, StringArray};
+    use datafusion::arrow::array::MapArray;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use ravel_types::{Label, LabelSet};
 
@@ -635,6 +692,7 @@ mod tests {
                         .expect("series_id array"),
                 ),
                 labels_col,
+                Arc::new(StringArray::from(vec![TEMPORALITY_CUMULATIVE])),
                 Arc::new(Int64Array::from(vec![1i64])),
                 Arc::new(UInt64Array::from(vec![1u64])),
                 Arc::new(UInt64Array::from(vec![1u64])),

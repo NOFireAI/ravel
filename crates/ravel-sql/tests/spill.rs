@@ -485,29 +485,30 @@ const SCAN_ONLY_SQL: &str = "SELECT count(*) AS n FROM samples";
 /// split rather than shared with [`TIGHT_QUERY_BYTES`].
 ///
 /// `RsegScanExec` retains every decoded segment of this fixture as one
-/// non-spillable reservation, and that share measures 36,640,200 bytes
-/// ([`SCAN_ONLY_SQL`] under [`AMPLE_QUERY_BYTES`], DataFusion 55.2.0).
+/// non-spillable reservation, and that share measures 36,755,012 bytes
+/// ([`SCAN_ONLY_SQL`] under this budget, DataFusion 55.2.0), 114,812 of them
+/// the one constant `temporality` array its batches share.
 /// At 16 MiB the scan alone cannot fit, so nothing about the AGGREGATE's spill
 /// threshold could be established from that budget: whichever consumer happened
-/// to ask at the pool boundary decided which error came back. 48 MiB is above
-/// the scan's whole share and still far below the grouped run's 53,634,116-byte
-/// peak, so the scan fits, the aggregate gets a bounded headroom to grow into,
-/// and the aggregate is the consumer that must spill. Each of those figures is
-/// asserted below.
-const SPLIT_QUERY_BYTES: usize = 48 * 1024 * 1024;
+/// to ask at the pool boundary decided which error came back. 48 MiB, plus 128
+/// KiB for that array, is above the scan's whole share and still far below the
+/// grouped run's 56,497,412-byte peak, so the scan fits, the aggregate gets a
+/// bounded headroom to grow into, and the aggregate is the consumer that must
+/// spill. Each of those relations is asserted below.
+const SPLIT_QUERY_BYTES: usize = 48 * 1024 * 1024 + 128 * 1024;
 
 /// A budget no run over this fixture approaches, for the reference run that
 /// measures the grouped query's whole demand without spilling.
 const AMPLE_QUERY_BYTES: usize = 1 << 30;
 
-/// Ceiling on the scan's share of [`SPLIT_QUERY_BYTES`] (measured 36,640,200
+/// Ceiling on the scan's share of [`SPLIT_QUERY_BYTES`] (measured 36,755,012
 /// bytes). Above this the scan would be eating the headroom the aggregate needs,
 /// and the over-quota case would stop proving anything about the aggregate's
 /// spill.
 const SCAN_PEAK_CEILING_BYTES: u64 = 40 * 1024 * 1024;
 
 /// Floor on what the scan leaves for the aggregate under [`SPLIT_QUERY_BYTES`]
-/// (measured 13,691,448 bytes). The aggregate's spill threshold IS its pool
+/// (measured 13,707,708 bytes). The aggregate's spill threshold IS its pool
 /// refusal, so it can only reach it if this much of the budget is actually
 /// available to it.
 const AGGREGATE_HEADROOM_FLOOR_BYTES: u64 = 8 * 1024 * 1024;

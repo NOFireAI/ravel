@@ -152,8 +152,10 @@ numbers.
   object's content hash, which its commit record holds, differs with them.
 - No writer in this build produces kind 2 or 3: ingest rejects delta points, and
   a rewrite only carries a kind its input already has. PromQL evaluates
-  a series of kind 2 or 3. SQL `samples` and `ravel-cli export` refuse it as
-  unsupported and name the kind (docs/query-engine.md, "Delta value kinds").
+  a series of kind 2 or 3. SQL `samples` returns a series of kind 2 with
+  `delta` in its `temporality` column and leaves out kind 3, as it does kind 1.
+  `ravel-cli export` refuses kinds 2 and 3 as unsupported and names the kind
+  (docs/query-engine.md, "Delta value kinds").
 
 ![RSEG object byte layout](diagrams/rseg-layout.svg)
 

@@ -22,8 +22,10 @@
 //! excludes its twin as well.
 //!
 //! Exactly one table has a row identity to build that on. The `samples` scan
-//! emits at most one row per `(series_id, ts)` (`crate::dedup` picks one winner
-//! per group under the full dedup total order), so that pair is a key. The four
+//! emits at most one row per `(series_id, ts, temporality)` (`crate::dedup`
+//! picks one winner per group under the full dedup total order), so that triple
+//! is a key. `(series_id, ts)` alone is not: a series holding a cumulative and
+//! a delta sample at one timestamp has two rows there (ADR-5698). The four
 //! RLOG- and RSPAN-backed tables have none, because ingest is at-least-once and
 //! nothing above their scans dedups: the same record can arrive twice and two
 //! rows can then tie on every orderable column
@@ -358,10 +360,15 @@ use crate::validate::{ValidationError, referenced_base_tables, validate_query};
 pub const PAGE_ALIAS: &str = "ravel_page";
 
 /// The `samples` row identity: post-dedup, at most one row exists per
-/// `(series_id, ts)`, so ordering by both uniquely determines the sequence.
-/// In `ORDER BY` order, event time first, which is the order every paging
-/// caller wants and the one the scan already emits.
-const SAMPLES_ROW_IDENTITY: [&str; 2] = ["ts", "series_id"];
+/// `(series_id, ts, temporality)`, so ordering by all three uniquely determines
+/// the sequence. In `ORDER BY` order, event time first, which is the order
+/// every paging caller wants. [`SAMPLES_LATE_IDENTITY`] is the last key.
+const SAMPLES_ROW_IDENTITY: [&str; 3] = ["ts", "series_id", SAMPLES_LATE_IDENTITY];
+
+/// The identity column a statement written before the `temporality` column
+/// existed does not project. See [`tiebreak`] for what such a statement still
+/// gets.
+const SAMPLES_LATE_IDENTITY: &str = "temporality";
 
 /// One term of the effective ordering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -863,7 +870,9 @@ pub struct PagePlan {
     /// The columns this planner appended to the statement's own `ORDER BY`,
     /// in the order they were appended. Empty when the statement's own
     /// ordering already determined the sequence, and when nothing could make
-    /// it total.
+    /// it total, except that a `samples` statement which lacks only the
+    /// `temporality` column gets the rest of the row identity while
+    /// [`Self::not_total`] stays set.
     pub tiebreak_appended: Vec<String>,
     /// Why [`Self::order_by`] is not a total order, or `None` when it is.
     pub not_total: Option<NotTotalOrder>,
@@ -2682,6 +2691,13 @@ fn statement_order_terms(
 /// reason. Appending a column that cannot make the ordering unique would put
 /// a term in the pinned `ORDER BY` that buys the caller nothing and costs a
 /// sort.
+///
+/// One case appends and is still not total: a statement that projects `ts` and
+/// `series_id` but not [`SAMPLES_LATE_IDENTITY`]. The two appended keys leave at
+/// most two rows equal, a cumulative and a delta sample of one series at one
+/// timestamp, so the caller that breaks pages between groups of equal rows
+/// keeps pages of its requested size. Without them every series' sample at one
+/// timestamp would be one group.
 fn tiebreak(
     query: &Query,
     target: PageTarget,
@@ -2730,8 +2746,11 @@ fn tiebreak(
         }
     }
     if !missing.is_empty() {
+        if missing != [SAMPLES_LATE_IDENTITY] {
+            append.clear();
+        }
         return (
-            Vec::new(),
+            append,
             Some(NotTotalOrder::TiebreakNotProjected { missing }),
         );
     }
@@ -3049,12 +3068,13 @@ mod tests {
     fn appends_the_row_identity_tiebreak_and_reports_a_total_order() {
         let plan = plan_page("SELECT * FROM samples ORDER BY ts", None).expect("planned");
 
-        assert_eq!(plan.tiebreak_appended, vec!["series_id".to_string()]);
+        assert_eq!(plan.tiebreak_appended, ["series_id", "temporality"]);
         assert_eq!(
             plan.order_by,
             vec![
                 OrderTerm::ascending("ts"),
-                OrderTerm::ascending("series_id")
+                OrderTerm::ascending("series_id"),
+                OrderTerm::ascending("temporality"),
             ],
         );
         assert_eq!(plan.not_total, None);
@@ -3062,18 +3082,22 @@ mod tests {
         assert_eq!(
             plan.statement,
             "SELECT * FROM (SELECT * FROM samples) AS ravel_page \
-             ORDER BY \"ts\" ASC, \"series_id\" ASC",
+             ORDER BY \"ts\" ASC, \"series_id\" ASC, \"temporality\" ASC",
         );
 
         // A statement already ordered by the whole identity needs no tiebreak,
         // and the appended list is empty rather than a repeat of its terms.
-        let complete =
-            plan_page("SELECT * FROM samples ORDER BY series_id DESC, ts", None).expect("planned");
+        let complete = plan_page(
+            "SELECT * FROM samples ORDER BY series_id DESC, temporality, ts",
+            None,
+        )
+        .expect("planned");
         assert_eq!(complete.tiebreak_appended, Vec::<String>::new());
         assert_eq!(
             complete.order_by,
             vec![
                 OrderTerm::descending("series_id"),
+                OrderTerm::ascending("temporality"),
                 OrderTerm::ascending("ts"),
             ],
         );
@@ -3081,7 +3105,7 @@ mod tests {
         assert_eq!(
             complete.statement,
             "SELECT * FROM (SELECT * FROM samples) AS ravel_page \
-             ORDER BY \"series_id\" DESC, \"ts\" ASC",
+             ORDER BY \"series_id\" DESC, \"temporality\" ASC, \"ts\" ASC",
         );
     }
 
@@ -3126,11 +3150,57 @@ mod tests {
         assert_eq!(
             narrow.not_total,
             Some(NotTotalOrder::TiebreakNotProjected {
-                missing: vec!["series_id".to_string()],
+                missing: vec!["series_id".to_string(), "temporality".to_string()],
             }),
         );
         assert!(!narrow.total_order());
         assert_eq!(narrow.tiebreak_appended, Vec::<String>::new());
+    }
+
+    /// A statement that projects `ts` and `series_id` but not `temporality` is
+    /// not a total order, because a cumulative and a delta sample of one series
+    /// at one timestamp tie on both. It keeps the two keys it does project as
+    /// its tiebreak, so a group of equal rows is at most that pair, and with no
+    /// ORDER BY of its own it still plans.
+    ///
+    /// FLIP: clearing the appended keys whenever one is missing leaves `ts`
+    /// alone as the order of the first statement and refuses the second with
+    /// `NoOrdering`.
+    /// FLIP: an identity of `ts` and `series_id` reports both as total.
+    #[test]
+    fn a_statement_without_temporality_keeps_the_rest_of_the_identity() {
+        for (sql, appended) in [
+            (
+                "SELECT ts, series_id, value FROM samples ORDER BY ts",
+                vec!["series_id"],
+            ),
+            (
+                "SELECT ts, series_id, value FROM samples",
+                vec!["ts", "series_id"],
+            ),
+            (
+                "SELECT ts, series_id FROM samples ORDER BY ts, series_id",
+                vec![],
+            ),
+        ] {
+            let plan = plan_page(sql, None).expect("planned");
+            assert_eq!(plan.tiebreak_appended, appended, "{sql}");
+            assert_eq!(
+                plan.order_by,
+                [
+                    OrderTerm::ascending("ts"),
+                    OrderTerm::ascending("series_id")
+                ],
+                "{sql}"
+            );
+            assert_eq!(
+                plan.not_total,
+                Some(NotTotalOrder::TiebreakNotProjected {
+                    missing: vec!["temporality".to_string()],
+                }),
+                "{sql}"
+            );
+        }
     }
 
     /// A resume position becomes the strict lexicographic keyset predicate,
@@ -3141,7 +3211,11 @@ mod tests {
         let resume = ResumePosition::new(vec![
             ResumeValue::TimestampNanos(500),
             ResumeValue::FixedSizeBinary(SERIES_ID.to_vec()),
+            ResumeValue::Str("cumulative".to_string()),
         ]);
+        let same_series = format!(
+            "\"series_id\" = arrow_cast(decode('{SERIES_ID_HEX}', 'hex'), 'FixedSizeBinary(16)')"
+        );
 
         let plan = plan_page("SELECT * FROM samples ORDER BY ts", Some(&resume)).expect("planned");
         assert_eq!(
@@ -3151,8 +3225,10 @@ mod tests {
                  WHERE ((\"ts\" > arrow_cast(500, 'Timestamp(Nanosecond, None)')) \
                  OR (\"ts\" = arrow_cast(500, 'Timestamp(Nanosecond, None)') \
                  AND \"series_id\" > arrow_cast(decode('{SERIES_ID_HEX}', 'hex'), \
-                 'FixedSizeBinary(16)'))) \
-                 ORDER BY \"ts\" ASC, \"series_id\" ASC"
+                 'FixedSizeBinary(16)')) \
+                 OR (\"ts\" = arrow_cast(500, 'Timestamp(Nanosecond, None)') \
+                 AND {same_series} AND \"temporality\" > 'cumulative')) \
+                 ORDER BY \"ts\" ASC, \"series_id\" ASC, \"temporality\" ASC"
             ),
         );
 
@@ -3168,8 +3244,10 @@ mod tests {
                  WHERE ((\"ts\" < arrow_cast(500, 'Timestamp(Nanosecond, None)')) \
                  OR (\"ts\" = arrow_cast(500, 'Timestamp(Nanosecond, None)') \
                  AND \"series_id\" > arrow_cast(decode('{SERIES_ID_HEX}', 'hex'), \
-                 'FixedSizeBinary(16)'))) \
-                 ORDER BY \"ts\" DESC, \"series_id\" ASC"
+                 'FixedSizeBinary(16)')) \
+                 OR (\"ts\" = arrow_cast(500, 'Timestamp(Nanosecond, None)') \
+                 AND {same_series} AND \"temporality\" > 'cumulative')) \
+                 ORDER BY \"ts\" DESC, \"series_id\" ASC, \"temporality\" ASC"
             ),
         );
 
@@ -3187,8 +3265,10 @@ mod tests {
                  WHERE ((\"ts\" > arrow_cast(500, 'Timestamp(Nanosecond, None)')) \
                  OR (\"ts\" = arrow_cast(500, 'Timestamp(Nanosecond, None)') \
                  AND \"series_id\" > arrow_cast(decode('{SERIES_ID_HEX}', 'hex'), \
-                 'FixedSizeBinary(16)'))) \
-                 ORDER BY \"ts\" ASC, \"series_id\" ASC"
+                 'FixedSizeBinary(16)')) \
+                 OR (\"ts\" = arrow_cast(500, 'Timestamp(Nanosecond, None)') \
+                 AND {same_series} AND \"temporality\" > 'cumulative')) \
+                 ORDER BY \"ts\" ASC, \"series_id\" ASC, \"temporality\" ASC"
             ),
         );
     }
@@ -3196,21 +3276,27 @@ mod tests {
     /// A resume tuple that does not match the effective terms is refused
     /// rather than truncated: the effective terms include whatever tiebreak
     /// was appended, so the arity a caller has to supply is the plan's, not
-    /// the statement's.
+    /// the statement's. The two-value tuple is the position a build before the
+    /// `temporality` column recorded for the same statement: it is refused, not
+    /// resumed from, because it does not say which of two rows at its boundary
+    /// was served.
+    ///
+    /// FLIP: an identity of `ts` and `series_id` admits the two-value tuple.
     #[test]
     fn a_resume_tuple_of_the_wrong_arity_is_refused() {
-        let err = plan_page(
-            "SELECT * FROM samples ORDER BY ts",
-            Some(&ResumePosition::new(vec![ResumeValue::TimestampNanos(500)])),
-        )
-        .expect_err("refused");
-        assert_eq!(
-            err,
-            PagePlanError::ResumeArity {
-                expected: 2,
-                found: 1,
-            },
-        );
+        let previous_identity = vec![
+            ResumeValue::TimestampNanos(500),
+            ResumeValue::FixedSizeBinary(SERIES_ID.to_vec()),
+        ];
+        for tuple in [vec![ResumeValue::TimestampNanos(500)], previous_identity] {
+            let found = tuple.len();
+            let err = plan_page(
+                "SELECT * FROM samples ORDER BY ts",
+                Some(&ResumePosition::new(tuple)),
+            )
+            .expect_err("refused");
+            assert_eq!(err, PagePlanError::ResumeArity { expected: 3, found });
+        }
     }
 
     /// A resume tuple of the right length is refused when a value is not the
@@ -3239,6 +3325,7 @@ mod tests {
                 vec![
                     ResumeValue::Int(500),
                     ResumeValue::FixedSizeBinary(SERIES_ID.to_vec()),
+                    ResumeValue::Str("delta".to_string()),
                 ],
                 mismatch(1, "ts", "TimestampNanos", "Int"),
             ),
@@ -3247,6 +3334,7 @@ mod tests {
                 vec![
                     ResumeValue::TimestampNanos(500),
                     ResumeValue::FixedSizeBinary(vec![0x11; 8]),
+                    ResumeValue::Str("delta".to_string()),
                 ],
                 mismatch(2, "series_id", "FixedSizeBinary(16)", "FixedSizeBinary(8)"),
             ),
@@ -3278,6 +3366,7 @@ mod tests {
                 vec![
                     ResumeValue::TimestampNanos(500),
                     ResumeValue::FixedSizeBinary(SERIES_ID.to_vec()),
+                    ResumeValue::Str("delta".to_string()),
                 ],
             ),
             (
@@ -3441,7 +3530,11 @@ mod tests {
             ResumeValue::FixedSizeBinary(SERIES_ID.to_vec()),
         ]);
         assert_eq!(
-            plan_page("SELECT * FROM samples ORDER BY ts", Some(&negative)).expect_err("refused"),
+            plan_page(
+                "SELECT ts, series_id FROM samples ORDER BY ts",
+                Some(&negative)
+            )
+            .expect_err("refused"),
             PagePlanError::ResumeValueTypeMismatch {
                 position: 1,
                 column: "ts".to_string(),
@@ -3529,6 +3622,7 @@ mod tests {
             Some(&ResumePosition::new(vec![
                 ResumeValue::FixedSizeBinary(SERIES_ID.to_vec()),
                 ResumeValue::TimestampNanos(1),
+                ResumeValue::Str("delta".to_string()),
             ])),
         )
         .expect("planned");
@@ -4212,7 +4306,7 @@ mod tests {
         // Without the clause the same statement still pages, so the refusal is
         // about the clause and not about the ordering it was written on.
         let plan = plan_page(
-            "SELECT ts, series_id FROM samples ORDER BY ts, series_id",
+            "SELECT ts, series_id, temporality FROM samples ORDER BY ts, series_id",
             None,
         )
         .expect("the same ordering without the clause pages");
@@ -4271,7 +4365,10 @@ mod tests {
         let clean = "SELECT ts FROM samples ORDER BY ts";
         for sql in [
             format!("SELECT * FROM samples WHERE ts IN ({clean})"),
-            format!("SELECT ts, series_id, ({clean}) AS m FROM samples ORDER BY ts, series_id"),
+            format!(
+                "SELECT ts, series_id, temporality, ({clean}) AS m FROM samples \
+                 ORDER BY ts, series_id"
+            ),
         ] {
             let plan = plan_page(&sql, None).expect("the same nesting without the clause pages");
             assert_eq!(plan.not_total, None, "{sql:?}");
@@ -4909,7 +5006,7 @@ mod tests {
 
         // The window over the whole result is a total order over samples.
         let window = plan_page(
-            "SELECT ts, series_id, count(*) OVER () AS total FROM samples \
+            "SELECT ts, series_id, temporality, count(*) OVER () AS total FROM samples \
              ORDER BY total, ts, series_id",
             None,
         )
@@ -5025,6 +5122,7 @@ mod tests {
                 vec![
                     ResumeValue::TimestampNanos(1),
                     ResumeValue::FixedSizeBinary(vec![1; 16]),
+                    ResumeValue::Str("delta".to_string()),
                 ],
                 true,
             ),
@@ -5033,6 +5131,7 @@ mod tests {
                 vec![
                     ResumeValue::TimestampNanos(1),
                     ResumeValue::FixedSizeBinary(vec![1; 8]),
+                    ResumeValue::Str("delta".to_string()),
                 ],
                 false,
             ),
@@ -5041,6 +5140,7 @@ mod tests {
                 vec![
                     ResumeValue::TimestampNanos(1),
                     ResumeValue::Binary(vec![1; 16]),
+                    ResumeValue::Str("delta".to_string()),
                 ],
                 false,
             ),
@@ -5883,15 +5983,13 @@ mod tests {
     #[test]
     fn imposes_the_row_identity_on_a_statement_with_no_ordering() {
         let plan = plan_page("SELECT * FROM samples", None).expect("planned");
-        assert_eq!(
-            plan.tiebreak_appended,
-            vec!["ts".to_string(), "series_id".to_string()],
-        );
+        assert_eq!(plan.tiebreak_appended, ["ts", "series_id", "temporality"],);
         assert_eq!(
             plan.order_by,
             vec![
                 OrderTerm::ascending("ts"),
-                OrderTerm::ascending("series_id")
+                OrderTerm::ascending("series_id"),
+                OrderTerm::ascending("temporality"),
             ],
         );
         assert!(plan.total_order());
@@ -5905,9 +6003,9 @@ mod tests {
     #[test]
     fn an_alias_cannot_take_an_identity_columns_name() {
         for sql in [
-            "SELECT ts, value AS series_id FROM samples ORDER BY ts",
-            "SELECT ts, labels AS series_id FROM samples ORDER BY ts",
-            "SELECT ts, nullif(value, 0) AS series_id FROM samples ORDER BY ts",
+            "SELECT ts, temporality, value AS series_id FROM samples ORDER BY ts",
+            "SELECT ts, temporality, labels AS series_id FROM samples ORDER BY ts",
+            "SELECT ts, temporality, nullif(value, 0) AS series_id FROM samples ORDER BY ts",
         ] {
             let plan = plan_page(sql, None).expect("planned");
             assert_eq!(
@@ -5924,14 +6022,28 @@ mod tests {
         // The same name from the column itself, qualified or aliased to
         // itself, still IS that column and still carries the identity.
         for sql in [
-            "SELECT ts, series_id FROM samples ORDER BY ts",
-            "SELECT ts, samples.series_id FROM samples ORDER BY ts",
-            "SELECT ts, series_id AS series_id FROM samples ORDER BY ts",
+            "SELECT ts, series_id, temporality FROM samples ORDER BY ts",
+            "SELECT ts, samples.series_id, samples.temporality FROM samples ORDER BY ts",
+            "SELECT ts, series_id AS series_id, temporality AS temporality FROM samples \
+             ORDER BY ts",
         ] {
             let plan = plan_page(sql, None).expect("planned");
             assert_eq!(plan.not_total, None, "unexpected refusal for {sql:?}");
-            assert_eq!(plan.tiebreak_appended, vec!["series_id".to_string()]);
+            assert_eq!(plan.tiebreak_appended, ["series_id", "temporality"]);
         }
+
+        // `temporality` is held to the same rule.
+        let plan = plan_page(
+            "SELECT ts, series_id, 'delta' AS temporality FROM samples ORDER BY ts",
+            None,
+        )
+        .expect("planned");
+        assert_eq!(
+            plan.not_total,
+            Some(NotTotalOrder::TiebreakNotProjected {
+                missing: vec!["temporality".to_string()],
+            }),
+        );
     }
 
     /// A `TableAlias`'s `columns` field is a POSITIONAL rename list, so

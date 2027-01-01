@@ -238,8 +238,8 @@ impl RavelTableProvider {
     /// coordinator, whose `DistributedScanExec` exposes each worker stream as
     /// one sorted partition feeding the SAME merge -> dedup pair
     /// (crate::distributed). The provenance columns are retained and dedup is
-    /// deliberately absent, because the winner for a `(series_id, ts)` sample
-    /// is only decidable once every slice's candidates meet at the
+    /// deliberately absent, because the winner for a `(series_id, ts,
+    /// temporality)` sample is only decidable once every slice's candidates meet at the
     /// coordinator's authoritative dedup.
     pub fn worker_fragment(
         &self,

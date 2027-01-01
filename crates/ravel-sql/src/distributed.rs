@@ -18,8 +18,8 @@
 //! distributed result is byte-identical to local execution.
 //!
 //! Dedup is authoritative at the coordinator, not the worker: the same
-//! `(series_id, ts)` sample can be written through segments in different ingest
-//! shards, so its greatest-wins winner is only decidable once every slice's
+//! `(series_id, ts, temporality)` sample can be written through segments in
+//! different ingest shards, so its winner is only decidable once every slice's
 //! candidates meet. That is why workers return the provenance columns and do
 //! not deduplicate: the coordinator's `RsegDedupExec` is the one dedup, sitting
 //! as an idempotent belt above the merge.

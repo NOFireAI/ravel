@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f1368149e7b0193e7e6d72f206d7e9c7d0b317e6adc1231d8c1a57e784019a2d # shrinks to mut objects = [Object { shard: 0, created_unix_ns: 0, writer_epoch: 1, writer_seq: 0, series: [("flip", DeltaScalar, [(100, 0.0)])] }]
