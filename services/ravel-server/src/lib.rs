@@ -6435,8 +6435,8 @@ mod shutdown_drain_tests {
     }
 
     /// An error raised INSIDE the drain (today the query-audit pipeline's own
-    /// drain, the last step in the block) reaches `shutdown`'s return value
-    /// rather than being swallowed with the drain's `()`.
+    /// drain) reaches `shutdown`'s return value rather than being swallowed with
+    /// the drain's `()`.
     #[test]
     fn shutdown_outcome_surfaces_a_drain_error() {
         let err = shutdown_outcome(
