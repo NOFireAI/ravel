@@ -15,10 +15,11 @@
 mod released;
 #[path = "support/stepped_clock.rs"]
 mod stepped_clock;
+#[path = "support/stepped_shutdown.rs"]
+mod stepped_shutdown;
 #[path = "support/maintain_mode_all.rs"]
 mod support;
 
-use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,33 +42,27 @@ use ravel_object_store::{
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, list_all,
 };
 use ravel_proto::sys::v1::WorkerHeartbeat;
-use ravel_server::service::QueryService;
 use ravel_server::{FoldTaskConfig, Mode, Running, ServerConfig};
 use ravel_types::{Signal, TenantId};
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use stepped_clock::{
     HEARTBEAT, HEARTBEAT_NS, PASS_INTERVAL, POLL_PAUSE, SteppedClock, T0_NS, WINDOW_BEATS, cluster,
     pass_current, process_id, registry_current, start, step, stop, wait_held, wait_until,
 };
+use stepped_shutdown::{
+    ABANDONED, CapturedLog, PAST_THE_JOINS, SHUTDOWN_TIMEOUT, begin_stop, elapse, query, settle,
+    stopped_in_time,
+};
 use support::{SHARD_COUNT, WORKERS_PREFIX, sample_value, scrape};
 
 const KEY: [u8; 32] = [7; 32];
 const DRAINED: i64 = i64::MIN;
-/// `--shutdown-timeout` of every server here. Ten times the default, so a
-/// stall of the test process does not use up a deadline, and shorter than a
-/// heartbeat interval, so no tick falls due inside a shutdown.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(250);
-/// A second past the instant the joins of the three tasks are given up: nine
-/// tenths of [`SHUTDOWN_TIMEOUT`].
-const PAST_THE_JOINS: Duration = Duration::from_secs(226);
 /// What bounds the drained stamp: a tenth of [`SHUTDOWN_TIMEOUT`].
 const STAMP_BOUND: Duration = Duration::from_secs(25);
 /// The prefix of the tenant listing every cycle of the three tasks starts with.
 const TENANTS: &str = "t/";
 const MEMO_PREFIX: &str = "sys/maintain/memo/";
-const ABANDONED: &str = "abandoning their joins";
 
 /// Logs each call that reaches the bucket, in order, and panics in the tenant
 /// listing while told to.
@@ -175,45 +170,6 @@ impl ObjectStoreBackend for Recorder {
     }
 }
 
-/// The WARN lines of this thread, which is where a `#[tokio::test]` runtime
-/// runs every task of the servers.
-#[derive(Clone, Default)]
-struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-impl CapturedLog {
-    fn install(&self) -> tracing::subscriber::DefaultGuard {
-        let log = self.clone();
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(move || log.clone())
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .finish(),
-        )
-    }
-
-    fn lines(&self, needle: &str) -> Vec<String> {
-        String::from_utf8_lossy(&self.0.lock().expect("log buffer lock"))
-            .lines()
-            .filter(|line| line.contains(needle))
-            .map(str::to_string)
-            .collect()
-    }
-}
-
-impl io::Write for CapturedLog {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .expect("log buffer lock")
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn config(clock: &SteppedClock, mode: Mode, enabled: bool) -> ServerConfig {
     let keys = enabled.then(|| MaintainRecordKeys::from_file_keys(&[KEY]).expect("one key"));
     let mut config = clock.drive(support::config(mode, &tenant(), enabled, keys));
@@ -231,44 +187,6 @@ async fn bucket() -> (Arc<MemoryStore>, SteppedClock) {
     let clock = SteppedClock::new(&bucket);
     support::publish_segment(&bucket, &tenant()).await;
     (bucket, clock)
-}
-
-/// Move tokio's timers on by `time`, and neither the servers' clock nor the
-/// bucket's.
-async fn elapse(time: Duration) {
-    tokio::time::pause();
-    tokio::time::advance(time).await;
-    tokio::time::resume();
-}
-
-/// Let the tasks that are ready run.
-async fn settle() {
-    for _ in 0..20 {
-        tokio::time::sleep(POLL_PAUSE).await;
-    }
-}
-
-/// Start `running`'s shutdown and return once its drain has started, which is
-/// when its listeners are signalled closed.
-async fn begin_stop(running: Running) -> JoinHandle<anyhow::Result<()>> {
-    let addr = running.http_addr;
-    let stopping = tokio::spawn(running.shutdown());
-    for _ in 0..stepped_clock::MAX_POLLS {
-        if tokio::net::TcpStream::connect(addr).await.is_err() {
-            return stopping;
-        }
-        tokio::time::sleep(POLL_PAUSE).await;
-    }
-    panic!("the listener never closed");
-}
-
-/// The shutdown returned inside `--shutdown-timeout`: one cut off there is an
-/// error.
-async fn stopped_in_time(stopping: JoinHandle<anyhow::Result<()>>) {
-    stopping
-        .await
-        .expect("the shutdown does not panic")
-        .expect("no overrun of --shutdown-timeout");
 }
 
 /// Release the one held call of `op`.
@@ -463,6 +381,8 @@ async fn the_warning_names_every_task_whose_join_was_given_up() {
     registry_current(&clock, &[&a]).await;
 
     let stopping = begin_stop(a).await;
+    // The idle tasks are joined before the deadline, so none of them is named.
+    settle().await;
     elapse(PAST_THE_JOINS).await;
     stopped_in_time(stopping).await;
     let warnings = log.lines(ABANDONED);
@@ -661,7 +581,7 @@ async fn a_process_without_the_maintenance_loop_writes_no_maintain_record() {
         let store = store_with(&bucket, FaultPlan::empty());
         let running = start(config(&clock, mode, false), &store).await;
         if let Some(service) = running.query_service.clone() {
-            assert!(query(service).await);
+            assert!(query(service, &tenant()).await);
         }
         clock.advance(&bucket, HEARTBEAT).await;
         settle().await;
@@ -678,24 +598,6 @@ async fn a_process_without_the_maintenance_loop_writes_no_maintain_record() {
             .expect("list the registry");
         assert_eq!(records.len(), 0, "{mode:?}");
     }
-}
-
-/// One audited query of [`tenant`]. In the required audit mode it returns once
-/// its audit record is durable.
-async fn query(service: QueryService) -> bool {
-    let instant = ravel_query::http::service::InstantRequest {
-        query: "m".to_string(),
-        time_ms: 0,
-        min_tokens: Vec::new(),
-        deadline: Duration::from_secs(3_600),
-        allow_partial: false,
-        now_ns: T0_NS,
-        budgets: None,
-    };
-    service
-        .promql_instant(tenant().hash(), &instant)
-        .await
-        .is_ok()
 }
 
 /// The steps after the joins still run: the metadata sink's last flush and the
@@ -742,9 +644,12 @@ async fn the_metadata_flush_and_the_audit_drain_survive_a_long_cycle_and_a_held_
             let listed = list_all(bucket.as_ref(), &audits).await;
             listed.expect("list the audit commits").len()
         };
-        assert!(query(service.clone()).await, "an idle pipeline flushes");
+        assert!(
+            query(service.clone(), &tenant()).await,
+            "an idle pipeline flushes"
+        );
         assert_eq!(audit_objects().await, 1);
-        let buffered = tokio::spawn(query(service));
+        let buffered = tokio::spawn(async move { query(service, &tenant()).await });
         settle().await;
         assert!(!buffered.is_finished(), "its audit record is buffered");
         a.metadata_sink.as_ref().expect("a sink").observe(

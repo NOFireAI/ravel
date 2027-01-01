@@ -1497,41 +1497,31 @@ fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout / 10
 }
 
-/// How long after the drain started the joins of the scheduled fold,
-/// maintenance and scrub tasks are given up (ADR-5812 decision 2). It leaves
-/// one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows them:
-/// the drained stamp, and beside it the metadata sink's final flush and then
-/// the query-audit drain. Those two also wait for the alert tasks, whose join
-/// has no deadline of its own: an alert tick that runs long can still leave
-/// them nothing.
-fn unit_task_join_budget(shutdown_timeout: Duration) -> Duration {
+/// How long after the drain started the joins of the background tasks are given
+/// up (ADR-5812 decision 2 for the scheduled fold, maintenance and scrub). It
+/// leaves one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows
+/// them: the drained stamp, and beside it the metadata sink's final flush and
+/// then the query-audit drain.
+fn task_join_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout - heartbeat_stop_budget(shutdown_timeout)
 }
 
-/// Stop the three tasks that read the maintain live set to pick units, all at
-/// once, and join each until `deadline`. A join cut off there is abandoned: the
-/// task was signalled, and runs on until its cycle or the process ends. A drain
-/// that reaches this step after `deadline` signals the tasks and abandons the
-/// joins at once, an idle task's too.
-async fn join_unit_tasks(
-    fold: fold::FoldTasks,
-    maintenance: maintain::MaintenanceTasks,
-    scrub: scrub::ScrubTask,
+/// Run `stop`, which signals the task called `name` on its first poll and then
+/// joins it, until `deadline`. Returns `name` when the join is cut off there. It
+/// is then abandoned: the task runs on until its cycle or the process ends. With
+/// `deadline` already past, the task is signalled and its join abandoned at
+/// once, an idle task's too.
+async fn join_until(
     deadline: tokio::time::Instant,
-) {
-    let (fold, maintenance, scrub) = tokio::join!(
-        tokio::time::timeout_at(deadline, fold.shutdown()),
-        tokio::time::timeout_at(deadline, maintenance.shutdown()),
-        tokio::time::timeout_at(deadline, scrub.shutdown()),
-    );
-    let abandoned: Vec<&str> = [
-        ("scheduled fold", fold.is_err()),
-        ("maintenance", maintenance.is_err()),
-        ("scrub", scrub.is_err()),
-    ]
-    .into_iter()
-    .filter_map(|(task, cut_off)| cut_off.then_some(task))
-    .collect();
+    name: &'static str,
+    stop: impl Future<Output = ()>,
+) -> Option<&'static str> {
+    let joined = tokio::time::timeout_at(deadline, stop).await;
+    joined.is_err().then_some(name)
+}
+
+/// Log the tasks whose joins [`join_until`] gave up, when there are any.
+fn warn_abandoned_joins(abandoned: &[&str]) {
     if !abandoned.is_empty() {
         tracing::warn!(
             tasks = abandoned.join(", "),
@@ -1857,10 +1847,14 @@ impl Running {
     /// bound instead. Nothing on the path awaits an object-store operation
     /// without a bound above it.
     ///
-    /// The scheduled fold, maintenance and scrub tasks are joined until one
-    /// shared deadline inside the drain ([`unit_task_join_budget`]), and are
-    /// abandoned with a warning when a cycle outlasts it. A process that ran the
-    /// maintenance loop then stops its heartbeats and overwrites its registry
+    /// The background tasks with a cycle that can wait on the store or the
+    /// network are signalled together and joined until one shared deadline
+    /// inside the drain ([`task_join_budget`]): scheduled fold, maintenance,
+    /// scrub, alert evaluation, JWKS refresh, store probe, both admission
+    /// reconciles and lifecycle refresh. A join that a cycle outlasts is
+    /// abandoned with a warning. As soon as the fold, maintenance and scrub
+    /// joins have ended, and without waiting for the others, a process that ran
+    /// the maintenance loop stops its heartbeats and overwrites its registry
     /// record with a drained stamp ([`write_drained_stamp`]).
     ///
     /// A process with a gateway record does the same with it once the ingest
@@ -2009,7 +2003,7 @@ impl Running {
         // the later ones instead of moving them past `--shutdown-timeout`.
         let drain_started = tokio::time::Instant::now();
         let drain_deadline = drain_started + shutdown_timeout;
-        let unit_task_deadline = drain_started + unit_task_join_budget(shutdown_timeout);
+        let task_join_deadline = drain_started + task_join_budget(shutdown_timeout);
 
         // The drained stamp runs beside the drain and not in it: the steps after
         // the joins do not wait for its PUT, and a stamp cut off is a warning
@@ -2123,30 +2117,72 @@ impl Running {
             // Refused only when no stamp is due.
             let _ = ingest_drained.send(());
 
-            // The drained stamp may be written once the tasks that pick units
-            // are stopped. The other tasks stop beside them, so none is
-            // signalled later for a cycle that takes long to end.
-            tokio::join!(
+            // All signalled in the first poll of this join, so a task whose
+            // cycle takes long to end delays no other one's signal. None depends
+            // on another having stopped first: they run side by side until now.
+            let (unit_tasks, alert, jwks, probe, admission, query_admission, lifecycle) = tokio::join!(
                 async {
-                    join_unit_tasks(
-                        fold_tasks,
-                        maintenance_tasks,
-                        scrub_task,
-                        unit_task_deadline,
-                    )
-                    .await;
-                    // Refused only when no stamp is due.
+                    let abandoned = tokio::join!(
+                        join_until(task_join_deadline, "scheduled fold", fold_tasks.shutdown()),
+                        join_until(
+                            task_join_deadline,
+                            "maintenance",
+                            maintenance_tasks.shutdown()
+                        ),
+                        join_until(task_join_deadline, "scrub", scrub_task.shutdown()),
+                    );
+                    // The drained stamp may be written once the tasks that pick
+                    // units are stopped. Refused only when no stamp is due.
                     let _ = unit_tasks_joined.send(());
+                    abandoned
                 },
-                async {
-                    alert_tasks.shutdown().await;
-                    jwks_refresh_task.shutdown().await;
-                    store_probe_task.shutdown().await;
-                    admission_reconcile_task.shutdown().await;
-                    query_admission_reconcile_task.shutdown().await;
-                },
+                join_until(
+                    task_join_deadline,
+                    "alert evaluation",
+                    alert_tasks.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "JWKS refresh",
+                    jwks_refresh_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "store probe",
+                    store_probe_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "admission reconcile",
+                    admission_reconcile_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "query admission reconcile",
+                    query_admission_reconcile_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "lifecycle refresh",
+                    lifecycle_refresh_task.shutdown()
+                ),
             );
-            lifecycle_refresh_task.shutdown().await;
+            let (fold, maintenance, scrub) = unit_tasks;
+            let abandoned: Vec<&str> = [
+                fold,
+                maintenance,
+                scrub,
+                alert,
+                jwks,
+                probe,
+                admission,
+                query_admission,
+                lifecycle,
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            warn_abandoned_joins(&abandoned);
             // Last among the task shutdowns: its final flush writes whatever the
             // in-progress window observed, so it runs after the ingest surfaces
             // that feed it have been signalled and the shard actors drained. On
@@ -2170,7 +2206,8 @@ impl Running {
             // `AuditPipeline::submit` has a stopped fast path that returns an
             // error rather than panicking, and in the required audit mode the
             // late query fails closed on that error instead of answering
-            // unaudited.
+            // unaudited. The same holds for an alert tick whose join was given
+            // up: in that mode its rule is refused and writes no transition.
             //
             // Doubly bounded: the drain awaits a flush that ends in object-store
             // calls, and an unreachable store would otherwise hold the process
@@ -6123,14 +6160,14 @@ mod shutdown_drain_tests {
     /// sub-budget leaves them time when the flush before it took less than the
     /// difference.
     #[test]
-    fn unit_task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
+    fn task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
         for timeout in [1, 5, 25, 300].map(Duration::from_secs) {
-            let joins = unit_task_join_budget(timeout);
+            let joins = task_join_budget(timeout);
             assert_eq!(joins + heartbeat_stop_budget(timeout), timeout);
             assert!(listener_join_budget(timeout) < joins);
         }
         assert_eq!(
-            unit_task_join_budget(DEFAULT_SHUTDOWN_TIMEOUT),
+            task_join_budget(DEFAULT_SHUTDOWN_TIMEOUT),
             Duration::from_millis(22_500),
             "the figure docs/architecture.md gives"
         );
