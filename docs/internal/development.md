@@ -144,7 +144,9 @@ all of these hold:
 
 With `prose_only` set, CI skips:
 
-- `doc-scripts-suite`: the metricsbench, clickbench-kit and investigations legs.
+- `doc-scripts-suite`: the metricsbench-1, metricsbench-2, clickbench-kit and
+  investigations legs. The first two are parts 1 and 2 of
+  `deploy/metricsbench/tests/run.test.sh`.
 - `compat-tests`.
 - 23 steps of `doc-scripts-rest`: the slower script self-tests, and the
   test-hygiene guard, which reads only Rust sources and seed files. Some of the

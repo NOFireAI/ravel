@@ -340,7 +340,7 @@ jobs:
                   .jobs as $jobs | ($want | split(" ") | all(. as $w | $jobs | any(
                     (.name == $w or (.name | startswith($w + " (")))
                     and .conclusion == "success")))
-                  and (["metricsbench", "clickbench-kit", "investigations"]
+                  and (["metricsbench-1", "metricsbench-2", "clickbench-kit", "investigations"]
                     | all(. as $leg | $jobs | any(
                       .name == "doc-scripts-suite (\($leg))" and .conclusion == "success")))
                   ' "$RUNNER_TEMP/reuse.json" > /dev/null; then
@@ -966,7 +966,8 @@ jobs:
       - name: Python script unit tests
         run: make test-python
 
-  # The three slow suites of the doc-scripts check, one runner each. They
+  # The three slow suites of the doc-scripts check, one runner each but
+  # metricsbench, whose two parts take one each (issue #5536). They
   # stub every tool and read no git history. One cap for all legs: the
   # budget guard pools matrix legs under the job key. Skipped on prose_only;
   # the documents these suites read are in scripts/ci-prose-gate.tsv. A new leg
@@ -985,15 +986,19 @@ jobs:
       # fail-fast would report the other legs as cancelled.
       fail-fast: false
       matrix:
-        suite: [metricsbench, clickbench-kit, investigations]
+        suite: [metricsbench-1, metricsbench-2, clickbench-kit, investigations]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: MetricsBench end-to-end driver cases (issue #940)
-        id: metricsbench
-        if: matrix.suite == 'metricsbench'
-        run: bash deploy/metricsbench/tests/run.test.sh
+      - name: MetricsBench end-to-end driver cases, part 1 (issue #940)
+        id: metricsbench-1
+        if: matrix.suite == 'metricsbench-1'
+        run: bash deploy/metricsbench/tests/run.test.sh 1
+      - name: MetricsBench end-to-end driver cases, part 2 (issue #940)
+        id: metricsbench-2
+        if: matrix.suite == 'metricsbench-2'
+        run: bash deploy/metricsbench/tests/run.test.sh 2
       - name: ClickBench kit cases
         id: clickbench-kit
         if: matrix.suite == 'clickbench-kit'
@@ -1018,7 +1023,7 @@ jobs:
       - name: A suite ran on this leg
         env:
           SUITE: ${{ matrix.suite }}
-          RAN: ${{ steps.metricsbench.outcome }} ${{ steps.clickbench-kit.outcome }} ${{ steps.investigations.outcome }}
+          RAN: ${{ steps.metricsbench-1.outcome }} ${{ steps.metricsbench-2.outcome }} ${{ steps.clickbench-kit.outcome }} ${{ steps.investigations.outcome }}
         run: |
           case " $RAN " in
             *" success "*) ;;

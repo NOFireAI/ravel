@@ -850,8 +850,22 @@
 #
 # Every JSON field is asserted by parsing it with python3 -I, not by grep.
 #
-# Run: bash deploy/metricsbench/tests/run.test.sh
+# Run: bash deploy/metricsbench/tests/run.test.sh [PART]
+#
+# No PART runs every case. PART 1 runs the cases before the seam, PART 2 the
+# cases from the seam on (grep "the seam"); CI runs each on its own runner.
+# Anything else exits 64 and runs nothing. The last line names the part that
+# ran and its counts.
 set -uo pipefail
+
+case "$#:${1-}" in
+  0:) part=all ;;
+  1:1 | 1:2) part="$1" ;;
+  *)
+    echo "usage: run.test.sh [1|2]" >&2
+    exit 64
+    ;;
+esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${HERE}/../run.sh"
@@ -868,6 +882,13 @@ pass() {
 fail() {
   fails=$((fails + 1))
   echo "FAIL: $1"
+}
+# finish: the last line, and the exit code.
+finish() {
+  echo
+  echo "part ${part}: ${passes} passed, ${fails} failed"
+  [ "${fails}" -eq 0 ]
+  exit
 }
 
 DIGEST="42116db1a8b2b0da52b5bc71219678d9b32d42aefb61ba46152ba9f9968d5ca7"
@@ -2342,6 +2363,24 @@ expect_err() {
   if grep -qF -- "$2" "${ERR}"; then pass "$1"; else fail "$1 (no '$2' in stderr: $(cat "${ERR}"))"; fi
 }
 
+# What the Stage 1 cases of both parts use.
+ROUTED_FLAGS="--disable-fold --fold-key-index-leaves"
+run_stage1() {
+  local name="$1" prof="$2"
+  shift 2
+  OUT="${TMP}/${name}/out"
+  run_case "$name" --profile "$prof" --ravel-image "${IMAGE}" --ravel-source-commit "${COMMIT}" \
+    --bin-dir "${BIN}" --out-dir "${OUT}" --anchor-ms "${ANCHOR}" "$@"
+}
+
+CONTROL_IMAGE="stub/ravel-control@sha256:$(printf 'c%.0s' {1..64})"
+# RO_CLOCK puts the run in hour 490001, the watermark hour the stub's catalog
+# inspect prints, so the ingest ends in an hour that snapshot covers.
+RO_CLOCK=$((490001 * 3600 + 600))
+
+# Everything above runs in both parts, so no case goes above this line. The
+# if ends at the seam; its body is not indented.
+if [ "${part}" != 2 ]; then
 # --- a: success --------------------------------------------------------------
 mapfile -t args < <(full_args "${TMP}/a/out")
 run_case a "${args[@]}" --rss-band ravel-server:1:1000000000
@@ -3668,18 +3707,9 @@ CORPUS_IDS="$(python3 -I -c 'import json,sys; print(json.dumps([e["id"] for e in
 # issue #4145): up and unrouted turn the index off, routed passes nothing.
 UP_FLAGS="--fold-key-index-leaves --no-fold-metrics-label-index"
 UNROUTED_FLAGS="--disable-fold ${UP_FLAGS}"
-ROUTED_FLAGS="--disable-fold --fold-key-index-leaves"
 UNROUTED_STATE="folded: watermark_hour=490001; parts=3; label_value leaf parts=0; ravel-server ${UNROUTED_FLAGS}"
 ROUTED_STATE="folded: watermark_hour=490001; parts=3; label_value leaf parts=3; ravel-server ${ROUTED_FLAGS}"
 INSPECT_SOURCE="ravel-cli catalog inspect --tenant metricsbench --signal metrics: the snapshot HEAD's watermark_hour, parts and per-part key_index (field 8) leaf refs, all fields of the HEAD object itself (the command also GETs every part object, whose figures are not used here)"
-run_stage1() {
-  local name="$1" prof="$2"
-  shift 2
-  OUT="${TMP}/${name}/out"
-  run_case "$name" --profile "$prof" --ravel-image "${IMAGE}" --ravel-source-commit "${COMMIT}" \
-    --bin-dir "${BIN}" --out-dir "${OUT}" --anchor-ms "${ANCHOR}" "$@"
-}
-
 MB_STAGE1=1 run_stage1 z cardinality
 expect_rc z 0
 check "z: the Stage 1 steps follow readback-folded in order" 'j("stamps.json")["steps_completed"][j("stamps.json")["steps_completed"].index("readback-folded"):] == ["readback-folded","stage1-fold","stage1-unrouted","stage1-leaves","stage1-restart","stage1-routed","stage1-holders"] and j("stamps.json")["status"] == "passed"'
@@ -3841,69 +3871,6 @@ MB_STAGE1=0 run_stage1 z6 ci
 expect_rc z6 0
 check "z6: MB_STAGE1=0 is off" 'j("stamps.json")["stage1"] == {"enabled": False} and j("stamps.json")["steps_completed"][-1] == "readback-folded"'
 
-# z7: a failed leaf rebuild ends the run before the restart.
-MB_STAGE1=1 STUB_STAGE1_LEAVES_EXIT=1 run_stage1 z7 ci
-expect_rc z7 70
-check "z7: stage1-leaves named, its stamp says which fold failed" 'j("stamps.json")["failed_step"] == "stage1-leaves" and j("stamps.json")["stage1"]["leaves"] == "failed: ravel-cli catalog fold --rebuild-key-index --signal metrics --json exited 1" and j("stamps.json")["stage1"]["restart"] is None'
-if [ "$(grep -cx "docker-env recreate RAVEL_SERVER_EXTRA_FLAGS=${ROUTED_FLAGS}" "${LOG}")" -eq 0 ]; then
-  pass "z7: no recreate with the label index"
-else
-  fail "z7: ravel-server was recreated with the routed flags after the failed rebuild"
-fi
-expect_no_log "z7: no routed pass" "--pass-label folded-routed"
-expect_log "z7: torn down" " down -v"
-
-# z8: ravel-server not ready after each of the three recreates in turn.
-MB_STAGE1=1 STUB_RECREATE_NOT_READY=1 run_stage1 z8a ci
-expect_rc z8a 70
-check "z8a: stage1-fold named, nothing after it ran" 'j("stamps.json")["failed_step"] == "stage1-fold" and "stage1-fold" not in j("stamps.json")["steps_completed"]'
-expect_no_log "z8a: no Stage 1 fold" "--signal metrics --json"
-MB_STAGE1=1 STUB_RECREATE_NOT_READY=2 run_stage1 z8b ci
-expect_rc z8b 70
-check "z8b: stage1-unrouted named" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["steps_completed"][-1] == "stage1-fold"'
-expect_no_log "z8b: no unrouted pass" "--pass-label folded-unrouted"
-MB_STAGE1=1 STUB_RECREATE_NOT_READY=3 run_stage1 z8 ci
-expect_rc z8 70
-check "z8: stage1-restart named" 'j("stamps.json")["failed_step"] == "stage1-restart" and "stage1-routed" not in j("stamps.json")["steps_completed"]'
-expect_no_log "z8: no routed pass" "--pass-label folded-routed"
-
-# z9: after a failed ingest verification the Stage 1 steps are skipped and say why.
-MB_STAGE1=1 STUB_INGEST_READBACK_FAIL=mimir run_stage1 z9 ci
-expect_rc z9 70
-check "z9: every Stage 1 stamp says skipped and why" 'all(j("stamps.json")["stage1"][k].startswith("skipped: the ingest verification failed") for k in ("fold","unrouted","unrouted_cold","unrouted_cold_records","leaves","restart","routed","routed_cold","routed_cold_records","compare","holders"))'
-expect_no_log "z9: no Stage 1 fold" "--signal metrics --json"
-
-# z10: a failed download is stage1-holders' failure, and leaves nothing behind.
-MB_STAGE1=1 STUB_SYNC_EXIT=1 run_stage1 z10 ci
-expect_rc z10 70
-check "z10: stage1-holders named, the sync named in its stamp" 'j("stamps.json")["failed_step"] == "stage1-holders" and j("stamps.json")["stage1"]["holders"] == "failed: aws s3 sync of s3://ravel-metricsbench/t/ exited 1"'
-expect_no_file z10 stage1-objects
-expect_no_log "z10: no count without the objects" "metricsbench_holders --corpus"
-
-# z11: on the real-S3 lane the download reads PREFIX-ravel with no endpoint override.
-MB_STAGE1=1 run_stage1 z11 ci --real-s3-bucket-prefix mb-run1 --real-s3-region us-east-1
-expect_rc z11 0
-expect_log "z11: the real-S3 download reads PREFIX-ravel" "--entrypoint aws createbuckets s3 sync s3://mb-run1-ravel/t/ /stage1-objects/t/"
-check "z11: the bucket is stamped" 'j("stamps.json")["stage1"]["holders"]["bucket"] == "mb-run1-ravel"'
-
-# z12: a label_value leaf already in the snapshot refuses the unrouted pass.
-MB_STAGE1=1 STUB_INSPECT_LEAF_PARTS=1 run_stage1 z12 ci
-expect_rc z12 70
-check "z12: stage1-unrouted named, the refusal stamped with the inspected state" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: 1 snapshot parts carry a label_value leaf before the unrouted pass" and j("stamps.json")["stage1"]["unrouted_catalog"]["label_value_leaf_parts"] == 1'
-expect_no_log "z12: no unrouted pass" "--pass-label folded-unrouted"
-
-# z13: fewer label_value leaf parts than stage1-leaves rebuilt refuses the routed pass.
-MB_STAGE1=1 STUB_INSPECT_REBUILT_LEAF_PARTS=2 run_stage1 z13 ci
-expect_rc z13 70
-check "z13: stage1-routed named, the refusal names both counts" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: 2 snapshot parts carry a label_value leaf, stage1-leaves rebuilt 3"'
-expect_no_log "z13: no routed pass" "--pass-label folded-routed"
-
-# z14: an inspect whose part blocks disagree with its parts line is unreadable.
-MB_STAGE1=1 STUB_INSPECT_PARTS_LINE=4 run_stage1 z14 ci
-expect_rc z14 70
-check "z14: stage1-unrouted named, the stamp says what did not add up" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted_catalog"] == "failed: stage1-unrouted.inspect.txt lists 3 parts, its parts line says 4"'
-expect_no_log "z14: no unrouted pass" "--pass-label folded-unrouted"
-
 # z15: a routed record that failed is counted, not fatal; the band check catches it.
 MB_STAGE1=1 STUB_ROUTED_FAILED_ENTRY=mb_selective_job_rate_sum run_stage1 z15 ci
 expect_rc z15 0
@@ -3943,63 +3910,6 @@ check "z21: incorrect in both passes is no status difference and no unexpected s
 MB_STAGE1=1 STUB_ROUTED_STATUS_ENTRY=mb_single_counter_rate run_stage1 z22 ci
 expect_rc z22 0
 check "z22: the entry named with both status sets" 'j("stage1-compare.json")["statements_status_differing"] == [{"entry": "mb_single_counter_rate", "unrouted": ["ok"], "routed": ["incorrect"]}] and j("stamps.json")["stage1"]["compare"]["statements_status_differing"] == ["mb_single_counter_rate"] and j("stage1-compare.json")["passes"]["routed"]["records_status_unexpected"] == 0'
-
-# z23: a statement with a selector lacking a qualifying matcher is listed as not route-bound.
-MB_STAGE1=1 STUB_HOLDERS_UNBOUND=mb_selective_error_ratio run_stage1 z23 ci
-expect_rc z23 0
-check "z23: the statement listed with its reason" 'j("stamps.json")["stage1"]["holders"]["route_unbound_count"] == 1 and j("stamps.json")["stage1"]["holders"]["route_unbound"] == [{"id": "mb_selective_error_ratio", "reason": "stub: no qualifying matcher"}] and [s["route_bound"] for s in j("stamps.json")["stage1"]["holders"]["statements"] if s["id"] == "mb_selective_error_ratio"] == [False]'
-
-# z24: a parts_rebuilt that is not a whole number refuses the routed pass.
-MB_STAGE1=1 STUB_STAGE1_PARTS_REBUILT=null run_stage1 z24 ci
-expect_rc z24 70
-check "z24: stage1-routed named, the refusal names the figure" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.leaves.parts_rebuilt is '"'"'None'"'"', not a whole number"'
-expect_no_log "z24: no routed pass" "--pass-label folded-routed"
-
-# z28: an inspect stamp that was not written, or whose label_value leaf part
-# count cannot be read back as a whole number, refuses the pass it gates.
-MB_STAGE1=1 STUB_PY_OP=set STUB_PY_KEY=stage1.unrouted_catalog run_stage1 z28a ci
-expect_rc z28a 70
-check "z28a: stage1-unrouted named, the refusal names the unwritten stamp" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog could not be stamped (py set exited 1)"'
-expect_no_log "z28a: no unrouted pass" "--pass-label folded-unrouted"
-MB_STAGE1=1 STUB_PY_OP=set STUB_PY_KEY=stage1.routed_catalog run_stage1 z28b ci
-expect_rc z28b 70
-check "z28b: stage1-routed named, the refusal names the unwritten stamp" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog could not be stamped (py set exited 1)"'
-expect_no_log "z28b: no routed pass" "--pass-label folded-routed"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.label_value_leaf_parts run_stage1 z28c ci
-expect_rc z28c 70
-check "z28c: stage1-unrouted named, the refusal names the unread figure" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.label_value_leaf_parts could not be read (py get exited 1)"'
-expect_no_log "z28c: no unrouted pass" "--pass-label folded-unrouted"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.label_value_leaf_parts run_stage1 z28d ci
-expect_rc z28d 70
-check "z28d: stage1-routed named, the refusal names the unread figure" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.label_value_leaf_parts could not be read (py get exited 1)"'
-expect_no_log "z28d: no routed pass" "--pass-label folded-routed"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.label_value_leaf_parts STUB_PY_PRINT=None run_stage1 z28e ci
-expect_rc z28e 70
-check "z28e: stage1-unrouted named, the refusal names the figure that is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.label_value_leaf_parts is '"'"'None'"'"', not a whole number"'
-expect_no_log "z28e: no unrouted pass" "--pass-label folded-unrouted"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.label_value_leaf_parts STUB_PY_PRINT=None run_stage1 z28f ci
-expect_rc z28f 70
-check "z28f: stage1-routed named, the refusal names the figure that is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.label_value_leaf_parts is '"'"'None'"'"', not a whole number"'
-expect_no_log "z28f: no routed pass" "--pass-label folded-routed"
-
-# z29: a watermark or parts figure the fold state names that cannot be read
-# back as a whole number refuses the pass, as the leaf part count does.
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.watermark_hour run_stage1 z29a ci
-expect_rc z29a 70
-check "z29a: stage1-unrouted named, the refusal names the unread watermark" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.watermark_hour could not be read (py get exited 1)"'
-expect_no_log "z29a: no unrouted pass" "--pass-label folded-unrouted"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.parts run_stage1 z29b ci
-expect_rc z29b 70
-check "z29b: stage1-routed named, the refusal names the unread parts count" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.parts could not be read (py get exited 1)"'
-expect_no_log "z29b: no routed pass" "--pass-label folded-routed"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.watermark_hour STUB_PY_PRINT=None run_stage1 z29c ci
-expect_rc z29c 70
-check "z29c: stage1-routed named, the watermark is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.watermark_hour is '"'"'None'"'"', not a whole number"'
-expect_no_log "z29c: no routed pass" "--pass-label folded-routed"
-MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.parts STUB_PY_PRINT=None run_stage1 z29d ci
-expect_rc z29d 70
-check "z29d: stage1-unrouted named, the parts count is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.parts is '"'"'None'"'"', not a whole number"'
-expect_no_log "z29d: no unrouted pass" "--pass-label folded-unrouted"
 
 # z25: a routed segmentsPrunedByLabelIndex that is not expected_routed_prunes is a mismatch.
 MB_STAGE1=1 STUB_HOLDERS_PRUNES_OFF=mb_selective_job_rate_sum run_stage1 z25 ci
@@ -4079,7 +3989,6 @@ check "z30: the over-bound record's figures, its __name__ pass pruned nothing al
 check "z30: the statement over its bound, the part beyond the ceiling and the unreadable record are counted" '{k: j("stage1-compare.json")[k] for k in ("routed_records_with_values", "routed_records_values_unreadable_count", "routed_records_values_unreadable", "statements_leaf_gets_over_bound_count", "statements_leaf_gets_over_bound", "parts_beyond_ceiling_total")} == {"routed_records_with_values": len('"${CORPUS_IDS}"') - 1, "routed_records_values_unreadable_count": 1, "routed_records_values_unreadable": [{"entry": "mb_single_counter_rate", "rep": 1}], "statements_leaf_gets_over_bound_count": 1, "statements_leaf_gets_over_bound": ["mb_selective_job_rate_sum"], "parts_beyond_ceiling_total": 1} and j("stamps.json")["stage1"]["compare"]["routed_records_values_unreadable"] == ["mb_single_counter_rate"]'
 
 # --- za: the Stage 1 arms (issue #3969) -----------------------------------------------
-CONTROL_IMAGE="stub/ravel-control@sha256:$(printf 'c%.0s' {1..64})"
 CONTROL_COMMIT="$(printf 'd%.0s' {1..40})"
 # za: every arm on: each arm's steps after stage1-holders, in order. The
 # erasure reference pass (the corpus without the subject's series, routed)
@@ -4291,9 +4200,6 @@ expect_err "hl2-control: the control arm is refused on history" "MB_STAGE1=1 wit
 
 # ro1: the Ravel-only shape on history: Ravel alone, its steps in order, the
 # listing read back on the L0 catalog and again on the L1 one, no query step.
-# RO_CLOCK puts the run in hour 490001, the watermark hour the stub's catalog
-# inspect prints, so the ingest ends in an hour that snapshot covers.
-RO_CLOCK=$((490001 * 3600 + 600))
 STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro1 history --ravel-only
 expect_rc ro1 0
 check "ro1: the Ravel-only steps in order" 'j("stamps.json")["steps_completed"] == ["fetch-s3s-fs","stage1-flags","up","qualify","image","ready","ingest","stage1-l0-fold","stage1-l0","objects-l0","readback-l0","stage1-l1-compact","stage1-l1-fold","stage1-l1","objects-l1","readback-l1"] and j("stamps.json")["status"] == "passed"'
@@ -4413,82 +4319,6 @@ expect_err "mp1-zero: zero is a usage error" "MB_L1_MAX_PART_BYTES takes a posit
 MB_STAGE1=1 MB_L1_MAX_PART_BYTES=134217728 run_stage1 mp1-noarm ci
 expect_rc mp1-noarm 64
 expect_err "mp1-noarm: without the l1 arm it is a usage error" "MB_L1_MAX_PART_BYTES sets the l1 arm's compaction and needs MB_STAGE1=1 with l1 in MB_STAGE1_ARMS"
-
-# ro2: the Ravel-only shape on another profile, or with a flag for a step it
-# does not run, is refused before anything starts; without the l1 arm it is
-# a usage error.
-for prof in cardinality churn; do
-  MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 "ro2-${prof}" "$prof" --ravel-only
-  expect_rc "ro2-${prof}" 65
-  expect_err "ro2-${prof}: the refusal names the profile and the two it allows" "--ravel-only with --profile ${prof}: the Ravel-only diagnostic runs on history (the #3941 series-listing measurement) and ci (its rehearsal) only"
-  expect_no_log "ro2-${prof}: nothing brought up" "ravel.yml up -d"
-done
-MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-passes history --ravel-only --passes 3
-expect_rc ro2-passes 65
-expect_err "ro2-passes: --passes needs the query step" "--ravel-only with --passes or --reps: "
-MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-band history --ravel-only --rss-band ravel-server:1:2
-expect_rc ro2-band 65
-expect_err "ro2-band: --rss-band needs the memory step" "--ravel-only with --rss-band: "
-MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-floor history --ravel-only --folded-catalog-get-floor 64
-expect_rc ro2-floor 65
-expect_err "ro2-floor: a folded-catalog flag is refused even at its default" "--ravel-only with --folded-catalog-get-floor: "
-# The real-S3 lane is not one of them (issue #4481): ro7 below runs it.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-s3 history --ravel-only --real-s3-bucket-prefix mb --real-s3-region us-east-1
-expect_rc ro2-s3 0
-if grep -qF -- "--ravel-only with --real-s3" "${ERR}"; then fail "ro2-s3: the real-S3 lane is still refused"; else pass "ro2-s3: the real-S3 lane is not refused"; fi
-MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-diag history --ravel-only --diagnostic-prometheus-max-samples 1000
-expect_rc ro2-diag 65
-expect_err "ro2-diag: the falsification run is refused" "--ravel-only with --diagnostic-prometheus-max-samples: "
-MB_STAGE1=1 MB_STAGE1_ARMS=l1 MB_CONTROL_IMAGE="${CONTROL_IMAGE}" MB_CONTROL_SOURCE_COMMIT="${COMMIT}" run_stage1 ro2-control history --ravel-only
-expect_rc ro2-control 65
-expect_err "ro2-control: the control arm is refused" "--ravel-only with MB_CONTROL_IMAGE: "
-run_stage1 ro2-nostage1 history --ravel-only
-expect_rc ro2-nostage1 64
-expect_err "ro2-nostage1: --ravel-only names what it needs" "--ravel-only runs the Stage 1 l1 arm alone and needs MB_STAGE1=1 MB_STAGE1_ARMS=l1"
-
-# ro3: a read-back that produced no listing time on the L1 catalog is a miss.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_READBACK_ONLY_SEQ="0 noms" run_stage1 ro3 history --ravel-only
-expect_rc ro3 70
-expect_err "ro3: the miss names the step and the figure" "step readback-l1 failed: miss: the read-back on the l1 catalog produced no ['series_query_ms']"
-check "ro3: the l1 listing stamp is null, the run failed at readback-l1" 'j("stamps.json")["ravel_only"]["l1"]["series_query_ms"] is None and j("stamps.json")["ravel_only"]["l0"]["series_query_ms"] == 12 and j("stamps.json")["failed_step"] == "readback-l1" and j("stamps.json")["status"] == "failed"'
-# ro3b: a scrape without the GET byte counter is a miss on the first read-back.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_NO_GET_BYTES=1 run_stage1 ro3b history --ravel-only
-expect_rc ro3b 70
-expect_err "ro3b: the miss names both byte figures" "step readback-l0 failed: miss: the read-back on the l0 catalog produced no ['store_get_bytes.before', 'store_get_bytes.after']"
-expect_no_log "ro3b: no compaction after the miss" "compact-tenant"
-
-# ro4: a 422 on the ingest read-back and on the L1 listing is stamped refused
-# (budget) with the time the error names, and the run passes.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_INGEST_READBACK_422=ravel STUB_READBACK_ONLY_SEQ="0 422" run_stage1 ro4 history --ravel-only
-expect_rc ro4 0
-check "ro4: refused (budget) at ingest and on L1, matched on L0" 'j("stamps.json")["ravel_only"]["ingest_readback"]["verdict"] == "refused (budget)" and j("stamps.json")["ravel_only"]["ingest_readback"]["series_query_ms"] == 4321 and j("stamps.json")["ravel_only"]["l0"]["verdict"] == "matched" and j("stamps.json")["ravel_only"]["l1"]["verdict"] == "refused (budget)" and j("stamps.json")["ravel_only"]["l1"]["series_query_ms"] == 4321 and j("stamps.json")["status"] == "passed"'
-# ro4b: a 504 query deadline on the ingest read-back is stamped deadline with
-# its elapsed ms and the run goes on through readback-l0.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_INGEST_READBACK_504=ravel STUB_READBACK_ONLY_SEQ="0" run_stage1 ro4b history --ravel-only
-expect_rc ro4b 0
-check "ro4b: deadline at ingest with its listing time and error, the run reached readback-l0 and passed" 'j("stamps.json")["ravel_only"]["ingest_readback"]["verdict"] == "deadline" and j("stamps.json")["ravel_only"]["ingest_readback"]["series_query_ms"] == 120013 and j("stamps.json")["ravel_only"]["ingest_readback"]["error"] == "query series failed after 120013 ms: GET /api/v1/series answered 504 Gateway Timeout: query exceeded its deadline of 120s" and "readback-l0" in j("stamps.json")["steps_completed"] and j("stamps.json")["ravel_only"]["l0"]["verdict"] == "matched" and j("stamps.json")["status"] == "passed"'
-expect_err "ro4b: the deadline is said with its listing time" "ingest: the Ravel read-back's series listing reached the server's query deadline after 120013 ms"
-# ro4c: a 504 on the ingest read-back without the deadline message fails the
-# ingest step.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_INGEST_READBACK_504OTHER=ravel STUB_READBACK_ONLY_SEQ="0" run_stage1 ro4c history --ravel-only
-expect_rc ro4c 70
-check "ro4c: a 504 without the deadline message fails ingest" 'j("stamps.json")["ravel_only"]["ingest_readback"].startswith("failed: metricsbench_ingest exited 1: query series failed after 60004 ms") and j("stamps.json")["failed_step"] == "ingest" and j("stamps.json")["status"] == "failed"'
-# ro5: a read-back that does not match fails its step.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_READBACK_ONLY_SEQ="mismatch" run_stage1 ro5 ci --ravel-only
-expect_rc ro5 70
-expect_err "ro5: the mismatch names the step and the verdict" "step readback-l0 failed: metricsbench_ingest --readback-only exited 1, verdict mismatch: series_count 999, want 1000"
-check "ro5: the mismatch is stamped with its listing time" 'j("stamps.json")["ravel_only"]["l0"]["verdict"] == "mismatch" and j("stamps.json")["ravel_only"]["l0"]["series_query_ms"] == 14'
-# ro5b: a read-back error that is not a 422 fails its step.
-STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_READBACK_ONLY_SEQ="1" run_stage1 ro5b ci --ravel-only
-expect_rc ro5b 70
-check "ro5b: a read-back error other than a 422 is stamped error and fails readback-l0" 'j("stamps.json")["ravel_only"]["l0"]["verdict"] == "error" and j("stamps.json")["failed_step"] == "readback-l0"'
-# ro6: an ingest that ends in hour 490002, past the folded L0 snapshot's
-# watermark 490001, refuses readback-l0 with the stamp naming the hour.
-STUB_CLOCK=$((490002 * 3600 + 600)) MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro6 history --ravel-only
-expect_rc ro6 70
-expect_err "ro6: the refusal names the step, the watermark and the uncovered hour" "step stage1-l0 failed: refused: readback-l0 would read a catalog that does not cover the ingest: watermark_hour 490001 is before hour 490002, in which the ingest step ended, so ingest hours 490002..=490002 are not in the snapshot"
-check "ro6: the L0 catalog is stamped as not covering the ingest, the read-back refused" 'j("stamps.json")["failed_step"] == "stage1-l0" and j("stamps.json")["ravel_only"]["l0"]["catalog"]["covers_ingest"] is False and j("stamps.json")["ravel_only"]["l0"]["catalog"]["watermark_hour"] == 490001 and j("stamps.json")["ravel_only"]["l0"]["catalog"]["ingest_end_hour"] == 490002 and j("stamps.json")["ravel_only"]["l0"]["readback"].startswith("refused: the l0 catalog does not cover the ingest: watermark_hour 490001 ") and j("stamps.json")["ravel_only"]["l0"]["series_query_ms"] is None'
-expect_no_log "ro6: no read-back on the uncovered catalog" "--readback-only"
 
 # ro8: a series listing that answered 504 with the server's query deadline
 # message on the L0 catalog is stamped deadline with the elapsed time the
@@ -4852,88 +4682,6 @@ LOG="${TMP}/ro7/calls.log"
 expect_no_log "re-d: ro7's compose up carries no --no-deps on the first up" "docker-compose-up -d --no-deps ravel-server"
 expect_no_log "re-d: ro7 never runs ravel-qualify on its own" "docker-qualify "
 check "re-d: ro7's stamps carry no resume, its differences no run or image" '"resume" not in j("stamps.json")["ravel_only"] and not {"run", "image"} & set(j("stamps.json")["ravel_only"]["differences"]) and j("stamps.json")["anchor_source"] != "" and not j("stamps.json")["anchor_source"].startswith("resumed")'
-
-# zg: a routed HEAD that does not read back as saved refuses the leaf-on fold.
-MB_STAGE1=1 MB_STAGE1_ARMS=extra-hour STUB_HEAD_RESTORE_BROKEN=1 run_stage1 zg ci
-expect_rc zg 70
-expect_err "zg: the refusal names the step, the HEAD and both digests" "step stage1-extra-hour-fold-on failed: the restored head-routed HEAD reads back as sha256 "
-check "zg: the extra hour is stamped refused, neither fold ran" 'j("stamps.json")["stage1"]["extra_hour"].startswith("refused: the restored head-routed HEAD ") and not any(s.startswith("stage1-extra-hour-fold") for s in j("stamps.json")["steps_completed"])'
-expect_no_log "zg: no extra-hour fold ran" "--writers-stopped --key-index-leaves"
-
-# zg2: a leaf-off fold that reports a switch-off over leaves did not start
-# from a leafless lineage and is refused.
-MB_STAGE1=1 MB_STAGE1_ARMS=extra-hour STUB_SWITCH_OFF_OVER_LEAVES=1 run_stage1 zg2 ci
-expect_rc zg2 70
-expect_err "zg2: the refusal names the step and the flag" "step stage1-extra-hour failed: the leaf-off fold reports key_index_switch_off_over_leaves True, want false"
-check "zg2: the extra hour is stamped refused after both folds" 'j("stamps.json")["stage1"]["extra_hour"] == "refused: the leaf-off fold reports key_index_switch_off_over_leaves True, so it did not start from a leafless lineage" and j("stamps.json")["steps_completed"][-2:] == ["stage1-extra-hour-fold-on", "stage1-extra-hour-fold-off"]'
-
-# zh: an erasure still pending after every status poll ends the run at the rewrite.
-MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_ERASE_PENDING=1 METRICSBENCH_ERASURE_TRIES=2 run_stage1 zh ci
-expect_rc zh 70
-expect_err "zh: the failure names the step and the tries" "step stage1-erasure-rewrite failed: erasure "
-expect_err "zh: the tries are counted" " not COMPLETED after 2 tries 15s apart"
-check "zh: the steps stop before the rewrite" 'j("stamps.json")["steps_completed"][-1] == "stage1-erasure-pending"'
-if key_mount="$(grep '^docker compose .* --mode maintain ' "${LOG}" | grep -oE -- '-v [^ ]+:/maintain.key:ro' | sed -e 's/^-v //' -e 's/:\/maintain.key:ro$//')" &&
-  [ -n "${key_mount}" ] && [ "${key_mount#"${OUT}"}" = "${key_mount}" ] && [ ! -e "${key_mount}" ]; then
-  pass "zh: the maintain record key lives outside the out dir and is gone on the failure path too"
-else
-  fail "zh: the maintain record key mount '${key_mount:-}' is under ${OUT} or still exists"
-fi
-
-# zm: a maintain container already exited 60 s after it started ends the run
-# there, its log captured, before the seal wait and the first poll.
-MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_ERASE_PENDING=1 STUB_MAINTAIN_EXITED=1 METRICSBENCH_ERASURE_TRIES=3 run_stage1 zm ci
-expect_rc zm 70
-expect_err "zm: the failure names the step, the container state and the 60 s check" "step stage1-erasure-rewrite failed: the maintain container metricsbench-stage1-maintain is exited 60 s after it started and erasure "
-check "zm: the rewrite is stamped failed and the steps stop before it" 'j("stamps.json")["stage1"]["erasure_rewrite"] == "failed: the maintain container is exited 60 s after it started, before erase status said COMPLETED" and j("stamps.json")["steps_completed"][-1] == "stage1-erasure-pending"'
-if [ "$(grep -c ' erase status ' "${LOG}")" -eq 0 ] && [ "$(sed -n '/ --mode maintain /,$p' "${LOG}" | grep -c '^stubsleep ')" -eq 1 ] &&
-  [ "$(sed -n '/ --mode maintain /,$p' "${LOG}" | grep -m1 '^stubsleep ')" = 'stubsleep 60' ] &&
-  grep -qxF 'stub maintain log for metricsbench-stage1-maintain' "${OUT}/stage1-erasure-maintain.log"; then
-  pass "zm: after the maintain container starts, one 60 s sleep, no seal sleep, no erase status, and the container's log in stage1-erasure-maintain.log"
-else
-  fail "zm: $(grep -c ' erase status ' "${LOG}") erase status calls, sleeps after the maintain start: $(sed -n '/ --mode maintain /,$p' "${LOG}" | grep '^stubsleep ' | tr '\n' ' '), or no captured log"
-fi
-if key_mount="$(grep '^docker compose .* --mode maintain ' "${LOG}" | grep -oE -- '-v [^ ]+:/maintain.key:ro' | sed -e 's/^-v //' -e 's/:\/maintain.key:ro$//')" &&
-  [ -n "${key_mount}" ] && [ ! -e "${key_mount}" ]; then
-  pass "zm: the maintain record key is gone on the dead-container path"
-else
-  fail "zm: the maintain record key '${key_mount:-}' still exists"
-fi
-
-# zi: an erasure submitted mid-hour (the stubbed clock reads 1764001800,
-# half past hour 490000) whose pending pass ends past the hour boundary
-# (1764004000, in hour 490001): the deadline is still the submit's hour's
-# end plus max_flush_lifetime plus the clock-skew allowance, and the sleep
-# runs from the clock after the pending pass.
-MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_CLOCK_AT_SUBMIT=1764001800 STUB_CLOCK_AFTER_PENDING=1764004000 run_stage1 zi ci
-expect_rc zi 0
-check "zi: the seal wait is stamped: deadline 490001 * 3600 + 3600 + 300 from the submit, 3500 s slept from the later clock" '{k: v for k, v in j("stamps.json")["stage1"]["erasure_seal_wait"].items() if k != "basis"} == {"submitted_unix_s": 1764001800, "deadline_unix_s": 1764007500, "sleep_s": 3500, "waited_s": 0} and j("stamps.json")["stage1"]["erasure_maintain"]["started_unix_s"] == 1764004000'
-if python3 -I - "${LOG}" <<'PY'; then
-import sys
-lines = open(sys.argv[1]).read().splitlines()
-def first(pred):
-    return next((i for i, l in enumerate(lines) if pred(l)), -1)
-pending = first(lambda l: "--pass-label folded-erasure-pending" in l)
-sleep = first(lambda l: l == "stubsleep 3500")
-maintain = first(lambda l: " --mode maintain " in l)
-status_ = first(lambda l: " erase status " in l)
-ok = 0 <= pending < maintain < sleep < status_
-if not ok:
-    print(dict(pending=pending, maintain=maintain, sleep=sleep, status=status_))
-sys.exit(0 if ok else 1)
-PY
-  pass "zi: the pending pass, then the maintain container, then the 3500 s sleep and the first erase status"
-else
-  fail "zi: the seal wait is not between the pending pass and the first poll"
-fi
-
-# zi2: an erasure submitted 100 s before an hour ends (1764003500): the next
-# hour starts within the 300 s clock-skew allowance of the acknowledgement
-# and is in scope too (bucket_in_scope_at_ack), so the deadline is that
-# hour's end plus 3900 s.
-MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_CLOCK_AT_SUBMIT=1764003500 run_stage1 zi2 ci
-expect_rc zi2 0
-check "zi2: deadline 490002 * 3600 + 3900, not the submit hour's" '{k: v for k, v in j("stamps.json")["stage1"]["erasure_seal_wait"].items() if k != "basis"} == {"submitted_unix_s": 1764003500, "deadline_unix_s": 1764011100, "sleep_s": 7600, "waited_s": 0}'
 
 # zj: an erasure whose fold leaves every object and part as it was erased no
 # hour.
@@ -6389,6 +6137,290 @@ expect_err "zf2: the empty pass said with where the capture is" "stage1 unrouted
 check "zf2: ravel-server.inspect.json beside the empty pass's query.log" 'j("stage1-unrouted/ravel-server.inspect.json")[0]["Name"] == "/metricsbench-ravel-server-1"'
 expect_file zf2 stage1-unrouted/ravel-server.log
 expect_no_file zf2 stage1-routed/ravel-server.inspect.json
+
+fi
+# --- the seam: part 1 ends here, part 2 starts ---------------------------------
+# A case below may not read what a case above made: part 2 runs without it.
+if [ "${part}" = 1 ]; then finish; fi
+
+# --- z, ro, zg: Stage 1 cases that no other case reads -------------------------
+# z7: a failed leaf rebuild ends the run before the restart.
+MB_STAGE1=1 STUB_STAGE1_LEAVES_EXIT=1 run_stage1 z7 ci
+expect_rc z7 70
+check "z7: stage1-leaves named, its stamp says which fold failed" 'j("stamps.json")["failed_step"] == "stage1-leaves" and j("stamps.json")["stage1"]["leaves"] == "failed: ravel-cli catalog fold --rebuild-key-index --signal metrics --json exited 1" and j("stamps.json")["stage1"]["restart"] is None'
+if [ "$(grep -cx "docker-env recreate RAVEL_SERVER_EXTRA_FLAGS=${ROUTED_FLAGS}" "${LOG}")" -eq 0 ]; then
+  pass "z7: no recreate with the label index"
+else
+  fail "z7: ravel-server was recreated with the routed flags after the failed rebuild"
+fi
+expect_no_log "z7: no routed pass" "--pass-label folded-routed"
+expect_log "z7: torn down" " down -v"
+
+# z8: ravel-server not ready after each of the three recreates in turn.
+MB_STAGE1=1 STUB_RECREATE_NOT_READY=1 run_stage1 z8a ci
+expect_rc z8a 70
+check "z8a: stage1-fold named, nothing after it ran" 'j("stamps.json")["failed_step"] == "stage1-fold" and "stage1-fold" not in j("stamps.json")["steps_completed"]'
+expect_no_log "z8a: no Stage 1 fold" "--signal metrics --json"
+MB_STAGE1=1 STUB_RECREATE_NOT_READY=2 run_stage1 z8b ci
+expect_rc z8b 70
+check "z8b: stage1-unrouted named" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["steps_completed"][-1] == "stage1-fold"'
+expect_no_log "z8b: no unrouted pass" "--pass-label folded-unrouted"
+MB_STAGE1=1 STUB_RECREATE_NOT_READY=3 run_stage1 z8 ci
+expect_rc z8 70
+check "z8: stage1-restart named" 'j("stamps.json")["failed_step"] == "stage1-restart" and "stage1-routed" not in j("stamps.json")["steps_completed"]'
+expect_no_log "z8: no routed pass" "--pass-label folded-routed"
+
+# z9: after a failed ingest verification the Stage 1 steps are skipped and say why.
+MB_STAGE1=1 STUB_INGEST_READBACK_FAIL=mimir run_stage1 z9 ci
+expect_rc z9 70
+check "z9: every Stage 1 stamp says skipped and why" 'all(j("stamps.json")["stage1"][k].startswith("skipped: the ingest verification failed") for k in ("fold","unrouted","unrouted_cold","unrouted_cold_records","leaves","restart","routed","routed_cold","routed_cold_records","compare","holders"))'
+expect_no_log "z9: no Stage 1 fold" "--signal metrics --json"
+
+# z10: a failed download is stage1-holders' failure, and leaves nothing behind.
+MB_STAGE1=1 STUB_SYNC_EXIT=1 run_stage1 z10 ci
+expect_rc z10 70
+check "z10: stage1-holders named, the sync named in its stamp" 'j("stamps.json")["failed_step"] == "stage1-holders" and j("stamps.json")["stage1"]["holders"] == "failed: aws s3 sync of s3://ravel-metricsbench/t/ exited 1"'
+expect_no_file z10 stage1-objects
+expect_no_log "z10: no count without the objects" "metricsbench_holders --corpus"
+
+# z11: on the real-S3 lane the download reads PREFIX-ravel with no endpoint override.
+MB_STAGE1=1 run_stage1 z11 ci --real-s3-bucket-prefix mb-run1 --real-s3-region us-east-1
+expect_rc z11 0
+expect_log "z11: the real-S3 download reads PREFIX-ravel" "--entrypoint aws createbuckets s3 sync s3://mb-run1-ravel/t/ /stage1-objects/t/"
+check "z11: the bucket is stamped" 'j("stamps.json")["stage1"]["holders"]["bucket"] == "mb-run1-ravel"'
+
+# z12: a label_value leaf already in the snapshot refuses the unrouted pass.
+MB_STAGE1=1 STUB_INSPECT_LEAF_PARTS=1 run_stage1 z12 ci
+expect_rc z12 70
+check "z12: stage1-unrouted named, the refusal stamped with the inspected state" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: 1 snapshot parts carry a label_value leaf before the unrouted pass" and j("stamps.json")["stage1"]["unrouted_catalog"]["label_value_leaf_parts"] == 1'
+expect_no_log "z12: no unrouted pass" "--pass-label folded-unrouted"
+
+# z13: fewer label_value leaf parts than stage1-leaves rebuilt refuses the routed pass.
+MB_STAGE1=1 STUB_INSPECT_REBUILT_LEAF_PARTS=2 run_stage1 z13 ci
+expect_rc z13 70
+check "z13: stage1-routed named, the refusal names both counts" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: 2 snapshot parts carry a label_value leaf, stage1-leaves rebuilt 3"'
+expect_no_log "z13: no routed pass" "--pass-label folded-routed"
+
+# z14: an inspect whose part blocks disagree with its parts line is unreadable.
+MB_STAGE1=1 STUB_INSPECT_PARTS_LINE=4 run_stage1 z14 ci
+expect_rc z14 70
+check "z14: stage1-unrouted named, the stamp says what did not add up" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted_catalog"] == "failed: stage1-unrouted.inspect.txt lists 3 parts, its parts line says 4"'
+expect_no_log "z14: no unrouted pass" "--pass-label folded-unrouted"
+
+# z23: a statement with a selector lacking a qualifying matcher is listed as not route-bound.
+MB_STAGE1=1 STUB_HOLDERS_UNBOUND=mb_selective_error_ratio run_stage1 z23 ci
+expect_rc z23 0
+check "z23: the statement listed with its reason" 'j("stamps.json")["stage1"]["holders"]["route_unbound_count"] == 1 and j("stamps.json")["stage1"]["holders"]["route_unbound"] == [{"id": "mb_selective_error_ratio", "reason": "stub: no qualifying matcher"}] and [s["route_bound"] for s in j("stamps.json")["stage1"]["holders"]["statements"] if s["id"] == "mb_selective_error_ratio"] == [False]'
+
+# z24: a parts_rebuilt that is not a whole number refuses the routed pass.
+MB_STAGE1=1 STUB_STAGE1_PARTS_REBUILT=null run_stage1 z24 ci
+expect_rc z24 70
+check "z24: stage1-routed named, the refusal names the figure" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.leaves.parts_rebuilt is '"'"'None'"'"', not a whole number"'
+expect_no_log "z24: no routed pass" "--pass-label folded-routed"
+
+# z28: an inspect stamp that was not written, or whose label_value leaf part
+# count cannot be read back as a whole number, refuses the pass it gates.
+MB_STAGE1=1 STUB_PY_OP=set STUB_PY_KEY=stage1.unrouted_catalog run_stage1 z28a ci
+expect_rc z28a 70
+check "z28a: stage1-unrouted named, the refusal names the unwritten stamp" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog could not be stamped (py set exited 1)"'
+expect_no_log "z28a: no unrouted pass" "--pass-label folded-unrouted"
+MB_STAGE1=1 STUB_PY_OP=set STUB_PY_KEY=stage1.routed_catalog run_stage1 z28b ci
+expect_rc z28b 70
+check "z28b: stage1-routed named, the refusal names the unwritten stamp" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog could not be stamped (py set exited 1)"'
+expect_no_log "z28b: no routed pass" "--pass-label folded-routed"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.label_value_leaf_parts run_stage1 z28c ci
+expect_rc z28c 70
+check "z28c: stage1-unrouted named, the refusal names the unread figure" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.label_value_leaf_parts could not be read (py get exited 1)"'
+expect_no_log "z28c: no unrouted pass" "--pass-label folded-unrouted"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.label_value_leaf_parts run_stage1 z28d ci
+expect_rc z28d 70
+check "z28d: stage1-routed named, the refusal names the unread figure" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.label_value_leaf_parts could not be read (py get exited 1)"'
+expect_no_log "z28d: no routed pass" "--pass-label folded-routed"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.label_value_leaf_parts STUB_PY_PRINT=None run_stage1 z28e ci
+expect_rc z28e 70
+check "z28e: stage1-unrouted named, the refusal names the figure that is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.label_value_leaf_parts is '"'"'None'"'"', not a whole number"'
+expect_no_log "z28e: no unrouted pass" "--pass-label folded-unrouted"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.label_value_leaf_parts STUB_PY_PRINT=None run_stage1 z28f ci
+expect_rc z28f 70
+check "z28f: stage1-routed named, the refusal names the figure that is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.label_value_leaf_parts is '"'"'None'"'"', not a whole number"'
+expect_no_log "z28f: no routed pass" "--pass-label folded-routed"
+
+# z29: a watermark or parts figure the fold state names that cannot be read
+# back as a whole number refuses the pass, as the leaf part count does.
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.watermark_hour run_stage1 z29a ci
+expect_rc z29a 70
+check "z29a: stage1-unrouted named, the refusal names the unread watermark" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.watermark_hour could not be read (py get exited 1)"'
+expect_no_log "z29a: no unrouted pass" "--pass-label folded-unrouted"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.parts run_stage1 z29b ci
+expect_rc z29b 70
+check "z29b: stage1-routed named, the refusal names the unread parts count" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.parts could not be read (py get exited 1)"'
+expect_no_log "z29b: no routed pass" "--pass-label folded-routed"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.routed_catalog.watermark_hour STUB_PY_PRINT=None run_stage1 z29c ci
+expect_rc z29c 70
+check "z29c: stage1-routed named, the watermark is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-routed" and j("stamps.json")["stage1"]["routed"] == "refused: stage1.routed_catalog.watermark_hour is '"'"'None'"'"', not a whole number"'
+expect_no_log "z29c: no routed pass" "--pass-label folded-routed"
+MB_STAGE1=1 STUB_PY_OP=get STUB_PY_KEY=stage1.unrouted_catalog.parts STUB_PY_PRINT=None run_stage1 z29d ci
+expect_rc z29d 70
+check "z29d: stage1-unrouted named, the parts count is not a whole number" 'j("stamps.json")["failed_step"] == "stage1-unrouted" and j("stamps.json")["stage1"]["unrouted"] == "refused: stage1.unrouted_catalog.parts is '"'"'None'"'"', not a whole number"'
+expect_no_log "z29d: no unrouted pass" "--pass-label folded-unrouted"
+
+# ro2: the Ravel-only shape on another profile, or with a flag for a step it
+# does not run, is refused before anything starts; without the l1 arm it is
+# a usage error.
+for prof in cardinality churn; do
+  MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 "ro2-${prof}" "$prof" --ravel-only
+  expect_rc "ro2-${prof}" 65
+  expect_err "ro2-${prof}: the refusal names the profile and the two it allows" "--ravel-only with --profile ${prof}: the Ravel-only diagnostic runs on history (the #3941 series-listing measurement) and ci (its rehearsal) only"
+  expect_no_log "ro2-${prof}: nothing brought up" "ravel.yml up -d"
+done
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-passes history --ravel-only --passes 3
+expect_rc ro2-passes 65
+expect_err "ro2-passes: --passes needs the query step" "--ravel-only with --passes or --reps: "
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-band history --ravel-only --rss-band ravel-server:1:2
+expect_rc ro2-band 65
+expect_err "ro2-band: --rss-band needs the memory step" "--ravel-only with --rss-band: "
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-floor history --ravel-only --folded-catalog-get-floor 64
+expect_rc ro2-floor 65
+expect_err "ro2-floor: a folded-catalog flag is refused even at its default" "--ravel-only with --folded-catalog-get-floor: "
+# The real-S3 lane is not one of them (issue #4481): ro7 runs it.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-s3 history --ravel-only --real-s3-bucket-prefix mb --real-s3-region us-east-1
+expect_rc ro2-s3 0
+if grep -qF -- "--ravel-only with --real-s3" "${ERR}"; then fail "ro2-s3: the real-S3 lane is still refused"; else pass "ro2-s3: the real-S3 lane is not refused"; fi
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro2-diag history --ravel-only --diagnostic-prometheus-max-samples 1000
+expect_rc ro2-diag 65
+expect_err "ro2-diag: the falsification run is refused" "--ravel-only with --diagnostic-prometheus-max-samples: "
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 MB_CONTROL_IMAGE="${CONTROL_IMAGE}" MB_CONTROL_SOURCE_COMMIT="${COMMIT}" run_stage1 ro2-control history --ravel-only
+expect_rc ro2-control 65
+expect_err "ro2-control: the control arm is refused" "--ravel-only with MB_CONTROL_IMAGE: "
+run_stage1 ro2-nostage1 history --ravel-only
+expect_rc ro2-nostage1 64
+expect_err "ro2-nostage1: --ravel-only names what it needs" "--ravel-only runs the Stage 1 l1 arm alone and needs MB_STAGE1=1 MB_STAGE1_ARMS=l1"
+
+# ro3: a read-back that produced no listing time on the L1 catalog is a miss.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_READBACK_ONLY_SEQ="0 noms" run_stage1 ro3 history --ravel-only
+expect_rc ro3 70
+expect_err "ro3: the miss names the step and the figure" "step readback-l1 failed: miss: the read-back on the l1 catalog produced no ['series_query_ms']"
+check "ro3: the l1 listing stamp is null, the run failed at readback-l1" 'j("stamps.json")["ravel_only"]["l1"]["series_query_ms"] is None and j("stamps.json")["ravel_only"]["l0"]["series_query_ms"] == 12 and j("stamps.json")["failed_step"] == "readback-l1" and j("stamps.json")["status"] == "failed"'
+# ro3b: a scrape without the GET byte counter is a miss on the first read-back.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_NO_GET_BYTES=1 run_stage1 ro3b history --ravel-only
+expect_rc ro3b 70
+expect_err "ro3b: the miss names both byte figures" "step readback-l0 failed: miss: the read-back on the l0 catalog produced no ['store_get_bytes.before', 'store_get_bytes.after']"
+expect_no_log "ro3b: no compaction after the miss" "compact-tenant"
+
+# ro4: a 422 on the ingest read-back and on the L1 listing is stamped refused
+# (budget) with the time the error names, and the run passes.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_INGEST_READBACK_422=ravel STUB_READBACK_ONLY_SEQ="0 422" run_stage1 ro4 history --ravel-only
+expect_rc ro4 0
+check "ro4: refused (budget) at ingest and on L1, matched on L0" 'j("stamps.json")["ravel_only"]["ingest_readback"]["verdict"] == "refused (budget)" and j("stamps.json")["ravel_only"]["ingest_readback"]["series_query_ms"] == 4321 and j("stamps.json")["ravel_only"]["l0"]["verdict"] == "matched" and j("stamps.json")["ravel_only"]["l1"]["verdict"] == "refused (budget)" and j("stamps.json")["ravel_only"]["l1"]["series_query_ms"] == 4321 and j("stamps.json")["status"] == "passed"'
+# ro4b: a 504 query deadline on the ingest read-back is stamped deadline with
+# its elapsed ms and the run goes on through readback-l0.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_INGEST_READBACK_504=ravel STUB_READBACK_ONLY_SEQ="0" run_stage1 ro4b history --ravel-only
+expect_rc ro4b 0
+check "ro4b: deadline at ingest with its listing time and error, the run reached readback-l0 and passed" 'j("stamps.json")["ravel_only"]["ingest_readback"]["verdict"] == "deadline" and j("stamps.json")["ravel_only"]["ingest_readback"]["series_query_ms"] == 120013 and j("stamps.json")["ravel_only"]["ingest_readback"]["error"] == "query series failed after 120013 ms: GET /api/v1/series answered 504 Gateway Timeout: query exceeded its deadline of 120s" and "readback-l0" in j("stamps.json")["steps_completed"] and j("stamps.json")["ravel_only"]["l0"]["verdict"] == "matched" and j("stamps.json")["status"] == "passed"'
+expect_err "ro4b: the deadline is said with its listing time" "ingest: the Ravel read-back's series listing reached the server's query deadline after 120013 ms"
+# ro4c: a 504 on the ingest read-back without the deadline message fails the
+# ingest step.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_INGEST_READBACK_504OTHER=ravel STUB_READBACK_ONLY_SEQ="0" run_stage1 ro4c history --ravel-only
+expect_rc ro4c 70
+check "ro4c: a 504 without the deadline message fails ingest" 'j("stamps.json")["ravel_only"]["ingest_readback"].startswith("failed: metricsbench_ingest exited 1: query series failed after 60004 ms") and j("stamps.json")["failed_step"] == "ingest" and j("stamps.json")["status"] == "failed"'
+# ro5: a read-back that does not match fails its step.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_READBACK_ONLY_SEQ="mismatch" run_stage1 ro5 ci --ravel-only
+expect_rc ro5 70
+expect_err "ro5: the mismatch names the step and the verdict" "step readback-l0 failed: metricsbench_ingest --readback-only exited 1, verdict mismatch: series_count 999, want 1000"
+check "ro5: the mismatch is stamped with its listing time" 'j("stamps.json")["ravel_only"]["l0"]["verdict"] == "mismatch" and j("stamps.json")["ravel_only"]["l0"]["series_query_ms"] == 14'
+# ro5b: a read-back error that is not a 422 fails its step.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_READBACK_ONLY_SEQ="1" run_stage1 ro5b ci --ravel-only
+expect_rc ro5b 70
+check "ro5b: a read-back error other than a 422 is stamped error and fails readback-l0" 'j("stamps.json")["ravel_only"]["l0"]["verdict"] == "error" and j("stamps.json")["failed_step"] == "readback-l0"'
+# ro6: an ingest that ends in hour 490002, past the folded L0 snapshot's
+# watermark 490001, refuses readback-l0 with the stamp naming the hour.
+STUB_CLOCK=$((490002 * 3600 + 600)) MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 ro6 history --ravel-only
+expect_rc ro6 70
+expect_err "ro6: the refusal names the step, the watermark and the uncovered hour" "step stage1-l0 failed: refused: readback-l0 would read a catalog that does not cover the ingest: watermark_hour 490001 is before hour 490002, in which the ingest step ended, so ingest hours 490002..=490002 are not in the snapshot"
+check "ro6: the L0 catalog is stamped as not covering the ingest, the read-back refused" 'j("stamps.json")["failed_step"] == "stage1-l0" and j("stamps.json")["ravel_only"]["l0"]["catalog"]["covers_ingest"] is False and j("stamps.json")["ravel_only"]["l0"]["catalog"]["watermark_hour"] == 490001 and j("stamps.json")["ravel_only"]["l0"]["catalog"]["ingest_end_hour"] == 490002 and j("stamps.json")["ravel_only"]["l0"]["readback"].startswith("refused: the l0 catalog does not cover the ingest: watermark_hour 490001 ") and j("stamps.json")["ravel_only"]["l0"]["series_query_ms"] is None'
+expect_no_log "ro6: no read-back on the uncovered catalog" "--readback-only"
+
+# zg: a routed HEAD that does not read back as saved refuses the leaf-on fold.
+MB_STAGE1=1 MB_STAGE1_ARMS=extra-hour STUB_HEAD_RESTORE_BROKEN=1 run_stage1 zg ci
+expect_rc zg 70
+expect_err "zg: the refusal names the step, the HEAD and both digests" "step stage1-extra-hour-fold-on failed: the restored head-routed HEAD reads back as sha256 "
+check "zg: the extra hour is stamped refused, neither fold ran" 'j("stamps.json")["stage1"]["extra_hour"].startswith("refused: the restored head-routed HEAD ") and not any(s.startswith("stage1-extra-hour-fold") for s in j("stamps.json")["steps_completed"])'
+expect_no_log "zg: no extra-hour fold ran" "--writers-stopped --key-index-leaves"
+
+# zg2: a leaf-off fold that reports a switch-off over leaves did not start
+# from a leafless lineage and is refused.
+MB_STAGE1=1 MB_STAGE1_ARMS=extra-hour STUB_SWITCH_OFF_OVER_LEAVES=1 run_stage1 zg2 ci
+expect_rc zg2 70
+expect_err "zg2: the refusal names the step and the flag" "step stage1-extra-hour failed: the leaf-off fold reports key_index_switch_off_over_leaves True, want false"
+check "zg2: the extra hour is stamped refused after both folds" 'j("stamps.json")["stage1"]["extra_hour"] == "refused: the leaf-off fold reports key_index_switch_off_over_leaves True, so it did not start from a leafless lineage" and j("stamps.json")["steps_completed"][-2:] == ["stage1-extra-hour-fold-on", "stage1-extra-hour-fold-off"]'
+
+# zh: an erasure still pending after every status poll ends the run at the rewrite.
+MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_ERASE_PENDING=1 METRICSBENCH_ERASURE_TRIES=2 run_stage1 zh ci
+expect_rc zh 70
+expect_err "zh: the failure names the step and the tries" "step stage1-erasure-rewrite failed: erasure "
+expect_err "zh: the tries are counted" " not COMPLETED after 2 tries 15s apart"
+check "zh: the steps stop before the rewrite" 'j("stamps.json")["steps_completed"][-1] == "stage1-erasure-pending"'
+if key_mount="$(grep '^docker compose .* --mode maintain ' "${LOG}" | grep -oE -- '-v [^ ]+:/maintain.key:ro' | sed -e 's/^-v //' -e 's/:\/maintain.key:ro$//')" &&
+  [ -n "${key_mount}" ] && [ "${key_mount#"${OUT}"}" = "${key_mount}" ] && [ ! -e "${key_mount}" ]; then
+  pass "zh: the maintain record key lives outside the out dir and is gone on the failure path too"
+else
+  fail "zh: the maintain record key mount '${key_mount:-}' is under ${OUT} or still exists"
+fi
+
+# zm: a maintain container already exited 60 s after it started ends the run
+# there, its log captured, before the seal wait and the first poll.
+MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_ERASE_PENDING=1 STUB_MAINTAIN_EXITED=1 METRICSBENCH_ERASURE_TRIES=3 run_stage1 zm ci
+expect_rc zm 70
+expect_err "zm: the failure names the step, the container state and the 60 s check" "step stage1-erasure-rewrite failed: the maintain container metricsbench-stage1-maintain is exited 60 s after it started and erasure "
+check "zm: the rewrite is stamped failed and the steps stop before it" 'j("stamps.json")["stage1"]["erasure_rewrite"] == "failed: the maintain container is exited 60 s after it started, before erase status said COMPLETED" and j("stamps.json")["steps_completed"][-1] == "stage1-erasure-pending"'
+if [ "$(grep -c ' erase status ' "${LOG}")" -eq 0 ] && [ "$(sed -n '/ --mode maintain /,$p' "${LOG}" | grep -c '^stubsleep ')" -eq 1 ] &&
+  [ "$(sed -n '/ --mode maintain /,$p' "${LOG}" | grep -m1 '^stubsleep ')" = 'stubsleep 60' ] &&
+  grep -qxF 'stub maintain log for metricsbench-stage1-maintain' "${OUT}/stage1-erasure-maintain.log"; then
+  pass "zm: after the maintain container starts, one 60 s sleep, no seal sleep, no erase status, and the container's log in stage1-erasure-maintain.log"
+else
+  fail "zm: $(grep -c ' erase status ' "${LOG}") erase status calls, sleeps after the maintain start: $(sed -n '/ --mode maintain /,$p' "${LOG}" | grep '^stubsleep ' | tr '\n' ' '), or no captured log"
+fi
+if key_mount="$(grep '^docker compose .* --mode maintain ' "${LOG}" | grep -oE -- '-v [^ ]+:/maintain.key:ro' | sed -e 's/^-v //' -e 's/:\/maintain.key:ro$//')" &&
+  [ -n "${key_mount}" ] && [ ! -e "${key_mount}" ]; then
+  pass "zm: the maintain record key is gone on the dead-container path"
+else
+  fail "zm: the maintain record key '${key_mount:-}' still exists"
+fi
+
+# zi: an erasure submitted mid-hour (the stubbed clock reads 1764001800,
+# half past hour 490000) whose pending pass ends past the hour boundary
+# (1764004000, in hour 490001): the deadline is still the submit's hour's
+# end plus max_flush_lifetime plus the clock-skew allowance, and the sleep
+# runs from the clock after the pending pass.
+MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_CLOCK_AT_SUBMIT=1764001800 STUB_CLOCK_AFTER_PENDING=1764004000 run_stage1 zi ci
+expect_rc zi 0
+check "zi: the seal wait is stamped: deadline 490001 * 3600 + 3600 + 300 from the submit, 3500 s slept from the later clock" '{k: v for k, v in j("stamps.json")["stage1"]["erasure_seal_wait"].items() if k != "basis"} == {"submitted_unix_s": 1764001800, "deadline_unix_s": 1764007500, "sleep_s": 3500, "waited_s": 0} and j("stamps.json")["stage1"]["erasure_maintain"]["started_unix_s"] == 1764004000'
+if python3 -I - "${LOG}" <<'PY'; then
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+def first(pred):
+    return next((i for i, l in enumerate(lines) if pred(l)), -1)
+pending = first(lambda l: "--pass-label folded-erasure-pending" in l)
+sleep = first(lambda l: l == "stubsleep 3500")
+maintain = first(lambda l: " --mode maintain " in l)
+status_ = first(lambda l: " erase status " in l)
+ok = 0 <= pending < maintain < sleep < status_
+if not ok:
+    print(dict(pending=pending, maintain=maintain, sleep=sleep, status=status_))
+sys.exit(0 if ok else 1)
+PY
+  pass "zi: the pending pass, then the maintain container, then the 3500 s sleep and the first erase status"
+else
+  fail "zi: the seal wait is not between the pending pass and the first poll"
+fi
+
+# zi2: an erasure submitted 100 s before an hour ends (1764003500): the next
+# hour starts within the 300 s clock-skew allowance of the acknowledgement
+# and is in scope too (bucket_in_scope_at_ack), so the deadline is that
+# hour's end plus 3900 s.
+MB_STAGE1=1 MB_STAGE1_ARMS=erasure STUB_CLOCK_AT_SUBMIT=1764003500 run_stage1 zi2 ci
+expect_rc zi2 0
+check "zi2: deadline 490002 * 3600 + 3900, not the submit hour's" '{k: v for k, v in j("stamps.json")["stage1"]["erasure_seal_wait"].items() if k != "basis"} == {"submitted_unix_s": 1764003500, "deadline_unix_s": 1764011100, "sleep_s": 7600, "waited_s": 0}'
 
 # --- readback_kept: the read-only kept-bucket mode ---------------------------
 #
@@ -9258,6 +9290,4 @@ check "readback_kept_shipped_leg_c: overhead uninstrumented on b (its retry list
   '{l["label"]: l["uninstrumented"] for l in j("readback-kept.plan.json")["lists"]} == {l["label"]: (["b"] if l["group"] == "overhead" else []) for l in j("readback-kept.plan.json")["lists"]} and j("readback-kept.plan.json")["lists"][-2]["label"] == "overhead-600s" and j("readback-kept.plan.json")["lists"][-2]["uninstrumented"] == ["b"] and j("stamps.json")["readback_kept"]["lists"]["overhead-p1"]["results"]["diagnostics"]["by_source"] == {"response": 1, "not-instrumented": 1} and j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"'
 RK_SRC="${RK_SRC_SAVED}"
 
-echo
-echo "${passes} passed, ${fails} failed"
-[ "${fails}" -eq 0 ]
+finish
