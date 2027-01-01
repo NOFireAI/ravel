@@ -946,7 +946,7 @@ Set the tenant's bloom scope, writing a version-3 config record. A change increm
 
 ## body-path
 
-Declare, list or remove a tenant's log body paths (ADR-5699): fields inside a JSON log body, each with a type and a SQL column name, in field 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest log flush copies them into typed columns of the objects it writes once `rlog` is active at version 6. Objects already stored get the columns from `maintain migrate --body-paths`. No query reads the columns yet
+Declare, list or remove a tenant's log body paths (ADR-5699): fields inside a JSON log body, each with a type and a SQL column name, in field 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest log flush copies them into typed columns of the objects it writes once `rlog` is active at version 6. Objects already stored get the columns from `maintain migrate --body-paths`. Each path is a column of the `logs` table under its SQL name; for an object without the column a query reads the body text
 
 _No flags._
 

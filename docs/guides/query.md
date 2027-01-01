@@ -1062,7 +1062,8 @@ from the plain `Utf8` column that it had before the declaration:
 Declared keys still appear in `attrs`. A declaration comes from the
 `--typed-attr-column` flags of the server, or from the durable per-tenant
 override that `ravel-cli typed-attr-column set` writes. A query on a column
-that is not a typed attribute column gets an unknown-column error. A row whose
+that is not a column of the table, a typed attribute column or a
+[log body path column](#log-body-path-columns) gets an unknown-column error. A row whose
 stored value has another type reads NULL and is not cast.
 
 A predicate on a typed attribute column prunes blocks before decode, so it is
@@ -1096,7 +1097,9 @@ and sort columns to pick the `k` winning rows, the second fetches the rest of
 the columns for those rows only. The response reports the second pass under
 the `fetch` entry of `stats.phases`: its GETs, its wire bytes (as transferred,
 range reads included), its cache hits, misses and served bytes, its
-decompressed bytes and the objects it opened. The first pass is reported
+decompressed bytes and the objects it opened. A statement that selects or filters
+on a [log body path column](#log-body-path-columns) runs in one pass, and `SELECT *`
+selects every one that the tenant declares. The first pass is reported
 under the same phases as any other scan. `fetch` is 0 on a statement that runs no second
 pass, and the phases still sum to `stats.accounting`.
 
@@ -1116,6 +1119,51 @@ Two caveats apply:
 See
 [typed attribute columns](operations/configuration.md#typed-attribute-columns)
 and [the query engine spec](../query-engine.md) for the full contract.
+
+### Log body path columns
+
+An operator can also declare a field inside a JSON log body as a column of the
+`logs` table, with a type (`str`, `i64` or `bool`) and a name
+([declared log body paths](operations/configuration.md#declared-log-body-paths)).
+It works the same for a map body and for a string body that holds a JSON
+object.
+
+With the path `user`, `id` declared as the `i64` column `user_id`, and the key
+`http.route` declared as the `str` column `http.route`, take these three log
+bodies:
+
+```text
+{"user":{"id":7},"http.route":"/a"}
+{"user":{"id":3},"http.route":"/b"}
+plain text
+```
+
+```sql
+SELECT "http.route", COUNT(*) AS n, SUM(user_id) AS total
+FROM logs
+WHERE user_id < 100
+GROUP BY "http.route"
+ORDER BY "http.route"
+```
+
+| http.route | n | total |
+|---|---|---|
+| /a | 1 | 7 |
+| /b | 1 | 3 |
+
+- Put a name with a dot or an upper case letter in double quotes.
+- The third body is not a JSON object, so both of its columns are `NULL` and the
+  predicate drops it. A value of another JSON type is `NULL` too: a body with
+  `"id":"7"` has no `user_id`.
+- The column is not an attribute. `attrs['user_id']` reads the log attribute
+  `user_id`, if there is one, and not the body.
+- Logs stored before the declaration answer too, from the body text, at a higher
+  cost. `stats.pruning.bodyPathFallbackObjects`, `bodyPathFallbackRows` and
+  `bodyPathFallbackBodyBytes` in the response show how much was read that way.
+- A predicate on the column drops blocks only in an object that has the column: a
+  comparison, `BETWEEN` or `IN` on an `i64` column, and an equality on a `str`
+  column whose path is indexed. Keep a time range on the query.
+- ES|QL has the column under the same name: `FROM logs | WHERE user_id == 7`.
 
 ### Declaring typed attribute columns
 
@@ -1383,7 +1431,10 @@ Field names map onto the `logs` table this way:
 - `message` is the `body` column.
 - `observed_ts`, `severity_num`, `severity_text`, `trace_id`, `span_id` and
   `flags` are the native columns of the same names.
-- A declared typed attribute column has its declared type.
+- A declared typed attribute column, or a
+  [log body path column](#log-body-path-columns), has its declared type. One
+  named `message` or `@timestamp` is not reachable: those names are the body and
+  the record's time.
 - Any other name, such as `log.level` or `service.name`, reads that key
   from the `attrs` map, which merges the resource, scope and record
   attributes with the record's value winning, as a `keyword`. A row without the key reads null. After a `KEEP` or a `STATS`,

@@ -47,8 +47,8 @@ use std::time::{Duration, Instant};
 use datafusion::physical_plan::displayable;
 use ravel_cache::{Cache, CacheLimits};
 use ravel_catalog::{
-    Catalog, CatalogConfig, DeclaredColumnType, SegmentLevel, read_config_values,
-    read_generations_from_store, shard_ceiling,
+    Catalog, CatalogConfig, SegmentLevel, read_config_values, read_generations_from_store,
+    shard_ceiling,
 };
 use ravel_commit::publish::RetryPolicy;
 use ravel_commit::record::NewCommitRecord;
@@ -63,6 +63,7 @@ use ravel_query::{
     LogSegmentFetcher, LogsFetchPolicy, PhaseWireByteCounter, PhaseWireByteCounts,
     ProbeMissCounter, QueryPhase, ResolvedLogsFetch, SegmentFetcher, resolve_logs_fetch,
 };
+use ravel_server::declared_columns::tenant_columns;
 use ravel_sql::stats_json::cache_json;
 use ravel_sql::{
     DEFAULT_MAX_QUERY_BYTES, DeclaredColumn, DeclaredType, ScanTiming, SpanSegmentFetcher,
@@ -1595,9 +1596,9 @@ fn host_logical_cores() -> usize {
         .unwrap_or(1)
 }
 
-/// The first `required_declaration` of `entry` that `declared` does not satisfy
-/// (absent key, or present at the wrong type), or `None` if every requirement
-/// is met. Shared by both lanes: the generated lane installs the union so this
+/// The first `required_declaration` of `entry` that no attribute column of
+/// `declared` satisfies (absent key, or present at the wrong type), or `None`
+/// if every requirement is met. Shared by both lanes: the generated lane installs the union so this
 /// returns `None`, the tenant lane resolves the durable set so it may not.
 fn first_unsatisfied(
     entry: &CorpusEntry,
@@ -1605,7 +1606,11 @@ fn first_unsatisfied(
 ) -> Option<(String, DeclaredType)> {
     for req in &entry.required_declarations {
         let want = req.ty.as_declared_type();
-        let satisfied = declared.iter().any(|d| d.key == req.key && d.ty == want);
+        // A body column of that SQL name reads other data than the statement is
+        // about.
+        let satisfied = declared
+            .iter()
+            .any(|d| d.attribute_key() == Some(req.key.as_str()) && d.ty == want);
         if !satisfied {
             return Some((req.key.clone(), want));
         }
@@ -1623,7 +1628,10 @@ fn declaration_union(entries: &[CorpusEntry]) -> Vec<DeclaredColumn> {
     for entry in entries {
         for req in &entry.required_declarations {
             let ty = req.ty.as_declared_type();
-            if !out.iter().any(|d| d.key == req.key) {
+            if !out
+                .iter()
+                .any(|d| d.attribute_key() == Some(req.key.as_str()))
+            {
                 out.push(DeclaredColumn::new(req.key.clone(), ty));
             }
         }
@@ -2775,7 +2783,7 @@ pub async fn run_tenant(cfg: &TenantConfigInput) -> Result<SqlLatencyReport, Err
 
     // The configuration under measurement: the tenant's real durable declared
     // columns, not a set this harness installs. An absent config, or a config
-    // with no typed columns, means the tenant declared nothing.
+    // with no attribute columns and no body paths, means it declared nothing.
     let declared = resolve_durable_declarations(&cfg.store, &tenant_hash).await?;
 
     let dataset = dataset_info(
@@ -3020,31 +3028,19 @@ async fn resolve_shard_count(
     }
 }
 
-/// Read the tenant's durable declared typed attribute columns from its
-/// `TenantConfig` and map them to `ravel-sql`'s [`DeclaredColumn`]. This is the
-/// same durable record `ravel-cli typed-attr-column set` writes; reading it
-/// directly (rather than through the server's cache-aside overlay) is a
-/// point-in-time resolution of exactly that configuration.
+/// Read the tenant's declared `logs` columns from its `TenantConfig`: the typed
+/// attribute columns, then the body path columns, by the mapping the server
+/// uses ([`tenant_columns`]). Reading the record directly (rather than through
+/// the server's cache-aside overlay) is a point-in-time resolution of exactly
+/// that configuration, and a list the record's own rules refuse is an error
+/// instead of a fallback, so no lane measures a schema the tenant did not
+/// declare. A server's flag columns are not visible from here.
 async fn resolve_durable_declarations(
     store: &Arc<dyn ObjectStoreBackend>,
     tenant_hash: &TenantHash,
 ) -> Result<Vec<DeclaredColumn>, Error> {
     let config = read_config_values(store.as_ref(), tenant_hash).await?;
-    let columns = config
-        .and_then(|c| c.typed_attr_columns)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|col| {
-            let ty = match col.ty {
-                DeclaredColumnType::Str => DeclaredType::Str,
-                DeclaredColumnType::I64 => DeclaredType::I64,
-                DeclaredColumnType::Bool => DeclaredType::Bool,
-                DeclaredColumnType::Bytes => DeclaredType::Bytes,
-            };
-            DeclaredColumn::new(col.key, ty)
-        })
-        .collect();
-    Ok(columns)
+    Ok(tenant_columns(config.as_ref(), &[])?.columns)
 }
 
 /// The one resource+scope every generated record shares.
@@ -3174,12 +3170,87 @@ fn build_records(count: usize, extra_attrs: usize) -> Vec<LogRecord> {
 mod tests {
     use super::*;
     use crate::harness::DelayedGetStore;
-    use crate::sql_corpus::Modification;
-    use ravel_catalog::{AbsentPolicy, append_generation, validate_or_adopt};
+    use crate::sql_corpus::{Modification, RequiredDeclaration, RequiredDeclaredType};
+    use ravel_catalog::{
+        AbsentPolicy, DeclaredBodyPath, DeclaredColumnType, DeclaredTypedColumn,
+        StorageLayoutWrite, TenantConfig, TenantLifecycleState, append_generation,
+        set_tenant_config, validate_or_adopt,
+    };
     use ravel_object_store::memory::MemoryStore;
 
     fn empty_store() -> Arc<dyn ObjectStoreBackend> {
         Arc::new(MemoryStore::new())
+    }
+
+    /// The tenant lane measures with the columns a server without flag columns
+    /// serves for the same record.
+    ///
+    /// FLIP: reading `typed_attr_columns` alone leaves out the body column.
+    #[tokio::test]
+    async fn the_declared_columns_are_the_servers() {
+        use ravel_server::declared_columns::TenantConfigDeclaredColumns;
+        use ravel_server::typed_attr_config::TypedAttrColumnConfig;
+        use ravel_sql::DeclaredColumnSource;
+
+        let store = empty_store();
+        let tenant = TenantId::new("acme").hash();
+        let mut config = TenantConfig {
+            typed_attr_columns: Some(vec![DeclaredTypedColumn {
+                key: "http.status".to_string(),
+                ty: DeclaredColumnType::I64,
+            }]),
+            ..TenantConfig::new(TenantLifecycleState::Active)
+        };
+        config
+            .set_body_paths(
+                vec![DeclaredBodyPath {
+                    path: vec!["user".to_string(), "id".to_string()],
+                    ty: DeclaredColumnType::Str,
+                    name: "user_id".to_string(),
+                }],
+                StorageLayoutWrite::ReadersRolledOut,
+            )
+            .expect("a valid body path");
+        set_tenant_config(store.as_ref(), &tenant, &config, 1)
+            .await
+            .expect("store the record");
+
+        let here = resolve_durable_declarations(&store, &tenant)
+            .await
+            .expect("a usable record");
+        let server =
+            TenantConfigDeclaredColumns::new(TypedAttrColumnConfig::default(), Arc::clone(&store));
+        assert_eq!(here, server.declared_columns(tenant, 1).await);
+        assert_eq!(
+            here.iter()
+                .map(|column| (column.name(), column.body_path().map(<[String]>::len)))
+                .collect::<Vec<_>>(),
+            [("http.status", None), ("user_id", Some(2))]
+        );
+    }
+
+    /// A statement that requires an attribute column is not met by a body
+    /// column of the same SQL name and type.
+    ///
+    /// FLIP: comparing `d.key` in `first_unsatisfied` returns `None`.
+    #[test]
+    fn a_body_column_does_not_meet_an_attribute_requirement() {
+        let mut needs_status = entry("status", "SELECT 1");
+        needs_status.required_declarations = vec![RequiredDeclaration::new(
+            "status",
+            RequiredDeclaredType::I64,
+        )];
+        let body = DeclaredColumn::from_body_path(
+            "status",
+            vec!["status".to_string()],
+            ravel_logseg::body_path::BodyPathType::I64,
+        );
+        assert_eq!(
+            first_unsatisfied(&needs_status, &[body]),
+            Some(("status".to_string(), DeclaredType::I64))
+        );
+        let attribute = DeclaredColumn::new("status", DeclaredType::I64);
+        assert_eq!(first_unsatisfied(&needs_status, &[attribute]), None);
     }
 
     /// The allocator is stamped into provenance and serializes with its exact

@@ -608,6 +608,10 @@ use them bare.
   one is `typed-attr-column set`, and the server flag is
   `--typed-attr-column`. Their help text calls the result a declared typed
   attribute column, which means the same thing.
+- **body path column**: a column of the `logs` table that an operator declares
+  for a field inside a JSON log body, with a name and a type. It reads the same
+  value from an object that stores the column and from one that holds only the
+  body text. The `ravel-cli` subcommand is `body-path declare`.
 - **UDAF**: user-defined aggregate function, an aggregate Ravel registers
   with the SQL engine beyond the engine's own set.
 - **UDF**: user-defined function, a scalar function Ravel registers with the

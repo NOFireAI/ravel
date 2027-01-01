@@ -58,11 +58,13 @@
 //! an equality test, so a cursor carries
 //! [`declared_column_set_digest`] of it, 32 bytes, instead of the set: a
 //! BLAKE3-256 hash, in derive-key mode under its own context, of the set's
-//! canonical form (each column encoded as its length-prefixed key and its
-//! type tag, the encodings sorted and deduplicated). Two lists that name the
-//! same (key, type) pairs in any order or with repeats hash alike, and an
-//! added, removed, renamed or retyped column changes the hash (short of a
-//! BLAKE3 collision), which is the question [`PendingRedemption::confirm`]
+//! canonical form (each column encoded as its length-prefixed name, its type
+//! tag and, for a log body path column, its path, the encodings sorted and
+//! deduplicated). Two lists of the same columns in any order or with repeats
+//! hash alike. An added, removed, renamed or retyped column changes the hash,
+//! and so does one that reads another path or moves between an attribute and a
+//! body path (short of a BLAKE3 collision), which is the question
+//! [`PendingRedemption::confirm`]
 //! asks. A cursor's size therefore does not depend on the tenant's declared
 //! columns: pinned verbatim under version 5, a set of 4,000 keys of 90 bytes
 //! each minted a 507,079-character token, where the 4 KiB the envelope
@@ -1185,10 +1187,11 @@ const DECLARED_COLUMN_SET_CONTEXT: &str = "ravel-mcp cursor declared_column_set 
 
 /// The digest a cursor pins in place of its declared column set: BLAKE3-256
 /// in derive-key mode under [`DECLARED_COLUMN_SET_CONTEXT`], over the set's
-/// element count and then each column's encoding (its key behind a `u64`
-/// length, then its type's wire tag) behind its own length, the encodings
-/// sorted and deduplicated first. The order `columns` lists them in and any
-/// repeats do not change the digest; a column's key or type does.
+/// element count and then each column's encoding (its SQL name behind a `u64`
+/// length, its type's wire tag, and for a body column its path) behind its own
+/// length, the encodings sorted and deduplicated first. The order `columns`
+/// lists them in and any repeats do not change the digest. A column's name, its
+/// type, a move between an attribute and a body path, and another path do.
 pub fn declared_column_set_digest(columns: &[DeclaredColumn]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(DECLARED_COLUMN_SET_CONTEXT);
     hash_set(
@@ -1296,13 +1299,27 @@ fn erasure_predicate_bytes(predicate: &ErasurePredicate) -> Vec<u8> {
     out
 }
 
-/// One declared column as self-delimiting bytes: its key behind a `u64`
-/// length, then its type's wire tag.
+/// The byte that follows the type tag of a body column.
+const BODY_PATH_SOURCE_TAG: u8 = 1;
+
+/// One declared column as self-delimiting bytes: its SQL name behind a `u64`
+/// length, then its type's wire tag. A body column adds
+/// [`BODY_PATH_SOURCE_TAG`], its path's key count, and each key behind a `u64`
+/// length. An attribute column ends at its type tag, so no body column has the
+/// bytes of one.
 fn declared_column_bytes(column: &DeclaredColumn) -> Vec<u8> {
     let mut out = Vec::new();
     push_u64(&mut out, column.key.len());
     out.extend_from_slice(column.key.as_bytes());
     out.push(declared_type_tag(column.ty));
+    if let Some(path) = column.body_path() {
+        out.push(BODY_PATH_SOURCE_TAG);
+        push_u64(&mut out, path.len());
+        for key in path {
+            push_u64(&mut out, key.len());
+            out.extend_from_slice(key.as_bytes());
+        }
+    }
     out
 }
 
@@ -1660,6 +1677,7 @@ impl<'a> ByteReader<'a> {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use ravel_logseg::body_path::BodyPathType;
     use uuid::Uuid;
 
     use super::*;
@@ -3481,6 +3499,17 @@ mod tests {
                     DeclaredColumn::new("http.method", DeclaredType::Str),
                 ],
             ),
+            (
+                "moved to a body path",
+                vec![
+                    status.clone(),
+                    DeclaredColumn::from_body_path(
+                        "http.route",
+                        vec!["http.route".to_owned()],
+                        BodyPathType::Str,
+                    ),
+                ],
+            ),
         ];
         for (what, observed) in &changed {
             let err = pending_for(&token, &key, tenant)
@@ -3513,6 +3542,90 @@ mod tests {
                 .expect("the same set redeems in any order and with repeats");
             assert_eq!(redeemed, cursor);
         }
+    }
+
+    fn body_column(path: &[&str], ty: BodyPathType) -> DeclaredColumn {
+        let path = path.iter().map(|key| (*key).to_owned()).collect();
+        DeclaredColumn::from_body_path("user", path, ty)
+    }
+
+    /// A cursor over a body column redeems against the same column and expires
+    /// when its path or its source changes under the same name and type.
+    ///
+    /// FLIP: `declared_column_bytes` without the body path block passes every
+    /// case; with the keys joined and no length before each, the cases whose
+    /// keys join to the same text.
+    #[test]
+    fn a_changed_body_path_is_expired() {
+        let tenant = TenantHash([0x65u8; 16]);
+        let key = test_key();
+        let pinned = vec![body_column(&["ab", "c"], BodyPathType::Str)];
+        let mut cursor = sample_cursor(tenant);
+        cursor.declared_column_set_digest = declared_column_set_digest(&pinned);
+        let token = cursor.encode(&key).expect("encodes");
+        let confirm = |observed: &[DeclaredColumn]| {
+            pending_for(&token, &key, tenant)
+                .confirm(
+                    NOW_NS,
+                    &pinned_erasure(&cursor),
+                    observed,
+                    SAMPLE_SEGMENTS,
+                    SegmentSetPin::Required,
+                )
+                .map(|confirmed| confirmed.cursor)
+        };
+        assert_eq!(confirm(&pinned), Ok(cursor.clone()));
+        for (what, observed) in [
+            ("another path", body_column(&["other"], BodyPathType::Str)),
+            (
+                "the same text, split elsewhere",
+                body_column(&["a", "bc"], BodyPathType::Str),
+            ),
+            (
+                "the same text, one key",
+                body_column(&["abc"], BodyPathType::Str),
+            ),
+            (
+                "one key with a dot",
+                body_column(&["ab.c"], BodyPathType::Str),
+            ),
+            ("another type", body_column(&["ab", "c"], BodyPathType::I64)),
+            (
+                "an attribute",
+                DeclaredColumn::new("user", DeclaredType::Str),
+            ),
+        ] {
+            assert_eq!(confirm(&[observed]), Err(CursorError::Expired), "{what}");
+        }
+    }
+
+    fn digest_hex(columns: &[DeclaredColumn]) -> String {
+        blake3::Hash::from_bytes(declared_column_set_digest(columns))
+            .to_hex()
+            .to_string()
+    }
+
+    /// The digest of an attribute list is the one the build before body columns
+    /// computed, so a cursor over such a list survives the upgrade.
+    ///
+    /// FLIP: an encoding that adds a source byte to an attribute column too
+    /// changes the digest.
+    #[test]
+    fn an_attribute_list_digest_is_pinned() {
+        let columns = [
+            DeclaredColumn::new("http.status_code", DeclaredType::I64),
+            DeclaredColumn::new("http.route", DeclaredType::Str),
+            DeclaredColumn::new("error", DeclaredType::Bool),
+            DeclaredColumn::new("raw", DeclaredType::Bytes),
+        ];
+        assert_eq!(
+            digest_hex(&columns),
+            "e6efb353189a370a3be19a50d12d724cbd06ee1376fa7d0da1d9d05bb83b0c13"
+        );
+        assert_eq!(
+            digest_hex(&[]),
+            "eec4185105fcab7754208b3efc32ec31d7c74907a5f4bf3b71c48b8f568484a0"
+        );
     }
 
     /// A declared column set of 4,000 keys of 90 bytes each mints a token

@@ -239,6 +239,10 @@ is also in the 0.42.0 image the quickstart pins. Query surfaces serve in
   and restarted the server
   ([Count index switches](docs/guides/operations/configuration.md#count-index-switches),
   [the shapes it serves](docs/query-engine.md#the-sql-shortcut---count-index-reads)).
+- A field inside a JSON log body is a typed column of `logs` once an operator
+  declares its path with `ravel-cli body-path declare`, for logs stored before
+  the declaration too (builds after 0.42.0;
+  [log body path columns](docs/guides/query.md#log-body-path-columns)).
 - PromQL reads logs through the reserved `ravel_log_lines` and
   `ravel_log_bytes` names
   ([PromQL over logs](docs/guides/query.md#promql-over-logs)).

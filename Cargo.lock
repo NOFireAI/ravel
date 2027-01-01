@@ -5116,6 +5116,7 @@ dependencies = [
  "blake3",
  "humantime",
  "proptest",
+ "ravel-logseg",
  "ravel-query",
  "ravel-sql",
  "ravel-types",

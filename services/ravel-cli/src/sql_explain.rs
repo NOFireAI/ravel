@@ -16,15 +16,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use ravel_catalog::{Catalog, CatalogConfig, DeclaredColumnType, read_config_values};
+use ravel_catalog::{Catalog, CatalogConfig, read_config_values};
 use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask};
 use ravel_query::{LogSegmentFetcher, SegmentFetcher};
 use ravel_server::config::{
     DEFAULT_SQL_MAX_QUERY_BYTES, HostProfile, PerformanceFlags, resolve_performance_defaults,
 };
+use ravel_server::declared_columns::tenant_columns;
 use ravel_sql::{
-    DeclaredColumn, DeclaredType, ParquetPlan, PinnedLanes, PinnedPlanInputs, SpanSegmentFetcher,
-    SqlConfig, SqlError, SqlExecutor, SqlRequest, StaticDeclaredColumns, validate_query,
+    DeclaredColumn, ParquetPlan, PinnedLanes, PinnedPlanInputs, SpanSegmentFetcher, SqlConfig,
+    SqlError, SqlExecutor, SqlRequest, StaticDeclaredColumns, validate_query,
 };
 use ravel_types::accounting::QueryAccounting;
 use ravel_types::{TenantHash, TenantId, TimeRange};
@@ -253,9 +254,12 @@ fn executor(
     .with_declared_column_source(Arc::new(StaticDeclaredColumns::new(declared))))
 }
 
-/// The tenant's durable typed attribute columns (ADR-0090). A server's
-/// `--typed-attr-columns` base is not visible from here, so a tenant with no
-/// durable declaration plans against the zero-declaration `logs` schema.
+/// The tenant's declared `logs` columns as a server resolves them from its
+/// config record: the typed attribute columns (ADR-0090), then the body path
+/// columns (ADR-5699). A server's `--typed-attr-column` base is not visible from
+/// here, so a tenant whose record has no attribute list has no attribute columns
+/// in this plan. A record with a refused list is an error here; a server serves
+/// its last good list instead, which this command does not have.
 async fn durable_declared_columns(
     store: &dyn ObjectStoreBackend,
     tenant_hash: &TenantHash,
@@ -263,29 +267,66 @@ async fn durable_declared_columns(
     let config = read_config_values(store, tenant_hash)
         .await
         .context("failed to read the tenant config record")?;
-    let columns = config
-        .and_then(|config| config.typed_attr_columns)
-        .unwrap_or_default();
-    Ok(columns
-        .iter()
-        .map(|column| {
-            DeclaredColumn::new(
-                column.key.clone(),
-                match column.ty {
-                    DeclaredColumnType::Str => DeclaredType::Str,
-                    DeclaredColumnType::I64 => DeclaredType::I64,
-                    DeclaredColumnType::Bool => DeclaredType::Bool,
-                    DeclaredColumnType::Bytes => DeclaredType::Bytes,
-                },
-            )
-        })
-        .collect())
+    Ok(tenant_columns(config.as_ref(), &[])
+        .context("the tenant config record's declared logs columns are not usable")?
+        .columns)
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use ravel_catalog::{
+        DeclaredBodyPath, DeclaredColumnType, DeclaredTypedColumn, StorageLayoutWrite,
+        TenantConfig, TenantLifecycleState, set_tenant_config,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_server::declared_columns::TenantConfigDeclaredColumns;
+    use ravel_server::typed_attr_config::TypedAttrColumnConfig;
+    use ravel_sql::DeclaredColumnSource;
+
+    /// The columns this command plans with are the ones a server without flag
+    /// columns serves for the same record.
+    ///
+    /// FLIP: reading `typed_attr_columns` alone leaves out the body column.
+    #[tokio::test]
+    async fn the_declared_columns_are_the_servers() {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let tenant = TenantId::new("acme").hash();
+        let mut config = TenantConfig {
+            typed_attr_columns: Some(vec![DeclaredTypedColumn {
+                key: "http.status".to_string(),
+                ty: DeclaredColumnType::I64,
+            }]),
+            ..TenantConfig::new(TenantLifecycleState::Active)
+        };
+        config
+            .set_body_paths(
+                vec![DeclaredBodyPath {
+                    path: vec!["user".to_string(), "id".to_string()],
+                    ty: DeclaredColumnType::Str,
+                    name: "user_id".to_string(),
+                }],
+                StorageLayoutWrite::ReadersRolledOut,
+            )
+            .expect("a valid body path");
+        set_tenant_config(store.as_ref(), &tenant, &config, 1)
+            .await
+            .expect("store the record");
+
+        let here = durable_declared_columns(store.as_ref(), &tenant)
+            .await
+            .expect("a usable record");
+        let server =
+            TenantConfigDeclaredColumns::new(TypedAttrColumnConfig::default(), Arc::clone(&store));
+        assert_eq!(here, server.declared_columns(tenant, 1).await);
+        assert_eq!(
+            here.iter()
+                .map(|column| (column.name(), column.body_path().map(<[String]>::len)))
+                .collect::<Vec<_>>(),
+            [("http.status", None), ("user_id", Some(2))]
+        );
+    }
 
     #[test]
     fn query_memory_limit_uses_server_defaults_and_honors_overrides() {

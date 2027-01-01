@@ -13,8 +13,9 @@
 //! array, never as a dotted string: a key may contain a dot.
 //!
 //! The ingest log flush extracts a declared path only while `rlog` is active at
-//! version 6, `maintain migrate --body-paths` adds the column to stored objects,
-//! and no query reads it yet; the commands say so.
+//! version 6, and `maintain migrate --body-paths` adds the column to stored
+//! objects. A `logs` query reads the column where an object has it and the body
+//! text where it does not.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -204,7 +205,9 @@ fn when_it_applies(out: &mut dyn Write) -> anyhow::Result<()> {
         "note: ingest copies declared body paths into the log objects it writes only while \
          `rlog` is active at version 6 (see `ravel-cli compat status`), and about 60 seconds \
          after a change. `ravel-cli maintain migrate --body-paths` adds the columns to objects \
-         already stored. No query reads the columns yet"
+         already stored. A server serves the new list of columns within about 60 seconds. For an \
+         object without a column, a query reads the values from the body text: the same answer, \
+         at a higher cost"
     )?;
     Ok(())
 }

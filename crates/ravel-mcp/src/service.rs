@@ -76,6 +76,9 @@ pub struct DescribedColumn {
     /// The Arrow type, in Arrow's display form.
     pub data_type: String,
     pub nullable: bool,
+    /// The object keys, outermost first, of the log body path the column reads.
+    /// `None` for a fixed column and for a declared attribute column.
+    pub body_path: Option<Vec<String>>,
 }
 
 /// One metric family from the tenant's metadata record.
@@ -105,7 +108,8 @@ pub struct DescribeOutcome {
     pub table: String,
     /// The table's fixed columns, in schema order.
     pub fixed_columns: Vec<DescribedColumn>,
-    /// The tenant's declared typed attribute columns, in declaration order.
+    /// The tenant's declared columns in schema order: the typed attribute
+    /// columns, then the body path columns.
     pub declared_columns: Vec<DescribedColumn>,
     /// The same declared set in the form a cursor pins and
     /// [`crate::cursor::PendingRedemption::confirm`] compares.

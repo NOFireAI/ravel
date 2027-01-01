@@ -671,8 +671,10 @@ name. It is a message of its own and not a kind of `TypedAttrColumn`, so code
 that reads `typed_attr_columns` cannot take one for an attribute key. The log
 flush reads the declaration and copies the values into columns of an RLOG 6
 object ([ingest.md](ingest.md#declared-body-paths-adr-5699)). `ravel-cli maintain
-migrate --body-paths` reads it to add the columns to stored objects. No fold,
-compaction or query reads it: every other rewrite of log objects takes its body
+migrate --body-paths` reads it to add the columns to stored objects. The query
+path of the server and `ravel-cli sql explain` read it for the columns of `logs`
+([query-engine.md](query-engine.md#declared-body-columns-adr-5699)). No fold or
+compaction reads it: every other rewrite of log objects takes its body
 paths from what its inputs list
 ([log-segment-format.md](log-segment-format.md#rewrites)).
 

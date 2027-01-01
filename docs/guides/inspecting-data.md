@@ -1968,8 +1968,11 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   at the count `/api/v1/sql` gives it. Other statements keep the
   `--sql-partitions` count, and `--sql-aggregate-partitions 0` is refused before
   any store request. A tenant's durable typed attribute columns
-  (`typed-attr-column set`) are read from its config record; columns declared
-  only by a server's `--typed-attr-column` or `--typed-attr-column-tenant`
+  (`typed-attr-column set`) and its
+  [log body paths](operations/configuration.md#declared-log-body-paths)
+  (`body-path declare`) are read from its config record. A record whose stored
+  list is not valid fails the command, where a server falls back to an earlier
+  list or to its flags. Columns declared only by a server's `--typed-attr-column` or `--typed-attr-column-tenant`
   flags are not visible to this command.
 - Parquet tables are not supported. The command installs no Parquet
   sources, so a Parquet table is never registered in its session and a

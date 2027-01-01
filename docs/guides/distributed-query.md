@@ -155,7 +155,10 @@ Two nodes that disagree cost more than parallelism:
   endpoint with no location, so a client behind a balancer can redeem it on
   any node. A node that does not hold the key that the ticket was minted
   under answers `DoGet` with `invalid_argument` ("malformed flight ticket").
-  That is a client-visible query failure.
+  That is a client-visible query failure. During an upgrade from release 0.42.0
+  the same message has a second cause: a node on that release cannot read a
+  ticket of a tenant with
+  [declared log body paths](operations/configuration.md#declared-log-body-paths).
 - SQL slice tickets between two such nodes fail the MAC of the worker, and
   those slices fall back to the coordinator.
 

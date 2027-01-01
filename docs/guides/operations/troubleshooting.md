@@ -2074,26 +2074,32 @@ no such header.
 
 **Symptom.** `ravel_typed_attr_columns_stale_fallback_total` climbs steadily.
 
-**Cause.** The tenant config object is unreadable, so the typed attribute
-column declarations in effect are not the ones written.
+**Cause.** The tenant config object is unreadable, or a list in it is not
+valid, so the typed attribute columns and log body paths in effect are not the
+ones written.
 
 **Confirm.** The counter, labeled by mode, on `/metrics`.
 `ravel-cli typed-attr-column show <tenant>` reads the durable record directly
-and shows whether it is present, empty or absent.
+and shows whether it is present, empty or absent. `ravel-cli body-path list
+--tenant <tenant>` shows the log body paths of the same record.
 
-**Action.** Fix the read failure if the counter keeps climbing. A brief rise
+**Action.** Fix the read failure if the counter keeps climbing. If the record
+reads but holds a list that is not valid, write the list again with `ravel-cli
+typed-attr-column set`, or remove the body path that is not valid with
+`ravel-cli body-path remove`. A brief rise
 immediately after a config write is expected, because resolution is
 cache-aside on a 60 second horizon.
 
 ### Replicas disagree on columns
 
 **Symptom.** Two replicas answer the same query against different typed
-attribute columns.
+attribute columns or log body path columns.
 
-**Cause.** A `typed-attr-column set` is propagating. Resolution is per tenant
-on a 60 second staleness horizon.
+**Cause.** A `typed-attr-column set`, or a `body-path declare` or `remove`, is
+propagating. Resolution is per tenant on a 60 second staleness horizon.
 
-**Confirm.** `ravel-cli typed-attr-column show <tenant>` shows the durable
+**Confirm.** `ravel-cli typed-attr-column show <tenant>` and `ravel-cli body-path
+list --tenant <tenant>` show the durable
 state. The divergence closes within the horizon.
 
 **Action.** Wait out the horizon. If the divergence does not close, treat it

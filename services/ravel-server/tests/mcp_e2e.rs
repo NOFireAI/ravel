@@ -2325,6 +2325,7 @@ mod with_mcp {
                         name: format!("pad_{index:04}_{}", "x".repeat(100)),
                         data_type: "Utf8".to_string(),
                         nullable: true,
+                        body_path: None,
                     }
                 }));
             }

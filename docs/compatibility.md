@@ -257,10 +257,10 @@ compaction, `migrate` with its part re-encode, the erasure rewrite, the audit
 and legal-hold writers and the alert evaluator write 6 in a process that reads
 `sys/compat`, and a bucket that holds objects at both versions reads and
 compacts as one. Nothing needs a rewrite: a version 5 object stays valid.
-Activating it changes no answer today: from then on the ingest log flush copies
+Activating it changes no answer: from then on the ingest log flush copies
 the body paths a tenant declares into columns
-([ingest.md](ingest.md#declared-body-paths-adr-5699)), and no query of this
-build reads one. Compaction, `migrate` and the erasure rewrite carry the paths
+([ingest.md](ingest.md#declared-body-paths-adr-5699)), and a query reads the
+column where an object has it and the body text where it does not. Compaction, `migrate` and the erasure rewrite carry the paths
 their inputs list ([log-segment-format.md](log-segment-format.md#rewrites)), and
 `ravel-cli maintain migrate --body-paths` adds the declared ones to stored
 objects; the alert, audit and legal-hold writers are given none.

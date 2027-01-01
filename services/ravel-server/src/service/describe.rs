@@ -156,6 +156,9 @@ pub struct DescribeColumn {
     /// The Arrow type's display form, e.g. `Int64`.
     pub data_type: String,
     pub nullable: bool,
+    /// The object keys, outermost first, of the log body path the column reads.
+    /// `None` for a fixed column and for a declared attribute column.
+    pub body_path: Option<Vec<String>>,
 }
 
 /// One metric family from the tenant's metric metadata record.
@@ -206,18 +209,19 @@ pub struct DescribeData {
     pub table: &'static str,
     /// The table's fixed columns, in schema order.
     pub fixed_columns: Vec<DescribeColumn>,
-    /// The tenant's declared typed attribute columns, in declaration order,
-    /// which is the order they follow the fixed columns in. Logs only; empty
-    /// for the other signals and for a tenant that declares none.
+    /// The tenant's declared columns in schema order, after the fixed columns:
+    /// its typed attribute columns in declaration order, then its body path
+    /// columns in declaration order. Logs only; empty for the other signals and
+    /// for a tenant that declares none.
     pub declared_columns: Vec<DescribeColumn>,
     pub indexed_keys: IndexedKeys,
     /// `indexed_keys` comes from an earlier copy of the tenant configuration
     /// whose refresh failed. Set for [`Reads::NoCatalog`] only.
     #[cfg(feature = "mcp")]
     pub(crate) key_index_stale: bool,
-    /// The declared column set as the tenant configuration states it, the
-    /// form a D5 cursor pins and compares on redemption. `declared_columns`
-    /// above is the same set rendered as schema columns.
+    /// The declared column set, attributes and body paths, as the SQL executor
+    /// plans with it, the form a D5 cursor pins and compares on redemption.
+    /// `declared_columns` above is the same set rendered as schema columns.
     pub declared_column_set: Vec<ravel_sql::DeclaredColumn>,
     /// One page of families, ordered by name in byte order. Empty for a
     /// non-metrics signal.
@@ -623,11 +627,18 @@ async fn describe(
                     key_index
                 }
             };
-            let declared = ravel_sql::logs_schema_with_declared(&declared_set)
+            let schema = ravel_sql::checked_logs_schema(&declared_set).map_err(|err| {
+                ServiceError::from_sql(ravel_sql::SqlError::from(err), tenant_hash)
+            })?;
+            let declared = schema
                 .fields()
                 .iter()
                 .skip(ravel_sql::FIRST_DECLARED_COL)
-                .map(|field| column(field.name(), field.data_type(), field.is_nullable()))
+                .zip(&declared_set)
+                .map(|(field, declared)| DescribeColumn {
+                    body_path: declared.body_path().map(<[String]>::to_vec),
+                    ..column(field.name(), field.data_type(), field.is_nullable())
+                })
                 .collect();
             (declared_set, declared, tenant_key_index(key_index))
         }
@@ -705,6 +716,7 @@ fn column(name: &str, data_type: &impl std::fmt::Display, nullable: bool) -> Des
         name: name.to_string(),
         data_type: data_type.to_string(),
         nullable,
+        body_path: None,
     }
 }
 

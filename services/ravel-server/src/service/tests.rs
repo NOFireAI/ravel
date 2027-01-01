@@ -2659,11 +2659,13 @@ mod describe_data {
                     name: "service.version".to_string(),
                     data_type: "Dictionary(Int32, Utf8)".to_string(),
                     nullable: true,
+                    body_path: None,
                 },
                 DescribeColumn {
                     name: "http.status".to_string(),
                     data_type: "Int64".to_string(),
                     nullable: true,
+                    body_path: None,
                 },
             ]
         );
@@ -2721,6 +2723,50 @@ mod describe_data {
                 source: IndexedKeysSource::TenantKeyIndex,
             }
         );
+    }
+
+    /// A body column is listed with the declared columns, in declaration order
+    /// and with the keys of its path, and is no indexed key. FLIP: answer
+    /// `body_path: None` for every column and the first `assert_eq!` fails.
+    #[tokio::test]
+    async fn logs_declared_columns_name_the_path_of_a_body_column() {
+        let path = vec!["user".to_string(), "user.id".to_string()];
+        let declared = StaticDeclaredColumns::new(vec![
+            DeclaredColumn::new("service.version", DeclaredType::Str),
+            DeclaredColumn::from_body_path(
+                "user_id",
+                path.clone(),
+                ravel_logseg::body_path::BodyPathType::I64,
+            ),
+        ])
+        .with_key_index(KeyIndexDeclaration {
+            columns: vec!["service.version".to_string()],
+            trace_id: false,
+        });
+        let h = describe_harness(QueryConcurrencyLimit::Unlimited, declared);
+        let logs = h
+            .service
+            .describe_data(h.tenant_hash, &request("logs"))
+            .await
+            .expect("logs");
+        assert_eq!(
+            logs.declared_columns,
+            vec![
+                DescribeColumn {
+                    name: "service.version".to_string(),
+                    data_type: "Dictionary(Int32, Utf8)".to_string(),
+                    nullable: true,
+                    body_path: None,
+                },
+                DescribeColumn {
+                    name: "user_id".to_string(),
+                    data_type: "Int64".to_string(),
+                    nullable: true,
+                    body_path: Some(path),
+                },
+            ]
+        );
+        assert_eq!(logs.indexed_keys.keys, ["service.version"]);
     }
 
     /// The ingest watermark is the greatest ingest hour over every resolved
