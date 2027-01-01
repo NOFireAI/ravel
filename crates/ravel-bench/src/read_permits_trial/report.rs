@@ -59,19 +59,19 @@ pub struct Rule {
     /// The write modes whose acknowledgements are judged.
     judged_writes: &'static [Writes],
     /// A write p99 this much above one permit's holds whatever the ratio.
-    write_p99_slack_ms: f64,
+    write_p99_slack_ms: Option<f64>,
 }
 
 impl Rule {
     pub const METRICS: Rule = Rule {
         query_p50: QUERY_P50_RATIO,
         judged_writes: &[Writes::Strict, Writes::Buffered],
-        write_p99_slack_ms: 0.0,
+        write_p99_slack_ms: None,
     };
     pub const LOGS: Rule = Rule {
         query_p50: LOGS_QUERY_P50_RATIO,
         judged_writes: &[Writes::Buffered],
-        write_p99_slack_ms: LOGS_WRITE_P99_SLACK_MS,
+        write_p99_slack_ms: Some(LOGS_WRITE_P99_SLACK_MS),
     };
 
     pub fn of(signal: TrialSignal) -> Rule {
@@ -87,20 +87,23 @@ impl Rule {
 struct Limit {
     ratio: f64,
     /// Two permits this much above one hold whatever `ratio` says.
-    slack_ms: f64,
+    slack_ms: Option<f64>,
 }
 
 impl Limit {
     fn ratio(ratio: f64) -> Self {
         Limit {
             ratio,
-            slack_ms: 0.0,
+            slack_ms: None,
         }
     }
 
     /// The limit on the ratio when one permit measured `one` ms.
     fn at(self, one: f64) -> f64 {
-        self.ratio.max((one + self.slack_ms) / one)
+        match self.slack_ms {
+            Some(slack) => self.ratio.max((one + slack) / one),
+            None => self.ratio,
+        }
     }
 }
 

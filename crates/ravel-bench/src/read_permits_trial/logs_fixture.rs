@@ -79,7 +79,9 @@ impl LogsFixtureConfig {
 /// What one part holds, read back from the compacted object.
 struct PartFigures {
     stored_bytes: u64,
-    /// Uncompressed bytes of the part's pages, by block.
+    /// Uncompressed bytes of all the part's pages.
+    page_bytes: u64,
+    /// The same by block, without the dictionary pages a row group shares.
     block_bytes: Vec<u64>,
     /// Bytes of the lines' bodies, and the lines that hold [`WORD`], as
     /// generated.
@@ -119,7 +121,7 @@ pub(super) async fn build(dir: &Path, config: &LogsFixtureConfig) -> anyhow::Res
             "blocks_at_or_above_the_inline_floor": gated,
             "block_uncompressed_bytes_min_max": extremes(blocks())?,
             "body_bytes": total(|p| p.body_bytes),
-            "uncompressed_bytes": blocks().sum::<u64>(),
+            "uncompressed_bytes": total(|p| p.page_bytes),
             "stored_bytes": total(|p| p.stored_bytes),
             "part_bytes_min_max": extremes(parts.iter().map(|p| p.stored_bytes))?,
             "query": query,
@@ -177,9 +179,11 @@ async fn build_part(
         bucket.series = bucket.series.max(streams);
     }
     let compacted = compact_one_part(&bucket, &place, window, lines as u64).await?;
+    let (page_bytes, block_bytes) = uncompressed_bytes(&compacted.data)?;
     let figures = PartFigures {
         stored_bytes: compacted.data.len() as u64,
-        block_bytes: block_bytes(&compacted.data)?,
+        page_bytes,
+        block_bytes,
         body_bytes,
         with_word,
     };
@@ -266,10 +270,11 @@ fn flush_object(
     Ok((L0Object::of(&record, data)?, size, streams.len()))
 }
 
-/// The uncompressed page bytes of each block of a part, the size the scan gives
-/// the read gate for the largest of them
-/// (`ravel_query::log_fetcher::max_block_uncompressed_len`).
-fn block_bytes(part: &[u8]) -> anyhow::Result<Vec<u64>> {
+/// The uncompressed bytes of a part's pages, all of them and by block. The read
+/// gate's job size for every block of a part is at least its largest block's
+/// figure here (`max_block_uncompressed_len` in `ravel_query`'s
+/// `log_fetcher.rs`, which adds the dictionary pages).
+fn uncompressed_bytes(part: &[u8]) -> anyhow::Result<(u64, Vec<u64>)> {
     let footer = footer::open(part)?;
     ensure!(
         footer.level == 1,
@@ -278,13 +283,18 @@ fn block_bytes(part: &[u8]) -> anyhow::Result<Vec<u64>> {
     );
     let directories = RlogReader::<[u8]>::decode_directories(part, &RlogConfig::default())?;
     let mut blocks = vec![0u64; usize::try_from(footer.block_count)?];
+    let mut dictionaries = 0;
     for group in &directories.page_dir().groups {
-        for page in group.chunks.iter().flat_map(|c| &c.pages) {
-            let block = (group.first_block + page.block) as usize;
-            *blocks.get_mut(block).context("a page of no block")? += page.uncomp_len;
+        for chunk in &group.chunks {
+            let dictionary = chunk.dict_page();
+            dictionaries += dictionary.map_or(0, |d| d.uncomp_len);
+            for page in chunk.pages.iter().skip(usize::from(dictionary.is_some())) {
+                let block = (group.first_block + page.block) as usize;
+                *blocks.get_mut(block).context("a page of no block")? += page.uncomp_len;
+            }
         }
     }
-    Ok(blocks)
+    Ok((dictionaries + blocks.iter().sum::<u64>(), blocks))
 }
 
 /// Refuses an answer that a count index or an object's statistics gave, or for
