@@ -23,7 +23,7 @@ use ravel_logseg::{
     AttrValue, BloomScope, BodyPathColumn, BodyPathSource, BodyPathType, ColumnSelection,
     ColumnarLogBatch, DynCells, FieldSel, FieldType, LogRecord, LogSegError, LogStreamId,
     ObjectIdentity, Predicate, RlogConfig, RlogReader, RlogWriter, RunColumn, RunLogBatch,
-    read_section, stream_attrs_bytes,
+    WordTree, read_section, stream_attrs_bytes,
 };
 
 const T0: i64 = 1_700_000_000_000_000_000;
@@ -1249,5 +1249,250 @@ fn a_path_or_body_selection_is_decided_by_the_object_and_the_type() {
             has_column,
             "{name}: {s:?}"
         );
+    }
+}
+
+// --- predicate arms -----------------------------------------------------------
+
+/// Two records a block.
+fn two_a_block() -> RlogConfig {
+    RlogConfig {
+        block_target_records: 2,
+        ..RlogConfig::default()
+    }
+}
+
+/// Eight records in four blocks. Block `b` holds `{"k":b,"s":"v b"}` and a
+/// record whose `k` and `s` have the other type. The attributes named `k`,
+/// `s` and as the two paths are encoded hold values no body has.
+fn typed_records() -> Vec<LogRecord> {
+    (0..8)
+        .map(|i| {
+            let block = i / 2;
+            let body = if i % 2 == 0 {
+                format!(r#"{{"k":{block},"s":"v {block}"}}"#)
+            } else {
+                format!(r#"{{"k":"v {block}","s":{block}}}"#)
+            };
+            let names = ["k".to_string(), "s".to_string()]
+                .into_iter()
+                .chain([encode_body_path(&["k"]), encode_body_path(&["s"])])
+                .chain([
+                    format!("{BODY_COLUMN_PREFIX}{}", encode_body_path(&["k"])),
+                    format!("{BODY_COLUMN_PREFIX}{}", encode_body_path(&["s"])),
+                ]);
+            let attrs = names
+                .enumerate()
+                .map(|(n, name)| {
+                    let value = if n % 2 == 0 {
+                        AttrValue::I64(900)
+                    } else {
+                        AttrValue::Str("attribute".into())
+                    };
+                    (name, value)
+                })
+                .collect();
+            rec(i, &body, attrs)
+        })
+        .collect()
+}
+
+/// The object of [`typed_records`] with `paths` listed, every attribute and
+/// path indexed.
+fn typed_object(shape: Shape, version: u16, paths: &[(&str, BodyPathType)]) -> Vec<u8> {
+    let paths: Vec<BodyPathColumn> = paths
+        .iter()
+        .map(|(key, ty)| BodyPathColumn {
+            postings: true,
+            ..column(&[*key], *ty)
+        })
+        .collect();
+    let records = typed_records();
+    let indexed = records[0].attrs.iter().map(|(n, _)| n.clone()).collect();
+    let mut w = writer(two_a_block(), version, &paths).with_indexed_fields(indexed);
+    push(&mut w, shape, &records);
+    let object = w.finish().expect("finish");
+    assert_eq!(open(&object).expect("open").block_count, 4);
+    object
+}
+
+/// The blocks left after the skip index, POSTINGS and BLOOM, and the rows, of
+/// a scan of `object` with `prune` as its prune arm.
+fn pruned(object: &[u8], content: &Predicate, prune: &[Predicate]) -> ([u32; 3], Vec<i64>) {
+    let cfg = two_a_block();
+    let reader = RlogReader::new(object, &cfg).expect("reader");
+    let (rows, stats) = reader.scan_pruned(content, prune).expect("scan");
+    assert!(!stats.postings_degraded && !stats.bloom_degraded);
+    (
+        [
+            stats.blocks_after_skip,
+            stats.blocks_after_postings,
+            stats.blocks_after_bloom,
+        ],
+        rows.iter().map(|r| r.ts_ns - T0).collect(),
+    )
+}
+
+/// A prune arm on a body path reads the index entries of the column of its full
+/// `(path, type)` pair, and nothing else: an object without the pair keeps every
+/// block, whatever other type it lists the path at and whatever its attributes
+/// are called.
+#[test]
+fn a_body_path_arm_prunes_only_the_object_that_lists_the_pair() {
+    use BodyPathType::{I64, Str};
+    let field = |key: &str| FieldSel::BodyPath(path(&[key]));
+    let range = |min: i64, max: i64| Predicate::NumRange {
+        field: field("k"),
+        ty: FieldType::I64,
+        min: Some(min as u64),
+        max: Some(max as u64),
+    };
+    let not_eq = |value| Predicate::NumNotEq {
+        field: field("k"),
+        value,
+    };
+    let equals = |key: &str, value: &str| Predicate::Equals {
+        field: field(key),
+        value: AttrValue::Str(value.into()),
+    };
+    let all = |blocks: &[usize]| -> Vec<i64> {
+        blocks
+            .iter()
+            .flat_map(|b| [2 * *b as i64, 2 * *b as i64 + 1])
+            .collect()
+    };
+    let every = || ([4, 4, 4], all(&[0, 1, 2, 3]));
+    // Each arm with what the object listing all four pairs answers.
+    let cases = [
+        (range(1, 2), ([2, 2, 2], all(&[1, 2]))),
+        (range(2, 2), ([1, 1, 1], all(&[2]))),
+        (range(900, 900), ([0, 0, 0], vec![])),
+        (not_eq(3), ([3, 3, 3], all(&[0, 1, 2]))),
+        (not_eq(900), every()),
+        (equals("s", "v 1"), ([4, 1, 1], all(&[1]))),
+        (equals("s", "attribute"), ([4, 0, 0], vec![])),
+        // The path's i64 column beside the str one does not hide it.
+        (equals("k", "v 3"), ([4, 1, 1], all(&[3]))),
+    ];
+    let content = Predicate::And(Vec::new());
+    for shape in SHAPES {
+        let listed = typed_object(
+            shape,
+            VERSION_6,
+            &[("k", I64), ("k", Str), ("s", I64), ("s", Str)],
+        );
+        // `s` at i64 and `k` at neither: no arm above reads either column.
+        let other_type = typed_object(shape, VERSION_6, &[("s", I64)]);
+        let none = typed_object(shape, VERSION_6, &[]);
+        let v5 = typed_object(shape, VERSION, &[]);
+        for (arm, want) in &cases {
+            let arm = std::slice::from_ref(arm);
+            assert_eq!(pruned(&listed, &content, arm), *want, "{shape:?} {arm:?}");
+            for object in [&other_type, &none, &v5] {
+                assert_eq!(pruned(object, &content, arm), every(), "{shape:?} {arm:?}");
+            }
+        }
+        // The path at str only: its i64 arms prune nothing and its str arm does.
+        let str_only = typed_object(shape, VERSION_6, &[("k", Str)]);
+        let arm = |p: Predicate| pruned(&str_only, &content, &[p]);
+        assert_eq!(arm(range(1, 2)), every());
+        assert_eq!(arm(not_eq(3)), every());
+        assert_eq!(arm(equals("k", "v 3")), ([4, 1, 1], all(&[3])));
+
+        // An attribute selector of any of the names reads the attribute.
+        for name in [
+            "k".to_string(),
+            encode_body_path(&["k"]),
+            format!("{BODY_COLUMN_PREFIX}{}", encode_body_path(&["k"])),
+        ] {
+            let attribute = |value: i64| Predicate::NumRange {
+                field: FieldSel::Attr(name.clone()),
+                ty: FieldType::I64,
+                min: Some(value as u64),
+                max: Some(value as u64),
+            };
+            for object in [&listed, &none, &v5] {
+                assert_eq!(pruned(object, &content, &[attribute(900)]), every());
+                assert_eq!(
+                    pruned(object, &content, &[attribute(2)]),
+                    ([0, 0, 0], vec![])
+                );
+            }
+        }
+    }
+}
+
+/// An exact arm on a body path keeps the same rows whether the object has the
+/// column or the body text alone, under a selection that names neither, and
+/// BLOOM prunes for it only where it covers the column.
+#[test]
+fn a_body_path_content_arm_keeps_the_same_rows_in_every_object() {
+    let s = || FieldSel::BodyPath(path(&["s"]));
+    let k = || FieldSel::BodyPath(path(&["k"]));
+    let word = |w: &str| Predicate::HasWord {
+        field: s(),
+        word: w.into(),
+    };
+    let equals = |field, value| Predicate::Equals { field, value };
+    let tree = WordTree::And(vec![
+        WordTree::Leaf("v".into()),
+        WordTree::Not(Box::new(WordTree::Leaf("1".into()))),
+    ]);
+    // The arm, its rows, and the blocks a BLOOM covering `s` leaves.
+    let cases = [
+        (word("v"), vec![0, 2, 4, 6], 4),
+        (word("2"), vec![4], 1),
+        (word("attribute"), vec![], 0),
+        (
+            Predicate::AnyHasWord {
+                field: s(),
+                words: vec!["1".into(), "3".into()],
+            },
+            vec![2, 6],
+            2,
+        ),
+        (
+            Predicate::HasWordTree { field: s(), tree },
+            vec![0, 4, 6],
+            4,
+        ),
+        (equals(s(), AttrValue::Str("v 3".into())), vec![6], 1),
+        (equals(s(), AttrValue::Str("x".repeat(65))), vec![], 4),
+        (equals(s(), AttrValue::I64(3)), vec![7], 4),
+        (equals(k(), AttrValue::I64(3)), vec![6], 4),
+        (equals(k(), AttrValue::I64(900)), vec![], 4),
+        (equals(k(), AttrValue::Bool(true)), vec![], 4),
+        (equals(k(), AttrValue::F64(3.0)), vec![], 4),
+        (equals(k(), AttrValue::Bytes(vec![3])), vec![], 4),
+    ];
+    let cfg = two_a_block();
+    let listed = [
+        column(&["s"], BodyPathType::Str),
+        column(&["k"], BodyPathType::I64),
+    ];
+    let wrong = [column(&["s"], BodyPathType::I64)];
+    for (name, version, paths, scope, covered) in [
+        ("listed", VERSION_6, &listed[..], BloomScope::All, true),
+        ("no bloom", VERSION_6, &listed, BloomScope::Text, false),
+        ("other type", VERSION_6, &wrong, BloomScope::All, false),
+        ("no path", VERSION_6, &[], BloomScope::All, false),
+        ("version 5", VERSION, &[], BloomScope::All, false),
+    ] {
+        let mut w = writer(cfg, version, paths).with_bloom_scope(scope);
+        push(&mut w, Shape::Rows, &typed_records());
+        let object = w.finish().expect("finish");
+        let reader = RlogReader::new(&object, &cfg).expect("reader");
+        for (arm, want, blocks) in &cases {
+            let mut scan = reader
+                .scan_blocks(arm, &[], &ColumnSelection::fixed_only())
+                .expect("scan");
+            let mut got = Vec::new();
+            while let Some(rows) = scan.next_block(&object).expect("block") {
+                got.extend(rows.iter().map(|r| r.ts_ns - T0));
+            }
+            assert_eq!(got, *want, "{name}: {arm:?}");
+            let left = if covered { *blocks } else { 4 };
+            assert_eq!(scan.stats().blocks_after_bloom, left, "{name}: {arm:?}");
+        }
     }
 }

@@ -496,7 +496,19 @@ pub struct ResolvedRow {
 pub enum FieldSel {
     Body,
     SeverityText,
+    /// The attribute of this name. Never a body path's column, whatever the
+    /// name is.
     Attr(String),
+    /// The value at this path of object keys, outermost first, in the JSON body
+    /// (ADR-5699), at the type the arm's value has. Never an attribute, whatever
+    /// its name is.
+    ///
+    /// An object that lists the `(path, type)` pair holds the values in a
+    /// column, and the arm prunes by that column's index entries. Any other
+    /// object prunes nothing for the arm, one that lists the path at another
+    /// type included: its values are in the body text. In the exact `content`
+    /// channel a row of such an object is tested on its body text.
+    BodyPath(Vec<String>),
 }
 
 /// The boolean tree of a [`Predicate::HasWordTree`]. An empty `And` is true
@@ -585,7 +597,8 @@ pub enum Predicate {
         negated: bool,
     },
     /// Prune-only inclusive numeric range on a dynamic numeric column
-    /// (I64/F64/Bool), selected by attribute name and exact column type.
+    /// (I64/F64/Bool), selected by attribute name or body path and exact column
+    /// type.
     ///
     /// `min`/`max` are inclusive bounds in the same bit-pattern encoding
     /// [`crate::block::NumStat`] stores: an `i64` as its two's-complement `u64`,
@@ -615,8 +628,8 @@ pub enum Predicate {
         min: Option<u64>,
         max: Option<u64>,
     },
-    /// Prune-only `field <> value` on the attribute's dynamic `I64` column
-    /// (ADR-0095, prune-only not-equal amendment).
+    /// Prune-only `field <> value` on the attribute's or body path's dynamic
+    /// `I64` column (ADR-0095, prune-only not-equal amendment).
     ///
     /// Resolved like [`Predicate::NumRange`] with `ty` fixed to `I64`, and
     /// bound by the same contract: it drives block pruning ONLY, through the

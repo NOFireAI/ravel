@@ -173,6 +173,22 @@
 //!   fails resolution) -- is not extracted. A mismatched literal is never coerced
 //!   to fit.
 //!
+//! # How declared body columns are pushed (prune-only, ADR-5699)
+//!
+//! A body column is pushed in the shapes of the list above that end in the prune
+//! channel, as the same arms with [`FieldSel::BodyPath`] in place of
+//! [`FieldSel::Attr`]: its SQL name goes into no arm, so an attribute of that
+//! name is never pruned on. It gets nothing else. A `<>` on a `Str` and an `=` on
+//! an `I64` body column is no row filter and a `LIKE` no `Contains` arm, so each
+//! stays a residual filter above the scan, and no key is built, because a KEY_IDX
+//! field is known by its name alone (`body_columns_reach_the_prune_channel_only`).
+//! An object that does not list the column's `(path, type)` pair prunes nothing
+//! for the arm ([`ravel_logseg::field_dir::FieldDir::selected_column`]). The
+//! segment skip of [`crate::logs_stats_prune`] and the slice ticket read
+//! attribute arms only.
+//!
+//! # What the attribute arms inherit
+//!
 //! Two soundness caveats are inherited unchanged, not introduced here. The
 //! equality half inherits the POSTINGS-section-version decline (a section written
 //! before the #333 fix declines all equality pruning) and the over-conservative
@@ -292,7 +308,9 @@ use ravel_logseg::key_index::{KeyType, TRACE_ID_FIELD, key8_bytes, key8_i64, key
 use ravel_logseg::{AttrValue, BodyMatch, FieldSel, FieldType, Predicate, WordTree};
 use ravel_query::{KeyEquals, KeyIn};
 
-use crate::declared::{DeclaredColumn, DeclaredType, KeyIndexDeclaration, attribute_named};
+use crate::declared::{
+    DeclaredColumn, DeclaredSource, DeclaredType, KeyIndexDeclaration, attribute_named,
+};
 use crate::like_udf::{pushable_contains, pushable_like};
 use crate::logs_udf::HAS_WORD_UDF;
 use crate::spans_pushdown::hex_trace_id_literal;
@@ -318,13 +336,14 @@ pub struct LogsPushdown {
     /// '%literal%'` on a declared `Str` column as [`Predicate::Contains`],
     /// which never drops a row the SQL `LIKE` keeps.
     pub content: Vec<Predicate>,
-    /// Prune-only attribute equalities (`attrs['k'] = 'v'`), each a
-    /// `Predicate::Equals` on `FieldSel::Attr`. These drive POSTINGS block
-    /// pruning in `RlogReader::scan_pruned` and nothing else. They are never fed
-    /// to `content`: the reader's per-record `Equals` is a strict subset of the
-    /// merged-view SQL equality, so evaluating one exactly would drop a
-    /// resource/scope-only match. The merged residual stays the sole exact
-    /// evaluator, so pushdown stays `Inexact`. See the module doc.
+    /// Prune-only arms: attribute equalities (`attrs['k'] = 'v'`), each a
+    /// `Predicate::Equals` on `FieldSel::Attr`, and the comparisons of a declared
+    /// column, on `FieldSel::Attr` or, for a body column, `FieldSel::BodyPath`.
+    /// These drive block pruning in `RlogReader::scan_pruned` and nothing else.
+    /// They are never fed to `content`: the reader's per-record `Equals` is a
+    /// strict subset of the merged-view SQL equality, so evaluating one exactly
+    /// would drop a resource/scope-only match. The merged residual stays the
+    /// sole exact evaluator, so pushdown stays `Inexact`. See the module doc.
     pub prune: Vec<Predicate>,
     /// Prune-only exact-key equalities for the tier-1 KEY_IDX probe (ADR-2707
     /// decision 5): a declared I64/Str/Bytes column `=` a literal of exactly
@@ -835,18 +854,37 @@ fn is_fixed_log_column(name: &str) -> bool {
 /// `None` for a fixed name, a non-column expression (including a `Cast`-wrapped
 /// column), or a name outside the tenant's declared vocabulary.
 ///
-/// `None` for a body column too (ADR-5699): a [`Predicate`] names an attribute,
-/// so one built for a body column would prune and filter on the attribute of
-/// that name. Every pushdown of a declared column resolves it here, so a
-/// conjunct on a body column stays with the residual filter alone.
+/// `None` for a body column too (ADR-5699). Every channel but
+/// [`LogsPushdown::prune`] resolves a declared column here: a row filter and the
+/// exact `Contains` arm, since no conjunct on a body column is `Exact`, and the
+/// KEY_IDX keys, which name a field by a name that is an attribute's. The prune
+/// arms resolve through [`resolve_prunable`].
 fn resolve_declared<'a>(e: &Expr, declared: &'a [DeclaredColumn]) -> Option<&'a DeclaredColumn> {
-    let Expr::Column(c) = e else {
-        return None;
-    };
-    if is_fixed_log_column(&c.name) {
-        return None;
+    attribute_named(declared, declared_name(e)?)
+}
+
+/// The name of a bare `Expr::Column` that is not a fixed `logs` column.
+fn declared_name(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Column(c) if !is_fixed_log_column(&c.name) => Some(&c.name),
+        _ => None,
     }
-    attribute_named(declared, &c.name)
+}
+
+/// [`resolve_declared`] for an arm of the prune-only channel: the declared
+/// column of either source. Only what ends in [`LogsPushdown::prune`] may
+/// resolve here, with [`field_sel`] as the arm's field.
+fn resolve_prunable<'a>(e: &Expr, declared: &'a [DeclaredColumn]) -> Option<&'a DeclaredColumn> {
+    let name = declared_name(e)?;
+    declared.iter().find(|d| d.name() == name)
+}
+
+/// The selector of a declared column's values: the attribute, or the body path.
+fn field_sel(column: &DeclaredColumn) -> FieldSel {
+    match column.source() {
+        DeclaredSource::Attribute => FieldSel::Attr(column.name().to_string()),
+        DeclaredSource::BodyPath(path) => FieldSel::BodyPath(path.clone()),
+    }
 }
 
 /// A comparison (`<`, `<=`, `>`, `>=`, `=`, either operand order) against a
@@ -860,10 +898,10 @@ fn declared_comparison_predicate(
     declared: &[DeclaredColumn],
 ) -> Option<Predicate> {
     // Orient the comparison so `op`/`lit` describe `column op literal`.
-    let (dc, op, lit) = if let Some(dc) = resolve_declared(&be.left, declared) {
+    let (dc, op, lit) = if let Some(dc) = resolve_prunable(&be.left, declared) {
         (dc, be.op, be.right.as_ref())
     } else {
-        let dc = resolve_declared(&be.right, declared)?;
+        let dc = resolve_prunable(&be.right, declared)?;
         let op = match be.op {
             Operator::NotEq => Operator::NotEq,
             op => flip_op(op)?,
@@ -875,29 +913,29 @@ fn declared_comparison_predicate(
             let v = lit_i64(lit)?;
             if op == Operator::NotEq {
                 return Some(Predicate::NumNotEq {
-                    field: FieldSel::Attr(dc.name().to_string()),
+                    field: field_sel(dc),
                     value: v,
                 });
             }
             let (min, max) = int_range_bounds(op, v)?;
-            Some(num_range(dc.name(), FieldType::I64, min, max))
+            Some(num_range(dc, FieldType::I64, min, max))
         }
         DeclaredType::Bool => {
             let b = lit_bool(lit)?;
             let (min, max) = int_range_bounds(op, b as i64)?;
-            Some(num_range(dc.name(), FieldType::Bool, min, max))
+            Some(num_range(dc, FieldType::Bool, min, max))
         }
         DeclaredType::Str => {
             let value = str_eq_value(op, lit)?;
             Some(Predicate::Equals {
-                field: FieldSel::Attr(dc.name().to_string()),
+                field: field_sel(dc),
                 value,
             })
         }
         DeclaredType::Bytes => {
             let value = bytes_eq_value(op, lit)?;
             Some(Predicate::Equals {
-                field: FieldSel::Attr(dc.name().to_string()),
+                field: field_sel(dc),
                 value,
             })
         }
@@ -959,7 +997,7 @@ fn lit_id16(e: &Expr) -> Option<[u8; 16]> {
 /// equality index, no ordered range). Both bounds must be matching-type literals,
 /// or the whole shape declines.
 fn declared_between_predicate(bt: &Between, declared: &[DeclaredColumn]) -> Option<Predicate> {
-    let dc = resolve_declared(&bt.expr, declared)?;
+    let dc = resolve_prunable(&bt.expr, declared)?;
     let (ty, lo, hi) = match dc.ty {
         DeclaredType::I64 => (FieldType::I64, lit_i64(&bt.low)?, lit_i64(&bt.high)?),
         DeclaredType::Bool => (
@@ -969,7 +1007,7 @@ fn declared_between_predicate(bt: &Between, declared: &[DeclaredColumn]) -> Opti
         ),
         DeclaredType::Str | DeclaredType::Bytes => return None,
     };
-    Some(num_range(dc.name(), ty, Some(lo), Some(hi)))
+    Some(num_range(dc, ty, Some(lo), Some(hi)))
 }
 
 /// `col IN (v1, v2, ...)` (non-negated) against a declared I64 column -> ONE
@@ -979,7 +1017,7 @@ fn declared_between_predicate(bt: &Between, declared: &[DeclaredColumn]) -> Opti
 /// would be unsound). See the module doc for why this is one range, not one per
 /// value.
 fn declared_in_list_predicate(il: &InList, declared: &[DeclaredColumn]) -> Option<Predicate> {
-    let dc = resolve_declared(&il.expr, declared)?;
+    let dc = resolve_prunable(&il.expr, declared)?;
     if dc.ty != DeclaredType::I64 || il.list.is_empty() {
         return None;
     }
@@ -990,7 +1028,7 @@ fn declared_in_list_predicate(il: &InList, declared: &[DeclaredColumn]) -> Optio
         lo = lo.min(v);
         hi = hi.max(v);
     }
-    Some(num_range(dc.name(), FieldType::I64, Some(lo), Some(hi)))
+    Some(num_range(dc, FieldType::I64, Some(lo), Some(hi)))
 }
 
 /// An `OR`-rooted conjunct recognized as `col = v1 OR col = v2 OR ...` on ONE
@@ -1009,20 +1047,19 @@ fn declared_i64_or_envelope(be: &BinaryExpr, declared: &[DeclaredColumn]) -> Opt
     flatten_or(&be.left, &mut disjuncts);
     flatten_or(&be.right, &mut disjuncts);
 
-    let mut name: Option<&str> = None;
+    let mut column: Option<&DeclaredColumn> = None;
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
     for d in disjuncts {
         let (dc, v) = eq_i64_on_declared(d, declared)?;
-        match name {
-            Some(n) if n != dc.name() => return None,
-            _ => name = Some(dc.name()),
+        match column {
+            Some(first) if first != dc => return None,
+            _ => column = Some(dc),
         }
         lo = lo.min(v);
         hi = hi.max(v);
     }
-    let name = name?;
-    Some(num_range(name, FieldType::I64, Some(lo), Some(hi)))
+    Some(num_range(column?, FieldType::I64, Some(lo), Some(hi)))
 }
 
 /// Collect the leaf disjuncts of a (possibly nested) `OR` tree into `out`.
@@ -1049,10 +1086,10 @@ fn eq_i64_on_declared<'a>(
     if be.op != Operator::Eq {
         return None;
     }
-    let (dc, v) = if let Some(dc) = resolve_declared(&be.left, declared) {
+    let (dc, v) = if let Some(dc) = resolve_prunable(&be.left, declared) {
         (dc, lit_i64(&be.right)?)
     } else {
-        let dc = resolve_declared(&be.right, declared)?;
+        let dc = resolve_prunable(&be.right, declared)?;
         (dc, lit_i64(&be.left)?)
     };
     if dc.ty != DeclaredType::I64 {
@@ -1076,13 +1113,18 @@ fn int_range_bounds(op: Operator, v: i64) -> Option<(Option<i64>, Option<i64>)> 
     })
 }
 
-/// Build a prune-only [`Predicate::NumRange`] on `name`, encoding the inclusive
+/// Build a prune-only [`Predicate::NumRange`] on `column`, encoding the inclusive
 /// i64-space bounds as the two's-complement `u64` bit pattern
 /// [`ravel_logseg::block`]'s `NumStat` stores (for `Bool`, the `0`/`1` mapping is
 /// already the identity under this cast).
-fn num_range(name: &str, ty: FieldType, min: Option<i64>, max: Option<i64>) -> Predicate {
+fn num_range(
+    column: &DeclaredColumn,
+    ty: FieldType,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> Predicate {
     Predicate::NumRange {
-        field: FieldSel::Attr(name.to_string()),
+        field: field_sel(column),
         ty,
         min: min.map(|v| v as u64),
         max: max.map(|v| v as u64),
@@ -1577,6 +1619,7 @@ mod tests {
     use datafusion::functions::core::expr_fn::get_field;
     use datafusion::logical_expr::{BinaryExpr, and, or};
     use datafusion::prelude::{col, lit};
+    use ravel_logseg::BodyPathType;
 
     use super::*;
     use crate::logs_udf::has_word_udf;
@@ -1662,6 +1705,204 @@ mod tests {
         // has_word over a non-text/unrecognized column contributes nothing.
         let e = has_word_udf().call(vec![col("attrs"), lit("timeout")]);
         assert!(extract_logs(&[e], &[]).content.is_empty());
+    }
+
+    fn attribute(name: &str, ty: DeclaredType) -> DeclaredColumn {
+        DeclaredColumn::new(name, ty)
+    }
+
+    /// The six declared columns of the body-column tests: `i`, `b` and `s` over
+    /// body paths, and `ai`, `ab` and `as` over attributes.
+    fn body_and_attribute_columns() -> Vec<DeclaredColumn> {
+        let body = |name: &str, ty| {
+            DeclaredColumn::from_body_path(name, vec!["o".to_string(), name.to_string()], ty)
+        };
+        vec![
+            body("i", BodyPathType::I64),
+            body("b", BodyPathType::Bool),
+            body("s", BodyPathType::Str),
+            attribute("ai", DeclaredType::I64),
+            attribute("ab", DeclaredType::Bool),
+            attribute("as", DeclaredType::Str),
+        ]
+    }
+
+    /// `p` with the selector of body column `i`, `b` or `s` replaced by the one
+    /// of the attribute column of the same type.
+    fn on_attribute(p: &Predicate) -> Predicate {
+        let rename = |field: &FieldSel| match field {
+            FieldSel::BodyPath(path) => FieldSel::Attr(format!("a{}", path[1])),
+            other => panic!("not a body path: {other:?}"),
+        };
+        match p {
+            Predicate::Equals { field, value } => Predicate::Equals {
+                field: rename(field),
+                value: value.clone(),
+            },
+            Predicate::NumRange {
+                field,
+                ty,
+                min,
+                max,
+            } => Predicate::NumRange {
+                field: rename(field),
+                ty: *ty,
+                min: *min,
+                max: *max,
+            },
+            Predicate::NumNotEq { field, value } => Predicate::NumNotEq {
+                field: rename(field),
+                value: *value,
+            },
+            other => panic!("not a prune arm: {other:?}"),
+        }
+    }
+
+    /// Every shape a declared attribute has an arm for, and the ones it has
+    /// none for: a body column prunes on the same arm with its path in it, is
+    /// never `Exact`, and fills no other channel.
+    #[test]
+    fn body_columns_reach_the_prune_channel_only() {
+        let declared = body_and_attribute_columns();
+        let keyed = KeyIndexDeclaration {
+            columns: ["i", "s", "ai", "as"].map(str::to_string).to_vec(),
+            trace_id: false,
+        };
+        type Shape = fn(&str) -> Expr;
+        // `(column, shape, prunes, the attribute's conjunct is Exact)`.
+        let shapes: &[(&str, Shape, bool, bool)] = &[
+            ("i", |c| col(c).eq(lit(5i64)), true, true),
+            ("i", |c| lit(5i64).eq(col(c)), true, true),
+            ("i", |c| col(c).lt(lit(5i64)), true, false),
+            ("i", |c| col(c).lt_eq(lit(5i64)), true, false),
+            ("i", |c| col(c).gt(lit(5i64)), true, false),
+            ("i", |c| col(c).gt_eq(lit(5i64)), true, false),
+            ("i", |c| lit(5i64).gt_eq(col(c)), true, false),
+            ("i", |c| col(c).not_eq(lit(5i64)), true, false),
+            ("i", |c| col(c).between(lit(1i64), lit(5i64)), true, false),
+            (
+                "i",
+                |c| col(c).in_list(vec![lit(1i64), lit(5i64)], false),
+                true,
+                false,
+            ),
+            (
+                "i",
+                |c| or(col(c).eq(lit(1i64)), col(c).eq(lit(5i64))),
+                true,
+                false,
+            ),
+            ("b", |c| col(c).eq(lit(true)), true, false),
+            ("b", |c| col(c).lt(lit(true)), true, false),
+            ("b", |c| col(c).between(lit(true), lit(true)), true, false),
+            ("s", |c| col(c).eq(lit("v")), true, false),
+            // No prune arm on either source.
+            ("b", |c| col(c).not_eq(lit(true)), false, false),
+            (
+                "b",
+                |c| col(c).in_list(vec![lit(true), lit(false)], false),
+                false,
+                false,
+            ),
+            ("s", |c| col(c).not_eq(lit("v")), false, true),
+            (
+                "s",
+                |c| col(c).in_list(vec![lit("v"), lit("w")], false),
+                false,
+                false,
+            ),
+            ("s", |c| col(c).like(lit("%v%")), false, false),
+            ("s", |c| col(c).gt(lit("v")), false, false),
+            ("i", |c| col(c).is_null(), false, false),
+            ("i", |c| col(c).is_not_null(), false, false),
+            (
+                "i",
+                |c| Expr::Not(Box::new(col(c).eq(lit(5i64)))),
+                false,
+                false,
+            ),
+            (
+                "i",
+                |c| col(c).in_list(vec![lit(1i64), lit(5i64)], true),
+                false,
+                false,
+            ),
+            (
+                "i",
+                |c| col(c).not_between(lit(1i64), lit(5i64)),
+                false,
+                false,
+            ),
+            (
+                "i",
+                |c| or(col(c).eq(lit(5i64)), col("severity_num").eq(lit(9i32))),
+                false,
+                false,
+            ),
+            (
+                "i",
+                |c| or(col(c).eq(lit(5i64)), col(c).is_null()),
+                false,
+                false,
+            ),
+            ("i", |c| col(c).eq(lit("5")), false, false),
+            ("s", |c| col(c).eq(lit(5i64)), false, false),
+        ];
+        for (name, shape, prunes, exact) in shapes {
+            let filter = shape(name);
+            let body = extract_logs_keyed(std::slice::from_ref(&filter), &declared, &keyed);
+            let attr_filter = shape(&format!("a{name}"));
+            let attr = extract_logs_keyed(std::slice::from_ref(&attr_filter), &declared, &keyed);
+
+            assert_eq!(body.prune.len(), usize::from(*prunes), "{filter}");
+            assert_eq!(
+                body.prune.iter().map(on_attribute).collect::<Vec<_>>(),
+                attr.prune,
+                "{filter}: the arm of the attribute"
+            );
+            assert!(!filter_is_exact(&filter, &declared), "{filter}");
+            assert!(!filter_has_row_filter(&filter, &declared), "{filter}");
+            assert_eq!(
+                filter_is_exact(&attr_filter, &declared),
+                *exact,
+                "{attr_filter}"
+            );
+            assert_eq!(
+                LogsPushdown {
+                    prune: Vec::new(),
+                    ..body
+                },
+                LogsPushdown::default(),
+                "{filter}: another channel"
+            );
+        }
+        // The attribute does fill the other channels, so the last check above
+        // has something to refuse.
+        let of = |e: Expr| extract_logs_keyed(&[e], &declared, &keyed);
+        assert_eq!(of(col("ai").eq(lit(5i64))).key_equals.len(), 1);
+        assert!(
+            of(col("as").in_list(vec![lit("v"), lit("w")], false))
+                .key_in
+                .is_some()
+        );
+        assert_eq!(of(col("as").like(lit("%v%"))).content.len(), 1);
+    }
+
+    /// `attrs['i']` names the attribute `i` whatever body column has the name,
+    /// and a column of each source in one OR is no envelope.
+    #[test]
+    fn an_attribute_lookup_never_becomes_a_body_arm() {
+        let declared = body_and_attribute_columns();
+        let p = extract_logs(&[get_field(col("attrs"), "s").eq(lit("v"))], &declared);
+        assert_eq!(
+            p.prune,
+            vec![Predicate::Equals {
+                field: FieldSel::Attr("s".into()),
+                value: AttrValue::Str("v".into()),
+            }]
+        );
+        let mixed = or(col("i").eq(lit(1i64)), col("ai").eq(lit(5i64)));
+        assert!(extract_logs(&[mixed], &declared).prune.is_empty());
     }
 
     fn hw(column: &str, word: &str) -> Expr {

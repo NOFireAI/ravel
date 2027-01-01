@@ -1581,7 +1581,8 @@ impl SlicePushdown {
 /// attribute against a string or bytes value, or a numeric range on an
 /// attribute. The prune-only `NumNotEq` arm `extract_logs` also builds is not
 /// carried, so the layout is unchanged (ADR-0095, prune-only not-equal
-/// amendment); dropping it only widens what the worker reads.
+/// amendment), and neither is an arm on a body path (ADR-5699); dropping one
+/// only widens what the worker reads.
 fn prune_is_carried(p: &Predicate) -> bool {
     matches!(
         p,
@@ -4450,6 +4451,41 @@ mod tests {
             expected.as_logs().map(|p| p.prune.clone())
         );
         assert_eq!(carried.as_logs().map(|p| p.prune.len()), Some(5));
+    }
+
+    /// A prune arm on a body path is not carried: an older worker has no field
+    /// for it, and the ticket's bytes are those of the pushdown without it.
+    #[test]
+    fn body_path_prune_arms_are_dropped_from_the_ticket() {
+        let key = test_key();
+        let expected = sample_logs_pushdown();
+        let mut with_body = expected.as_logs().expect("logs").clone();
+        let field = || FieldSel::BodyPath(vec!["user".to_owned(), "id".to_owned()]);
+        with_body.prune.insert(
+            0,
+            Predicate::Equals {
+                field: field(),
+                value: AttrValue::Str("v".to_owned()),
+            },
+        );
+        with_body.prune.push(Predicate::NumRange {
+            field: field(),
+            ty: FieldType::I64,
+            min: Some(1),
+            max: None,
+        });
+        with_body.prune.push(Predicate::NumNotEq {
+            field: field(),
+            value: 0,
+        });
+        let pushdown = SlicePushdown::logs(&with_body);
+        assert_eq!(pushdown, expected, "the body path arms are dropped");
+        let encode = |p: &SlicePushdown| {
+            sample_ticket()
+                .encode_with_pushdown(&key, Some(p))
+                .expect("encode")
+        };
+        assert_eq!(encode(&pushdown), encode(&expected));
     }
 
     /// The spans constructor keeps only the carried fields, and the logs
