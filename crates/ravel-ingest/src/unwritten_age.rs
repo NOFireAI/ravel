@@ -260,3 +260,94 @@ impl ShardUnwritten {
             .store(arrivals.min().unwrap_or(NONE), Ordering::Release);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clock at one reading.
+    struct At(i64);
+
+    impl Clock for At {
+        fn now_ns(&self) -> i64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_age_is_zero_without_a_row_and_when_the_clock_went_back() {
+        let arrivals = UnwrittenArrivals::default();
+        assert_eq!(arrivals.oldest_age_ns(&At(i64::MAX)), 0);
+        let actor = arrivals.actor();
+        assert_eq!(arrivals.oldest_age_ns(&At(i64::MAX)), 0);
+        actor.arrived(1_000);
+        assert_eq!(arrivals.oldest_age_ns(&At(1_700)), 700);
+        assert_eq!(arrivals.oldest_age_ns(&At(999)), 0);
+    }
+
+    /// Two actors at one shard index, as two shard generations have: the one
+    /// with no row does not hide the other's.
+    #[test]
+    fn each_actor_publishes_for_itself() {
+        let arrivals = UnwrittenArrivals::default();
+        let (old, new) = (arrivals.actor(), arrivals.actor());
+        old.arrived(100);
+        new.arrived(300);
+        new.arrived(400);
+        assert_eq!(arrivals.oldest_ns(), Some(100));
+        new.publish(std::iter::empty());
+        assert_eq!(arrivals.oldest_ns(), Some(100));
+        new.publish([Some(400), None, Some(300)].into_iter());
+        old.drained();
+        assert_eq!(arrivals.oldest_ns(), Some(300));
+    }
+
+    /// A task that ended keeps nothing for [`ShardUnwritten::leave`], even
+    /// while the actor has not reaped it; one that panicked keeps its rows.
+    #[tokio::test]
+    async fn an_actor_leaves_the_buffered_rows_of_the_flushes_that_did_not_end() {
+        let arrivals = UnwrittenArrivals::default();
+        let mut actor = arrivals.actor();
+        let mut flushes = task::JoinSet::new();
+        for (arrival_ns, holds_buffered, panics) in [
+            (100, true, false),
+            (200, false, true),
+            (300, true, true),
+            (400, true, true),
+        ] {
+            let rows = FlushRows::new(holds_buffered);
+            let open = OpenFlush::new(arrival_ns, &rows);
+            let flush = flushes.spawn(async move {
+                let _rows = rows;
+                assert!(!panics, "a flush task that panics");
+            });
+            actor.spawned(flush.id(), open);
+        }
+        while flushes.join_next().await.is_some() {}
+        actor.publish(std::iter::empty());
+        assert_eq!(arrivals.oldest_ns(), Some(100), "not reaped yet");
+        actor.leave([Some(350)].into_iter());
+        assert_eq!(arrivals.oldest_ns(), Some(300));
+        drop(actor);
+        assert_eq!(arrivals.oldest_ns(), Some(300), "after the actor is gone");
+    }
+
+    /// Cells whose owner is gone do not pile up, and the arrivals they left
+    /// stay.
+    #[test]
+    fn cells_of_owners_that_are_gone_are_folded() {
+        let arrivals = UnwrittenArrivals::default();
+        let live = arrivals.actor();
+        live.arrived(500);
+        arrivals.actor().arrived(200);
+        for _ in 0..1_000 {
+            arrivals.hand_over(Some(1), true).returned();
+            drop(arrivals.hand_over(Some(2), false));
+            drop(arrivals.hand_over(Some(300), true));
+        }
+        assert!(arrivals.lock().cells.len() <= MIN_CELLS_TO_COMPACT);
+        assert_eq!(arrivals.oldest_ns(), Some(200));
+        live.arrived(50);
+        assert_eq!(arrivals.oldest_ns(), Some(50));
+    }
+}

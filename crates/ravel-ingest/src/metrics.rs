@@ -109,7 +109,7 @@ pub enum FlushTrigger {
 impl FlushTrigger {
     /// The trigger's name in a log line, as the `ravel_ingest_data_puts_*`
     /// series spell it.
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             FlushTrigger::Size => "size",
             FlushTrigger::Age => "age",

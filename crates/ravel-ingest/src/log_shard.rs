@@ -12895,6 +12895,58 @@ mod tests {
         }
     }
 
+    /// Handed-back rows stay in the oldest unwritten age while no actor has
+    /// them. When the message dies with its target, they stay in it if a
+    /// buffered-mode write brought them, as in the unwritten gauge.
+    #[tokio::test]
+    async fn handed_back_rows_keep_their_age_between_shards() {
+        const SECOND: i64 = 1_000_000_000;
+        let age = |rig: &HandBackRig| {
+            let arrivals = rig.metrics.unwritten_arrivals();
+            i64::try_from(arrivals.oldest_age_ns(rig.clock.as_ref())).expect("fits")
+        };
+        for strict in [false, true] {
+            let (tx, mut inbox) = mpsc::channel(4);
+            let source = HandBackRig::new(Some(tx));
+            let _answer = source
+                .write_rows(Shape::Columns, HandBackRig::six_records(), strict)
+                .await;
+            source.flush_now().await;
+            source.clock.advance_ns(SECOND);
+            assert_eq!(age(&source), SECOND, "in two messages");
+
+            let target = HandBackRig::with(ScanCheck::InScanSet, None, drained_config());
+            target.clock.advance_ns(SECOND);
+            let handed = inbox.try_recv().expect("one message");
+            assert!(target.tx.send(handed).await.is_ok());
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(age(&target), SECOND, "in the target's buffer");
+            assert_eq!(age(&source), SECOND, "in the other message");
+            target.flush_now().await;
+            assert_eq!(age(&target), 0);
+
+            assert_eq!(inbox.len(), 1);
+            drop(inbox);
+            assert_eq!(age(&source), if strict { 0 } else { SECOND });
+        }
+
+        // A full mailbox sends the rows back, and this shard writes them later.
+        let (full, _full_inbox) = full_target();
+        let source = HandBackRig::new(Some(full));
+        source.scope.set_wait(false);
+        let _answer = source
+            .write_rows(Shape::Columns, HandBackRig::six_records(), false)
+            .await;
+        source.flush_now().await;
+        source.clock.advance_ns(SECOND);
+        assert_eq!(age(&source), SECOND, "back in the source's buffer");
+        source.scope.set(ScanCheck::InScanSet, None);
+        source.flush_now().await;
+        assert_eq!(age(&source), 0);
+    }
+
     /// A buffer of interleaved buffered and strict writes handed back to two
     /// targets, one of which refuses the send, splits its buffered total
     /// between them: each row's flag travels with it, and a later loss at the
