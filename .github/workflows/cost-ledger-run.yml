@@ -75,7 +75,7 @@ jobs:
     # Predicted, not measured in CI: a cold release build of ravel-server and
     # ravel-cli is nearly all of it. Outside CI, on 8 CPUs, the script took 54 s
     # with debug binaries against a local RustFS that was already qualified. Set a
-    # real p90 from the first green runs. A sealed-hour run adds up to 170 minutes
+    # real p90 from the first green runs. A sealed-hour run adds up to 175 minutes
     # to the 40.
     # budget: p90 40 min on 2026-12-29
     timeout-minutes: ${{ inputs.mode == 'sealed-hour' && 240 || 60 }}
