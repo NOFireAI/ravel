@@ -52,10 +52,12 @@ enum Op {
     Delete,
 }
 
+type PlanOf = dyn Fn(&str, usize) -> Plan + Send + Sync;
+
 /// The double. `plan` gives the answer to the `n`th create of a name.
 struct Double {
     clock: Arc<TokioClock>,
-    plan: Box<dyn Fn(&str, usize) -> Plan + Send + Sync>,
+    plan: Box<PlanOf>,
     read_takes: u64,
     log: Mutex<Vec<(u64, Op, String)>>,
     creates: Mutex<HashMap<String, usize>>,
