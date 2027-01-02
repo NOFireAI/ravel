@@ -237,6 +237,11 @@ macro_rules! pipeline {
             fn buffered_bytes(&self) -> u64 {
                 self.0.metrics().snapshot().buffered_bytes_total
             }
+
+            fn triggers_deferred(&self) -> u64 {
+                let skew = self.0.metrics().shard_skew_by_shard();
+                skew.iter().map(|(_, s)| s.flush_trigger_deferred).sum()
+            }
         }
     };
 }
@@ -301,13 +306,17 @@ macro_rules! line_tests {
                 ])
             };
 
-            // Flushes 0 and 1: a wait of 110 ms for the permit, a data PUT of
-            // 1500 ms, a commit of 50 ms.
+            // Flush 0 takes 110 ms. Flush 1 is sealed 10 ms into it, so it
+            // waits 100 ms for the permit, then has a data PUT of 1500 ms and
+            // a commit of 50 ms.
             let other = tenant("other");
-            let (first, second) = tokio::join!(router.write(&other, 1), router.write(&acme, 1));
+            let (first, second) = tokio::join!(router.write(&other, 1), async {
+                tokio::time::sleep(ms(10)).await;
+                router.write(&acme, 1).await
+            });
             assert!(first && second);
-            let own_ms = u64::try_from(clock.elapsed().as_millis()).expect("fits");
-            assert_eq!(own_ms, 110 + 1500 + 50);
+            let own_ms = u64::try_from((clock.elapsed() - ms(10)).as_millis()).expect("fits");
+            assert_eq!(own_ms, 100 + 1500 + 50);
             assert_eq!(capture.slow(), [slow_line(1, "data", 1500, 3, "ok")]);
             let input_bytes = router.buffered_bytes() / 2;
             assert!(input_bytes > 0);
@@ -372,36 +381,49 @@ macro_rules! line_tests {
         }
 
         /// A second write of a tenant whose flush holds the shard's only slot:
-        /// its flush is refused when it arrives and opens on a tick after the
-        /// slot is free.
+        /// its age trigger is refused until flush 0 has ended, and a tick after
+        /// that opens it.
         #[tokio::test(start_paused = true)]
         async fn a_deferred_flush_says_how_long_it_was_refused_a_slot() {
             let (capture, _default) = Capture::install();
             let clock = TokioClock::new(BASE_NS);
             let store = store(&clock, vec![hold!(Data, 0, data_open(ms(700)))]);
             let config = IngestConfig {
+                target_bytes: 8 * 1024 * 1024,
+                max_flush_delay: ms(50),
                 max_inflight_flushes: 1,
                 max_queued_flushes: 1,
                 ..config()
             };
             let router = $pipeline::new(config, &store, &clock);
             let acme = tenant("acme");
-            let (first, second) = tokio::join!(router.write(&acme, 1), async {
-                tokio::time::sleep(ms(100)).await;
-                router.write(&acme, 1).await
-            });
+            let (first, second, refused) = tokio::join!(
+                router.write(&acme, 1),
+                async {
+                    tokio::time::sleep(ms(100)).await;
+                    router.write(&acme, 1).await
+                },
+                async {
+                    while router.triggers_deferred() == 0 {
+                        tokio::time::sleep(ms(1)).await;
+                    }
+                    clock.elapsed()
+                },
+            );
             assert!(first && second);
 
-            let refused_to_commit_ms =
-                u64::try_from((clock.elapsed() - ms(100)).as_millis()).expect("fits");
+            let own_ms = u64::try_from((clock.elapsed() - refused).as_millis()).expect("fits");
             let lines = capture.committed();
             assert_eq!(lines.len(), 2);
             assert_eq!(number(&lines[0], "deferred_ms"), 0);
-            // Flush 0 ends 750 ms after the start, and a tick is 20 ms.
+            assert_eq!(number(&lines[1], "seal_to_commit_ms"), 60 + 50);
             let deferred_ms = number(&lines[1], "deferred_ms");
-            assert!((650..=670).contains(&deferred_ms), "{deferred_ms}");
-            assert_eq!(number(&lines[1], "seal_to_commit_ms"), 110);
-            assert_eq!(deferred_ms + 110, refused_to_commit_ms);
+            assert!(deferred_ms > 500, "{deferred_ms}");
+            // The refusal is seen within the 1 ms between two looks at it.
+            assert!(
+                (deferred_ms + 110).abs_diff(own_ms) <= 1,
+                "{deferred_ms} + 110 against {own_ms}"
+            );
         }
     };
 }
