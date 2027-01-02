@@ -611,14 +611,17 @@ collector-side fix.
 Read three series together, for one `signal`. In a quiet tenant a row waits in
 its buffer for up to `--max-flush-delay-idle`, or about an hour when
 `--idle-flush-byte-floor` is set. When `ravel_ingest_unwritten_oldest_seconds`
-keeps rising past that, a row is overdue. The `shard` whose `ravel_ingest_shard_open_flushes` stands above the
-others, at or over `ravel_ingest_flush_permits`, is the one whose flushes do not
-end. When every shard stands there, suspect the object store and not one shard.
+keeps rising past that, a row is overdue. The `shard` whose
+`ravel_ingest_shard_open_flushes` stands above the others, close to
+`ravel_ingest_flush_permits` or over it, is the one whose flushes do not end.
+One tenant alone stops at its `--max-inflight-flushes-per-tenant`, which is one
+less than the permits by default, until a buffer passes a backstop. When every
+shard stands there, suspect the object store and not one shard.
 
 The age is taken at the scrape, from an arrival that each shard publishes:
 
-- It can be too old, not too young. A shard looks for its oldest row again at
-  each flush tick (200 ms, or a quarter of `--max-flush-delay` when that is
+- Unless the clock steps back, it can be too old but not too young. A shard
+  looks for its oldest row again at each flush tick (200 ms, or a quarter of `--max-flush-delay` when that is
   shorter, but not under 25 ms), so a row written since the last tick can still
   be the one it names. A shard that is busy ticks late. On metrics, a flush that
   checks an earlier abandoned commit after its own counts until that check ends.

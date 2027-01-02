@@ -463,10 +463,10 @@ impl SpanIngestRouter {
     }
 
     /// Nanoseconds since the arrival of the oldest row this router's shards
-    /// hold in no published commit, by the router's clock at this call; 0 when
-    /// there is none, or when the clock went back (ADR-5567 task 7a). It can
-    /// read too old until the shard's next flush tick, never too young for a
-    /// row a shard has taken from its mailbox.
+    /// hold in an open buffer or an unreaped flush, by the router's clock at
+    /// this call; 0 when there is none, or when the clock went back (ADR-5567
+    /// task 7a). It can read too old until the shard's next flush tick. A row
+    /// still in a shard's mailbox is not in it.
     pub fn unwritten_oldest_age_ns(&self) -> u64 {
         self.metrics
             .unwritten_arrivals()
