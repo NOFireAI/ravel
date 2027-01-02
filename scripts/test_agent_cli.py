@@ -726,7 +726,8 @@ esac
                 ("2027-01-03T00:00:00Z", "**Measured bottleneck**: 1,842 GETs a query (#4821)\n"
                                          "**Reduced by**: one range read per part\n"),
                 *(("2027-01-03T00:00:00Z", f"Measured bottleneck: decode, {figure}\nReduced by: less of it\n")
-                  for figure in ("14.4M samples a part", "40 series", "3 round trips", "0.54x", "12 µs", "$31 a month")),
+                  for figure in ("14.4M samples a part", "40 series", "3 round trips", "0.54x", "12 µs", "$31 a month",
+                                 "40-50 %", "12-15 s")),
                 ("2027-01-03T00:00:00Z", "Measured bottleneck: none, a documentation epic\n"),
                 ("2027-01-02T23:59:59Z", "Epic body\n")):
             self.epic(created, body)

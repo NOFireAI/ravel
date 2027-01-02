@@ -1127,9 +1127,10 @@ def spec_mem_floor(spec, tier):
 
 # Epics opened before this instant predate the rule and are not asked.
 BOTTLENECK_RULE_SINCE = "2027-01-03T00:00:00Z"
-# A number followed by % or a word, whatever the unit. An issue number, a date
-# and a version have a character before them that rules them out.
-MEASURED_FIGURE = re.compile(r"(?<![#\w.,/-])\d[\d,.]*\s*(?:%|[^\W\d_])")
+# A number or a range followed by % or a word, whatever the unit. That leaves
+# out #4821, 2026-12-30 and v0.41.0, but not every date or version: "30 December"
+# counts.
+MEASURED_FIGURE = re.compile(r"(?<![#\w.,/-])\d[\d,.]*(?:\s*[-–]\s*\d[\d,.]*)?\s*(?:%|[^\W\d_])")
 
 
 def check_epic_bottleneck(epic):
