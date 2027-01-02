@@ -583,6 +583,13 @@ pub struct GatewaySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ingest_buffer_bytes: Option<u64>,
 
+    /// When an ingest request's bytes leave the budget that
+    /// `maxIngestBufferBytes` caps (`--ingest-budget-refund`). See
+    /// [`IngestBudgetRefund`], whose doc is the schema description. Omit to
+    /// render no flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_budget_refund: Option<IngestBudgetRefund>,
+
     /// The acknowledgement an OTLP or OTAP request gets when it names no mode
     /// (`--default-ingest-mode`). See [`DefaultIngestMode`], whose doc is the
     /// schema description. Omit to render no flag.
@@ -616,9 +623,42 @@ impl Default for GatewaySpec {
             max_inflight_flushes: None,
             max_inflight_flushes_per_tenant: None,
             max_ingest_buffer_bytes: None,
+            ingest_budget_refund: None,
             default_ingest_mode: None,
             required_ingest_mode: None,
             autoscaling: None,
+        }
+    }
+}
+
+/// When an ingest request's bytes leave the budget that `maxIngestBufferBytes`
+/// caps (`--ingest-budget-refund`, ADR-5567). A request's rows can go to
+/// several shards, and each shard writes its rows to object storage in a flush
+/// of its own. `request` gives back the bytes of the whole request when the
+/// last of those flushes ends, so one slow flush keeps all of them counted.
+/// `piece` gives back each shard's part when that shard's flush ends;
+/// `ravel-server` does not call it a supported setting yet. The value applies
+/// to metrics, logs and spans alike. Rendered on the gateway tier only. Omit
+/// to render no flag and keep `ravel-server`'s own rule, `request`. The
+/// operator does not check the image's version: set this, `request` included,
+/// only with a `ravel-server` image that has `--ingest-budget-refund`, which
+/// is the release after v0.42.0 or newer, since an older image refuses to
+/// start with the unknown flag and its gateway pods restart-loop.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum IngestBudgetRefund {
+    /// Give back the whole request's bytes when its last shard flush ends.
+    Request,
+    /// Give back each shard's part when that shard's flush ends.
+    Piece,
+}
+
+impl IngestBudgetRefund {
+    /// The `--ingest-budget-refund` value this selects.
+    pub fn flag_value(self) -> &'static str {
+        match self {
+            IngestBudgetRefund::Request => "request",
+            IngestBudgetRefund::Piece => "piece",
         }
     }
 }
@@ -3587,6 +3627,65 @@ mod tests {
         }))
         .expect("deserialize with field");
         assert_eq!(spec.gateway.max_inflight_flushes_per_tenant, Some(2));
+    }
+
+    /// `gateway.ingestBudgetRefund` is an optional string enum of exactly
+    /// `request` and `piece` in the generated CRD and in the checked-in
+    /// `crd.yaml`, so the API server refuses any other value at admission, and
+    /// the operator's own parse refuses it too. No other tier carries it.
+    #[test]
+    fn ingest_budget_refund_schema_admits_exactly_request_and_piece() {
+        const FIELD: &str = "ingestBudgetRefund";
+        let generated = serde_json::to_value(ravel_cluster_crd()).expect("serialize CRD");
+        let checked_in: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/k8s/operator/crd.yaml"
+        )))
+        .expect("crd.yaml is JSON");
+        for (source, crd) in [("ravel_cluster_crd", &generated), ("crd.yaml", &checked_in)] {
+            let spec = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+                ["properties"];
+            let field = &spec["gateway"]["properties"][FIELD];
+            assert_eq!(
+                field["enum"],
+                serde_json::json!(["request", "piece"]),
+                "{source}"
+            );
+            assert_eq!(field["type"], "string", "{source}");
+            assert!(spec.get(FIELD).is_none(), "{source}: spec has {FIELD}");
+            for tier in ["query", "maintain"] {
+                let props = spec[tier]["properties"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{source}: {tier} properties"));
+                assert!(!props.contains_key(FIELD), "{source}: {tier} has {FIELD}");
+            }
+        }
+
+        let parse = |gateway: serde_json::Value| {
+            serde_json::from_value::<RavelClusterSpec>(serde_json::json!({
+                "image": "ravel:dev",
+                "shards": 4,
+                "storage": { "s3": { "bucket": "b", "credentialsSecretRef": { "name": "creds" } } },
+                "gateway": gateway
+            }))
+            .map(|spec| spec.gateway.ingest_budget_refund)
+        };
+        assert_eq!(parse(serde_json::json!({})).expect("unset parses"), None);
+        for (text, rule) in [
+            ("request", IngestBudgetRefund::Request),
+            ("piece", IngestBudgetRefund::Piece),
+        ] {
+            assert_eq!(
+                parse(serde_json::json!({ FIELD: text })).expect("parses"),
+                Some(rule)
+            );
+        }
+        for refused in ["Request", "Piece", "shard-piece", "bogus", ""] {
+            assert!(
+                parse(serde_json::json!({ FIELD: refused })).is_err(),
+                "{refused:?} must not parse"
+            );
+        }
     }
 
     /// Issue #5365: `gateway.defaultIngestMode` is an optional string enum of

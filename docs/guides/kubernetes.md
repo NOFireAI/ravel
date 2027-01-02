@@ -104,9 +104,29 @@ status carries `IngestModeChosen=False` with reason `BufferedByDefault`, so
 you can find the clusters where nobody chose a mode. Setting either of the
 two to any value makes it `True`.
 
-The same upgrade order applies to `spec.gateway.maxIngestBufferBytes` in the
-table below: an older operator renders nothing for it, and the gateway keeps
-the server default.
+The same upgrade order applies to `spec.gateway.maxIngestBufferBytes` and
+`spec.gateway.ingestBudgetRefund` in the table below: an older operator renders
+nothing for them, and the gateway keeps the server default.
+
+`ingestBudgetRefund` also needs a `ravel-server` image that has
+`--ingest-budget-refund`: the release after v0.42.0, or newer. An older image
+refuses to start when it is given the flag, with `request` as well as `piece`,
+and its gateway pods restart-loop. Set the field in the same change that moves
+`spec.image` to such a release, or later. Remove the field before you move
+`spec.image` back to an older one.
+
+The flag `--ingest-budget-refund` is not removed in one step. An operator that
+still renders it would put the gateway pods of a server without it into a
+restart loop. The first change that can remove it is the one that moves metrics
+and spans to `piece`, and it follows this rule:
+
+1. No sooner than one full release after the release in which the server first
+   picks `piece` for logs by itself, the server still accepts the flag, ignores
+   its value, and logs one warning at startup when `request` was asked. A test
+   starts that server with the flag present. The operator stops rendering the
+   flag. The field stays in the schema, accepted and ignored.
+2. Only after that can a server stop accepting the flag. That server's release
+   names the oldest operator release that renders it.
 
 A cluster with `maintain.enabled: false` never compacts and never expires
 data. The same applies to a cluster scaled to zero maintain replicas. Its L0
@@ -426,8 +446,9 @@ and an Azure one in
 | `spec.gateway.resources` | object | `requests: {cpu: 100m, memory: 256Mi}`<!-- pin: crd:spec.gateway.resources -->, no limits | `requests` / `limits` maps, as in a Pod spec. An explicit block replaces the default entirely rather than merging with it. |
 | `spec.gateway.fold` | object | none <!-- pin-allow: no default: a retired block, refused when set --> | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
 | `spec.gateway.maxInflightFlushes` | integer | `8` <!-- pin: server:--max-inflight-flushes --> | `--max-inflight-flushes`. Per-shard cap on concurrent flushes, for metrics, logs and spans alike; there is no field for the server's `--max-inflight-flushes-logs`, which sets logs alone. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`<!-- pin: server:--max-inflight-flushes -->; `0` is rejected at admission. |
-| `spec.gateway.maxInflightFlushesPerTenant` | integer | none <!-- pin-allow: derived: the server uses max(1, maxInflightFlushes - 1) --> | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`<!-- pin-allow: derived: the server uses max(1, maxInflightFlushes - 1) -->. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
+| `spec.gateway.maxInflightFlushesPerTenant` | integer | none (server default: `max(1, maxInflightFlushes - 1)`<!-- pin-allow: derived: the server uses max(1, maxInflightFlushes - 1) -->) | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
 | `spec.gateway.maxIngestBufferBytes` | integer | none (server default: 512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->) | `--max-ingest-buffer-bytes`, in bytes. Ceiling on what one gateway pod buffers for ingest across all tenants and signals. At the ceiling the pod refuses new writes with a retryable status (HTTP 429, gRPC `RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's estimated bytes, on the acknowledged rows a crash of that pod can lose in buffered mode. Omit to render no flag and keep the server default of 512 MiB <!-- pin: server:--max-ingest-buffer-bytes --> (`536870912`). `0`, which removes the ceiling on the server, is rejected at admission. The pod's memory limit (`spec.gateway.resources.limits.memory`) has to cover the ceiling, with room for what the estimate leaves out: a gateway reserves nothing for it, and the operator does not compare the two. See [Worst-case resident memory](../ingest.md#worst-case-resident-memory). Gateway-only. `ravel-server` has had the flag since v0.9.0. The gauge `ravel_ingest_buffer_bytes_limit` on a gateway pod's `/metrics` shows the ceiling that pod runs with. |
+| `spec.gateway.ingestBudgetRefund` | `request` or `piece` | none (server default: `request`<!-- pin-allow: no manifest key: --ingest-budget-refund, unset on the server, which then uses request -->) | `--ingest-budget-refund`. When an ingest request's bytes leave the budget that `maxIngestBufferBytes` caps. A request's rows can go to several shards, and each shard flushes its own. `request` gives back the bytes of the whole request when the last of those flushes ends, so one slow flush keeps all of them counted. `piece` gives back each shard's part when that shard's flush ends; `ravel-server` does not call it a supported setting yet, and it logs a warning at startup when `piece` is set with fewer than 16 flush permits per shard (`maxInflightFlushes`). The value applies to metrics, logs and spans alike. Omit to render no flag; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag, the release after v0.42.0 or newer; an older one refuses to start and restart-loops. |
 | `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none (server default: `buffered`<!-- pin: server:--default-ingest-mode -->) | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash or a storage outage loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash or a storage outage can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
 | `spec.gateway.requiredIngestMode` | `none` or `strict` | none (server default: `none`<!-- pin: server:--required-ingest-mode -->) | `--required-ingest-mode`. With `strict`, every OTLP and OTAP request is strict, whatever its `x-ravel-ingest-mode` header or `defaultIngestMode` says: one that names `buffered` is accepted, waits for object storage, and counts against `--max-pending-strict-acks`. `none` requires nothing. Omit to render no flag; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one refuses to start and restart-loops. |
 | `spec.gateway.ingestAffinity` | object | none <!-- pin-allow: no default: unset, nothing is rendered --> | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
