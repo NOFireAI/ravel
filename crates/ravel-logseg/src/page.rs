@@ -40,12 +40,12 @@ pub struct PageDesc {
 /// The threads that hold one are those that have sealed a page. Compaction
 /// encodes under the read gate and the ingest flush under the write gate
 /// (`ravel-cpu-gate`): each runs its jobs on tokio's blocking pool, at most
-/// its permit count at a time (`default_read_permits` is `max(1, cores - 1)`
-/// and `default_write_permits` is `max(1, cores / 2)`), and runs a job below
-/// its inline floor on the calling thread. The permits bound the encodes
-/// running at once, not the pool threads that have run one, so the bound on
-/// threads holding a context is the pool's live thread count plus the
-/// callers' threads.
+/// its permit count at a time (`default_read_permits` is 2 on a server with 2
+/// usable cores, otherwise `max(1, cores - 1)`, and `default_write_permits` is
+/// `max(1, cores / 2)`), and runs a job below its inline floor on the calling
+/// thread. The permits bound the encodes running at once, not the pool threads
+/// that have run one, so the bound on threads holding a context is the pool's
+/// live thread count plus the callers' threads.
 fn compress_if_smaller(encoded: &[u8], zstd_level: i32) -> Option<Vec<u8>> {
     if encoded.len() < COMPRESSION_FLOOR {
         return None;
