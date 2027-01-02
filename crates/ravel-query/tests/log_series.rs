@@ -3061,12 +3061,250 @@ async fn one_segment_is_in_flight_after_a_memory_refusal() {
     }
 }
 
+const FAN_OUTS: [usize; 4] = [1, 2, 8, 64];
+
+/// One segment per entry, of one stream, and one record per letter, which is
+/// the record's severity. All letters of a segment are its matches, in order.
+async fn lettered_segments(store: &MemoryStore, segments: &[&str]) -> Vec<SegmentRef> {
+    let mut refs = Vec::new();
+    for (i, severities) in segments.iter().enumerate() {
+        let records: Vec<LogRecord> = severities
+            .chars()
+            .enumerate()
+            .map(|(n, severity)| {
+                let ts = (i * 100 + n) as i64;
+                record("pay", "api", "x", ts, &severity.to_string(), "ok")
+            })
+            .collect();
+        refs.push(write_object(store, &segment_key(i), &records).await);
+    }
+    refs
+}
+
+/// Runs one lines request with every GET held, under `max_samples`,
+/// `max_series` and a request limit.
+async fn run_counted(
+    mem: &Arc<MemoryStore>,
+    refs: &[SegmentRef],
+    budget: &Arc<MemoryBudget>,
+    fan_out: usize,
+    release: Release,
+    (max_samples, max_series, max_s3_requests): (usize, usize, RequestLimit),
+) -> BudgetedRun {
+    let matchers = lines_matchers();
+    let (fetcher, gate, _) = held_fetcher(mem, FaultPlan::empty());
+    let fetcher = fetcher.with_memory_budget(Arc::clone(budget));
+    let req = LogSeriesRequest {
+        fan_out,
+        max_samples,
+        max_series,
+        max_s3_requests,
+        ..lines_request(&matchers, full_window())
+    };
+    let accounting = PhaseAccounting::new();
+    let mut peak = 0;
+    let (out, steps) = drive_watching(
+        fetch_log_series(&fetcher, TENANT, refs, &req, &accounting),
+        &gate,
+        release,
+        200,
+        || peak = peak.max(budget.reserved()),
+    )
+    .await;
+    BudgetedRun {
+        out,
+        steps,
+        peak,
+        accounting,
+    }
+}
+
+/// Sixteen segments of 4 matches pass a limit of 13 at the second match of
+/// segment 3. Every fan-out reports that count, and segment 0, which is next to
+/// merge from the start, is read once.
+#[tokio::test]
+async fn the_sample_limit_reports_the_same_count_at_every_fan_out() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = equal_segments(&mem, 16).await;
+    let unlimited = Arc::new(MemoryBudget::unlimited());
+    for fan_out in FAN_OUTS {
+        for release in RELEASES {
+            let case = format!("fan_out {fan_out}, {release:?}");
+            let limits = (13, 1_000, RequestLimit::Unlimited);
+            let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
+            assert_eq!(gets_by_key(&run.steps)[&segment_key(0)], 2, "{case}");
+            let err = run.out.expect_err(&case);
+            assert!(
+                matches!(err, LogSeriesError::SamplesExceeded { count: 14, max: 13 }),
+                "{case}: {err:?}"
+            );
+        }
+    }
+}
+
+/// Segments 0 to 2 hold exactly `max_samples` matches, segment 3 is corrupt and
+/// the later ones pass the limit together: the error is the corrupt segment's,
+/// also when the ones before it were stopped and read again.
+#[tokio::test]
+async fn a_corrupt_segment_wins_over_later_ones_that_pass_the_sample_limit() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs =
+        lettered_segments(&mem, &["AA", "AAAA", "AAAA", "A", "AAAAAAAAA", "AAAAAAAAA"]).await;
+    let garbage = bytes::Bytes::from(vec![0xA5u8; refs[3].object_size as usize]);
+    mem.put(&segment_key(3), garbage, PutOptions::default())
+        .await
+        .expect("put garbage");
+    let unlimited = Arc::new(MemoryBudget::unlimited());
+    for fan_out in FAN_OUTS {
+        for release in RELEASES {
+            let case = format!("fan_out {fan_out}, {release:?}");
+            let limits = (10, 1_000, RequestLimit::Unlimited);
+            let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
+            if fan_out >= 8 && matches!(release, Release::Newest) {
+                let gets = gets_by_key(&run.steps);
+                assert_eq!(gets[&segment_key(1)], 4, "{case}: stopped, read again");
+                assert_eq!(gets[&segment_key(2)], 4, "{case}: stopped, read again");
+            }
+            match run.out.expect_err(&case) {
+                LogSeriesError::Fetch(LogFetchError::Corrupt { key, .. }) => {
+                    assert_eq!(key, segment_key(3), "{case}");
+                }
+                other => panic!("{case}: expected Corrupt, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// Segment 2 opens the third series at the ninth match, and the later segments
+/// pass `max_samples` together: the series limit is the one reported.
+#[tokio::test]
+async fn an_early_series_limit_wins_over_later_segments_that_pass_the_sample_limit() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = lettered_segments(
+        &mem,
+        &["AA", "AAAA", "ABCA", "AAAAAAAAA", "AAAAAAAAA", "AAAAAAAAA"],
+    )
+    .await;
+    let unlimited = Arc::new(MemoryBudget::unlimited());
+    for fan_out in FAN_OUTS {
+        for release in RELEASES {
+            let case = format!("fan_out {fan_out}, {release:?}");
+            let limits = (10, 2, RequestLimit::Unlimited);
+            let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
+            let err = run.out.expect_err(&case);
+            assert!(
+                matches!(err, LogSeriesError::SeriesExceeded { count: 3, max: 2 }),
+                "{case}: {err:?}"
+            );
+        }
+    }
+}
+
+/// A query of exactly `max_samples` matches answers, and no segment is stopped:
+/// each one costs the GETs of a fan-out of 1.
+#[tokio::test]
+async fn exactly_max_samples_answers_without_a_second_read() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = equal_segments(&mem, 16).await;
+    let unlimited = Arc::new(MemoryBudget::unlimited());
+    let mut want: Option<Comparable> = None;
+    for fan_out in FAN_OUTS {
+        for release in RELEASES {
+            let case = format!("fan_out {fan_out}, {release:?}");
+            let limits = (64, 1_000, RequestLimit::Unlimited);
+            let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
+            assert_eq!(gets_by_key(&run.steps), each_segment(16, 2), "{case}");
+            let got = run.answer(&case);
+            assert_eq!(got.records_scanned, 64, "{case}");
+            match &want {
+                None => want = Some(got),
+                Some(want) => assert_eq!(&got, want, "{case}"),
+            }
+        }
+    }
+}
+
+/// Segment 1 is refused by the memory budget and segment 2 is stopped by the
+/// matches of segment 3. Both are read again and merged, and segment 3 trips
+/// the limit as at a fan-out of 1. The second read of segment 2 is in the
+/// requests and the opens, and can make `max_s3_requests` the limit reported.
+#[tokio::test]
+async fn a_memory_refusal_and_a_stopped_segment_end_as_at_a_fan_out_of_one() {
+    let mem = Arc::new(MemoryStore::new());
+    let mut refs = lettered_segments(&mem, &["AA", "A", "AAA", "AAAAAAAAA"]).await;
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let body: String = (0..1_000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            format!("{seed:016x}")
+        })
+        .collect();
+    let big: Vec<LogRecord> = (100..103)
+        .map(|ts| record("pay", "api", "x", ts, "A", &body))
+        .collect();
+    refs[1] = write_object(&mem, &segment_key(1), &big).await;
+    let others: u64 = [0usize, 2, 3].iter().map(|&i| refs[i].object_size).sum();
+    let limit = refs[1].object_size;
+    assert!(others <= limit, "the others fit together, not beside it");
+
+    for (fan_out, requests, opened) in [(1usize, 8u64, 4u64), (4, 10, 5), (64, 10, 5)] {
+        let case = format!("fan_out {fan_out}");
+        let run = async |max_s3_requests| {
+            let budget = Arc::new(MemoryBudget::new(limit));
+            let limits = (10, 1_000, max_s3_requests);
+            let run = run_counted(&mem, &refs, &budget, fan_out, Release::Newest, limits).await;
+            assert_eq!(budget.reserved(), 0, "{case}");
+            assert_eq!(
+                budget.accounted_refusals(),
+                u64::from(fan_out > 1),
+                "{case}"
+            );
+            run
+        };
+        let out = run(RequestLimit::Unlimited).await;
+        let mut gets = each_segment(4, 2);
+        if fan_out > 1 {
+            gets.insert(segment_key(2), 4);
+        }
+        assert_eq!(gets_by_key(&out.steps), gets, "{case}");
+        let spent = out.accounting.snapshot().pooled();
+        assert_eq!(spent.total_s3_requests(), requests, "{case}");
+        assert_eq!(spent.segments_opened, opened, "{case}");
+        let err = out.out.expect_err(&case);
+        assert!(
+            matches!(err, LogSeriesError::SamplesExceeded { count: 11, max: 10 }),
+            "{case}: {err:?}"
+        );
+
+        let err = run(RequestLimit::Bounded(8)).await.out.expect_err(&case);
+        if fan_out == 1 {
+            assert!(
+                matches!(err, LogSeriesError::SamplesExceeded { count: 11, max: 10 }),
+                "{case}: {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    err,
+                    LogSeriesError::RequestsExceeded {
+                        requests: 10,
+                        max: 8
+                    }
+                ),
+                "{case}: {err:?}"
+            );
+        }
+    }
+}
+
 /// With the segments in step, all but the last of the first `fan_out` are
 /// refused at their last GET. Each of those repeats the GETs it had before the
 /// refusal, and every other segment costs the GETs of a fan-out of 1. The
 /// accounting, both limits on it and the open count include the second reads.
 #[tokio::test]
-async fn only_segments_refused_by_the_memory_budget_are_read_twice() {
+async fn a_memory_refusal_repeats_only_the_refused_segments() {
     let mem = Arc::new(MemoryStore::new());
     let refs = wide_segments(&mem, 8).await;
     let unlimited = Arc::new(MemoryBudget::unlimited());
