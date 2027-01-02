@@ -2349,8 +2349,10 @@ How close the counter is to the charge depends on the signal:
 | Metrics | Lower when a series repeats in a shard buffer, else equal. The charge counts the label bytes on every point. The counter counts them once for each series in the buffer. |
 
 So on a server that ingests metrics the expression can read a longer time than
-the ceiling holds. On every signal the ceiling also holds HTTP request bodies while
-they are decompressed, which the counter leaves out.
+the ceiling holds. On every signal the ceiling also holds two short-lived
+charges that the counter leaves out: HTTP request bodies while they are
+decompressed, and the projected label bytes of the next section while a request
+is normalized.
 
 ### Projected resolved-label bytes (ADR-2708 D2)
 

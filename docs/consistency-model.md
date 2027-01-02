@@ -507,10 +507,10 @@ a part of the write has ended. The limit has these exceptions:
   but the length of the stall and the memory of the host.
 - **It is for one process.** Each replica has a ceiling of its own, so a crash of
   N replicas can lose N times as much.
-- **The bulk loader has another budget.** A logs load with `ravel-cli load`
-  charges `--load-memory-bytes`. There one charge larger than the whole budget is
-  admitted once nothing else is held. The loader writes in strict mode, so its
-  crash loses no acknowledged row.
+
+A logs load with `ravel-cli load` charges a budget of its own,
+`--load-memory-bytes`. It writes in strict mode, so its crash loses no
+acknowledged row.
 
 The ceiling is a number of bytes and not a time.
 [The crash window in seconds](ingest.md#the-crash-window-in-seconds) turns it
@@ -525,6 +525,8 @@ holds bytes that a crash does not lose:
 - HTTP request bodies while they are decompressed, and the declared body-path
   columns that a log flush builds. Those columns can take the gauge past the
   ceiling;
+- the [projected label bytes](ingest.md#projected-resolved-label-bytes-adr-2708-d2)
+  of an OTLP or OTAP request while it is normalized;
 - rows that were handed to another shard set and are stored there, while another
   shard of that set still holds a part of the same buffer.
 
