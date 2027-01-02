@@ -3517,4 +3517,953 @@ mod tests {
             .collect();
         assert_eq!(keys(&ours), expected);
     }
+
+    /// Reads of several segments at once. Every test polls the query itself and
+    /// decides which parked GET completes next, so the order is the test's.
+    mod parallel {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        use tokio::sync::oneshot;
+
+        use super::*;
+
+        const START: i64 = NOW - NS_PER_HOUR;
+        const TIE_TS: i64 = NOW - 20 * NS_PER_SEC;
+
+        struct ParkedGet {
+            id: u64,
+            release: oneshot::Sender<()>,
+        }
+
+        /// The data-object GETs of a [`GatedStore`].
+        #[derive(Default)]
+        struct Gets {
+            arrived: Vec<String>,
+            parked: Vec<ParkedGet>,
+            open: usize,
+        }
+
+        /// Parks every data-object GET until the test releases it, and counts
+        /// the ones that are open. A GET whose future is dropped is closed.
+        struct GatedStore {
+            inner: Arc<dyn ObjectStoreBackend>,
+            gets: Arc<Mutex<Gets>>,
+        }
+
+        struct OpenGet {
+            id: u64,
+            gets: Arc<Mutex<Gets>>,
+        }
+
+        impl Drop for OpenGet {
+            fn drop(&mut self) {
+                let mut gets = self.gets.lock().unwrap();
+                gets.open -= 1;
+                gets.parked.retain(|get| get.id != self.id);
+            }
+        }
+
+        impl GatedStore {
+            fn over(inner: Arc<dyn ObjectStoreBackend>) -> Arc<Self> {
+                Arc::new(GatedStore {
+                    inner,
+                    gets: Arc::default(),
+                })
+            }
+
+            fn parked(&self) -> usize {
+                self.gets.lock().unwrap().parked.len()
+            }
+
+            fn open(&self) -> usize {
+                self.gets.lock().unwrap().open
+            }
+
+            fn arrived(&self) -> Vec<String> {
+                self.gets.lock().unwrap().arrived.clone()
+            }
+
+            fn release(&self, order: Order) {
+                let mut gets = self.gets.lock().unwrap();
+                let at = match order {
+                    Order::FirstFirst => 0,
+                    Order::LastFirst => gets.parked.len() - 1,
+                };
+                let get = gets.parked.remove(at);
+                get.release.send(()).expect("the parked GET is alive");
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStoreBackend for GatedStore {
+            async fn put(
+                &self,
+                key: &str,
+                data: bytes::Bytes,
+                opts: ravel_object_store::PutOptions,
+            ) -> Result<ravel_object_store::PutOutcome, StoreError> {
+                self.inner.put(key, data, opts).await
+            }
+            async fn get(
+                &self,
+                key: &str,
+                range: GetRange,
+            ) -> Result<ravel_object_store::GetOutcome, StoreError> {
+                if !key.ends_with(".rseg") {
+                    return self.inner.get(key, range).await;
+                }
+                let (release, released) = oneshot::channel();
+                let _open = {
+                    let mut gets = self.gets.lock().unwrap();
+                    let id = gets.arrived.len() as u64;
+                    gets.arrived.push(key.to_string());
+                    gets.open += 1;
+                    gets.parked.push(ParkedGet {
+                        id,
+                        release,
+                    });
+                    OpenGet {
+                        id,
+                        gets: Arc::clone(&self.gets),
+                    }
+                };
+                released.await.expect("the test releases the GET");
+                self.inner.get(key, range).await
+            }
+            async fn head(&self, key: &str) -> Result<ravel_object_store::ObjectMeta, StoreError> {
+                self.inner.head(key).await
+            }
+            async fn list(
+                &self,
+                prefix: &str,
+                page: Option<ravel_object_store::PageToken>,
+            ) -> Result<ravel_object_store::ListPage, StoreError> {
+                self.inner.list(prefix, page).await
+            }
+            async fn list_delimited(
+                &self,
+                prefix: &str,
+            ) -> Result<ravel_object_store::DelimitedList, StoreError> {
+                self.inner.list_delimited(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), StoreError> {
+                self.inner.delete(key).await
+            }
+            fn capabilities(&self) -> ravel_object_store::Capabilities {
+                self.inner.capabilities()
+            }
+        }
+
+        /// Which parked GET completes next.
+        #[derive(Clone, Copy, Debug)]
+        enum Order {
+            FirstFirst,
+            LastFirst,
+        }
+
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// A query polled by the test.
+        struct Driven<'a, T> {
+            query: Pin<Box<dyn Future<Output = T> + 'a>>,
+            store: Arc<GatedStore>,
+            /// How many GETs were open each time the query could not go on.
+            open: Vec<usize>,
+        }
+
+        impl<'a, T> Driven<'a, T> {
+            fn new(store: &Arc<GatedStore>, query: impl Future<Output = T> + 'a) -> Self {
+                Driven {
+                    query: Box::pin(query),
+                    store: Arc::clone(store),
+                    open: Vec::new(),
+                }
+            }
+
+            /// Polls until the query is done or only a parked GET can wake it.
+            async fn settle(&mut self) -> Option<T> {
+                let woken = Arc::new(Woken::default());
+                let waker = Waker::from(Arc::clone(&woken));
+                loop {
+                    woken.0.store(false, Ordering::SeqCst);
+                    let polled = self.query.as_mut().poll(&mut Context::from_waker(&waker));
+                    if let Poll::Ready(out) = polled {
+                        return Some(out);
+                    }
+                    // The catalog resolve can wait for work that is not a GET
+                    // of this store's gate.
+                    if !woken.0.load(Ordering::SeqCst) && self.store.parked() > 0 {
+                        self.open.push(self.store.open());
+                        return None;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            /// Runs to the end, one released GET at a time.
+            async fn finish(&mut self, order: Order) -> T {
+                loop {
+                    if let Some(out) = self.settle().await {
+                        return out;
+                    }
+                    self.store.release(order);
+                }
+            }
+        }
+
+        /// A state over `inner` whose reads are gated. The GET limiter has more
+        /// permits than any fan-out here, so it bounds nothing.
+        fn gated(
+            inner: Arc<dyn ObjectStoreBackend>,
+            config: EngineConfig,
+            max_exemplars: usize,
+        ) -> (ExemplarsState, Arc<GatedStore>) {
+            let store = GatedStore::over(inner);
+            let mut state = build_state(
+                Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
+                Duration::from_secs(30),
+                config,
+                max_exemplars,
+            );
+            state.get_limiter = Arc::new(ravel_query::GetLimiter::new(256).expect("permits"));
+            (state, store)
+        }
+
+        fn fan_out(n: usize) -> EngineConfig {
+            EngineConfig {
+                promql_fetch_fanout: Some(n),
+                ..EngineConfig::default()
+            }
+        }
+
+        type Collected = Result<(Vec<ExemplarSeriesJson>, QueryStatsJson), ServiceError>;
+
+        fn request() -> ExemplarsRequest {
+            ExemplarsRequest {
+                query: "m".to_string(),
+                start_ns: START,
+                end_ns: NOW,
+                min_tokens: Vec::new(),
+                deadline: Duration::from_secs(30),
+            }
+        }
+
+        /// What one gated query did.
+        struct Ran {
+            result: Collected,
+            open: Vec<usize>,
+            arrived: Vec<String>,
+            left_open: usize,
+        }
+
+        async fn run_gated(
+            inner: Arc<dyn ObjectStoreBackend>,
+            config: EngineConfig,
+            max_exemplars: usize,
+            order: Order,
+        ) -> Ran {
+            let (state, store) = gated(inner, config, max_exemplars);
+            let request = request();
+            let live = LiveCost::new();
+            let mut query = Driven::new(
+                &store,
+                collect_within_deadline(
+                    &state,
+                    tenant().hash(),
+                    &request,
+                    Duration::from_secs(30),
+                    &live,
+                ),
+            );
+            let result = query.finish(order).await;
+            Ran {
+                result,
+                open: std::mem::take(&mut query.open),
+                arrived: store.arrived(),
+                left_open: store.open(),
+            }
+        }
+
+        fn refusal(ran: Ran) -> ServiceError {
+            match ran.result {
+                Ok(_) => panic!("the query is refused"),
+                Err(err) => err,
+            }
+        }
+
+        /// An answer with every float as its bits, and its stats.
+        type Answer = (
+            Vec<(
+                BTreeMap<String, String>,
+                Vec<(BTreeMap<String, String>, u64, u64)>,
+            )>,
+            Value,
+        );
+
+        fn answer(ran: Ran) -> Answer {
+            let (series, stats) = ran.result.expect("the query answers");
+            let series = series
+                .into_iter()
+                .map(|s| {
+                    let exemplars = s
+                        .exemplars
+                        .into_iter()
+                        .map(|e| {
+                            let value: f64 = e.value.parse().expect("a float");
+                            (e.labels, value.to_bits(), e.timestamp.0.to_bits())
+                        })
+                        .collect();
+                    (s.series_labels, exemplars)
+                })
+                .collect();
+            (series, serde_json::to_value(&stats).expect("stats"))
+        }
+
+        /// Publishes `count` segments of one distinct exemplar each.
+        async fn publish_simple(store: &MemoryStore, count: u8) {
+            for i in 0..count {
+                let (sid, series) =
+                    scalar_series(&tenant(), "m", &[], &[(NOW - 60 * NS_PER_SEC, 1.0)]);
+                let ex = exemplar(sid, TIE_TS, f64::from(i), [i + 1; 16], SPAN_ID, &[]);
+                publish_segment(store, u64::from(i) + 1, vec![series], vec![ex]).await;
+            }
+        }
+
+        async fn simple(count: u8) -> Arc<MemoryStore> {
+            let store = Arc::new(MemoryStore::new());
+            publish_simple(&store, count).await;
+            store
+        }
+
+        /// The data objects in snapshot order.
+        async fn object_keys(store: &Arc<MemoryStore>) -> Vec<String> {
+            let ran = run_gated(
+                Arc::clone(store) as Arc<dyn ObjectStoreBackend>,
+                fan_out(1),
+                DEFAULT_MAX_EXEMPLARS,
+                Order::FirstFirst,
+            )
+            .await;
+            assert!(ran.result.is_ok());
+            ran.arrived
+        }
+
+        /// With 16 segments released in order, the reads in flight stay at the
+        /// fan-out until fewer segments than that are left.
+        #[tokio::test]
+        async fn exactly_the_fan_out_is_in_flight() {
+            let store = simple(16).await;
+            for n in [1usize, 8] {
+                let ran = run_gated(
+                    store.clone(),
+                    fan_out(n),
+                    DEFAULT_MAX_EXEMPLARS,
+                    Order::FirstFirst,
+                )
+                .await;
+                assert!(ran.result.is_ok());
+                let expected: Vec<usize> = (1..=16usize).rev().map(|left| left.min(n)).collect();
+                assert_eq!(ran.open, expected, "fan-out {n}");
+            }
+        }
+
+        /// A finished read that waits for its turn keeps its place, so the
+        /// reads behind a slow first segment do not go past the fan-out.
+        #[tokio::test]
+        async fn finished_reads_count_until_they_are_merged() {
+            let store = simple(16).await;
+            let (state, gate) = gated(store, fan_out(8), DEFAULT_MAX_EXEMPLARS);
+            let (request, live) = (request(), LiveCost::new());
+            let mut query = Driven::new(
+                &gate,
+                collect_within_deadline(
+                    &state,
+                    tenant().hash(),
+                    &request,
+                    Duration::from_secs(30),
+                    &live,
+                ),
+            );
+            for left in (1..=8usize).rev() {
+                assert!(query.settle().await.is_none());
+                assert_eq!(gate.open(), left);
+                assert_eq!(gate.arrived().len(), 8);
+                if left > 1 {
+                    gate.release(Order::LastFirst);
+                }
+            }
+            gate.release(Order::LastFirst);
+            assert!(query.settle().await.is_none());
+            assert_eq!(gate.arrived().len(), 16);
+        }
+
+        /// The HTTP handler reads the server's `promql_fetch_fanout`.
+        #[tokio::test]
+        async fn the_handler_reads_the_configured_fan_out() {
+            let config = EngineConfig {
+                fetch_concurrency: 5,
+                ..fan_out(3)
+            };
+            let (state, store) = gated(simple(9).await, config, DEFAULT_MAX_EXEMPLARS);
+            let app = router(state);
+            let mut driven = Driven::new(&store, query(&app, "m"));
+            let (status, body) = driven.finish(Order::FirstFirst).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(driven.open, [3, 3, 3, 3, 3, 3, 3, 2, 1]);
+        }
+
+        fn traced(sid: SeriesId, trace: u8, value: f64) -> ExemplarInput {
+            exemplar(sid, TIE_TS, value, [trace; 16], SPAN_ID, &[("k", "v")])
+        }
+
+        /// Segments with 3, 1, 2, 0 and 6 exemplars in the window. The first
+        /// and the third hold the same record of value 1.5; it ties on
+        /// `(ts, trace id)` with the third's 2.5 and the last's 0.5, so the
+        /// order of the three values in the answer says which copy was kept.
+        async fn uneven() -> Arc<MemoryStore> {
+            let store = Arc::new(MemoryStore::new());
+            let at = NOW - 60 * NS_PER_SEC;
+            let a_series = || scalar_series(&tenant(), "m", &[("job", "a")], &[(at, 1.0)]).1;
+            let a = a_series().series_id;
+            let (b, b_series) = scalar_series(&tenant(), "m", &[("job", "b")], &[(at, 1.0)]);
+            let (other, other_series) = scalar_series(&tenant(), "other", &[], &[(at, 1.0)]);
+            publish_segment(
+                &store,
+                1,
+                vec![a_series()],
+                vec![
+                    traced(a, 9, 1.5),
+                    traced(a, 1, -0.0),
+                    traced(a, 2, f64::INFINITY),
+                ],
+            )
+            .await;
+            publish_segment(&store, 2, vec![other_series], vec![traced(other, 1, 7.0)]).await;
+            publish_segment(
+                &store,
+                3,
+                vec![a_series()],
+                vec![traced(a, 9, 2.5), traced(a, 9, 1.5)],
+            )
+            .await;
+            let old = NOW - 5 * NS_PER_HOUR;
+            let (_, old_series) = scalar_series(&tenant(), "m", &[("job", "a")], &[(old, 1.0)]);
+            let old_ex = exemplar(a, old, 8.0, TRACE_ID, SPAN_ID, &[]);
+            publish_segment(&store, 4, vec![old_series], vec![old_ex]).await;
+            let mut last: Vec<ExemplarInput> = (1u8..=5)
+                .map(|i| traced(b, i, 0.1 * f64::from(i)))
+                .collect();
+            last.push(traced(a, 9, 0.5));
+            last.push(exemplar(b, old, 8.0, TRACE_ID, SPAN_ID, &[]));
+            publish_segment(&store, 5, vec![b_series, a_series()], last).await;
+            store
+        }
+
+        #[tokio::test]
+        async fn the_answer_does_not_depend_on_the_fan_out() {
+            let store = uneven().await;
+            let one = answer(
+                run_gated(
+                    store.clone(),
+                    fan_out(1),
+                    DEFAULT_MAX_EXEMPLARS,
+                    Order::FirstFirst,
+                )
+                .await,
+            );
+            let values = |job: &str| -> Vec<u64> {
+                let (_, exemplars) = one
+                    .0
+                    .iter()
+                    .find(|(labels, _)| labels["job"] == job)
+                    .expect("the series is in the answer");
+                exemplars.iter().map(|(_, value, _)| *value).collect()
+            };
+            assert_eq!(one.0.len(), 2);
+            // Trace ids 1, 2, 9, 9, 9: the tie is in the order of the segments.
+            assert_eq!(
+                values("a"),
+                [-0.0, f64::INFINITY, 1.5, 2.5, 0.5].map(f64::to_bits)
+            );
+            assert_eq!(values("b").len(), 5);
+            assert_eq!(one.1["segmentsFetched"], 4, "one is outside the window");
+            assert_eq!(one.1["accounting"]["segmentsOpened"], 4, "{}", one.1);
+
+            for n in [0usize, 1, 2, 8, 64] {
+                for order in [Order::FirstFirst, Order::LastFirst] {
+                    let ran =
+                        run_gated(store.clone(), fan_out(n), DEFAULT_MAX_EXEMPLARS, order).await;
+                    assert_eq!(ran.open.first(), Some(&n.clamp(1, 4)));
+                    assert_eq!(answer(ran), one, "fan-out {n}, {order:?}");
+                }
+            }
+        }
+
+        /// Six distinct exemplars in three segments, with repeats inside the
+        /// first, which alone holds more records than that, and across all.
+        #[tokio::test]
+        async fn the_cap_counts_distinct_exemplars_of_all_segments() {
+            let store = Arc::new(MemoryStore::new());
+            let segment = || scalar_series(&tenant(), "m", &[], &[(NOW - 60 * NS_PER_SEC, 1.0)]);
+            let sid = segment().0;
+            for (seq, traces) in [
+                (1, vec![1u8, 1, 1, 1, 1, 1, 1, 2]),
+                (2, vec![1, 2, 3, 4]),
+                (3, vec![4, 5, 1, 6]),
+            ] {
+                let exemplars = traces.into_iter().map(|t| traced(sid, t, 1.0)).collect();
+                publish_segment(&store, seq, vec![segment().1], exemplars).await;
+            }
+            for n in [1usize, 8] {
+                for order in [Order::FirstFirst, Order::LastFirst] {
+                    let (answered, _) =
+                        answer(run_gated(store.clone(), fan_out(n), 6, order).await);
+                    assert_eq!(answered[0].1.len(), 6, "fan-out {n}");
+
+                    let err = refusal(run_gated(store.clone(), fan_out(n), 5, order).await);
+                    assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+                    assert_eq!(err.message, too_many_exemplars(5).message, "fan-out {n}");
+                }
+            }
+        }
+
+        #[test]
+        fn one_segment_hands_over_at_most_one_record_past_the_cap() {
+            let label_set = labels("m", &[]);
+            let series: Vec<(SeriesId, LabelSet)> = (0u8..4)
+                .map(|i| (SeriesId([i; 16]), label_set.clone()))
+                .collect();
+            let record = |ts_ns| ExemplarRecord {
+                series_index: 0,
+                ts_ns,
+                value: 1.0,
+                trace_id: TRACE_ID,
+                span_id: SPAN_ID,
+                attrs: Vec::new(),
+            };
+            let read = |records: &[(usize, i64)]| SegmentExemplars {
+                series: series.clone(),
+                records: records
+                    .iter()
+                    .map(|&(slot, ts)| (slot, record(ts)))
+                    .collect(),
+            };
+            let kept = |read: &SegmentExemplars| -> Vec<(usize, i64)> {
+                read.records.iter().map(|(s, r)| (*s, r.ts_ns)).collect()
+            };
+            let all = [(0, 1), (0, 1), (1, 1), (1, 2), (2, 3), (3, 4)];
+
+            let whole = bound_segment(read(&all), 6);
+            assert_eq!(kept(&whole), all, "within the cap nothing is cut");
+            let cut = bound_segment(read(&all), 2);
+            assert_eq!(kept(&cut), [(0, 1), (1, 1), (1, 2)]);
+            assert_eq!(cut.series.len(), 2, "a series with no record left goes");
+        }
+
+        /// The limit is on the resolve's requests and one GET per segment. Past
+        /// it, one GET is issued and no other follows, at any fan-out.
+        #[tokio::test]
+        async fn the_request_limit_is_exact_at_any_fan_out() {
+            let store = simple(12).await;
+            let total = {
+                let ran = run_gated(
+                    store.clone(),
+                    fan_out(1),
+                    DEFAULT_MAX_EXEMPLARS,
+                    Order::FirstFirst,
+                )
+                .await;
+                ran.result.expect("answers").1.spend().total_s3_requests()
+            };
+            assert!(total > 12, "the resolve issues requests too");
+            for n in [1usize, 8] {
+                for order in [Order::FirstFirst, Order::LastFirst] {
+                    let limited = |max| EngineConfig {
+                        max_s3_requests: RequestLimit::Bounded(max),
+                        ..fan_out(n)
+                    };
+                    let run =
+                        |max| run_gated(store.clone(), limited(max), DEFAULT_MAX_EXEMPLARS, order);
+                    let at = run(total).await;
+                    assert!(at.result.is_ok(), "fan-out {n}: the total is allowed");
+                    assert_eq!(at.open.first(), Some(&n));
+
+                    for (below, gets) in [(1, 12), (4, 9)] {
+                        let ran = run(total - below).await;
+                        assert_eq!(ran.arrived.len(), gets, "fan-out {n}, {below} below");
+                        let err = refusal(ran);
+                        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+                        let max = total - below;
+                        let expected = ServiceError::from_query(
+                            request_budget_exceeded(max + 1, RequestLimit::Bounded(max))
+                                .expect("over"),
+                        );
+                        assert_eq!(err.message, expected.message, "fan-out {n}");
+                    }
+                }
+            }
+        }
+
+        /// A read starts ahead of its turn only while the objects already
+        /// started leave room in the byte limit. Past it, reads go one by one.
+        #[tokio::test]
+        async fn reads_ahead_stay_within_the_byte_limit() {
+            let store = simple(8).await;
+            let keys = object_keys(&store).await;
+            let size = store.head(&keys[0]).await.expect("head").size;
+            let free = run_gated(
+                store.clone(),
+                fan_out(8),
+                DEFAULT_MAX_EXEMPLARS,
+                Order::FirstFirst,
+            )
+            .await;
+            let spent = free.result.expect("answers").1.spend().total_s3_bytes();
+            let objects: u64 = {
+                let mut sum = 0;
+                for key in &keys {
+                    sum += store.head(key).await.expect("head").size;
+                }
+                sum
+            };
+            let config = EngineConfig {
+                max_bytes_scanned: ByteLimit::Bounded(spent - objects + 2 * size + size / 2),
+                ..fan_out(8)
+            };
+            let ran = run_gated(store, config, DEFAULT_MAX_EXEMPLARS, Order::FirstFirst).await;
+            assert!(ran.result.is_ok(), "this endpoint refuses no bytes");
+            assert_eq!(ran.open, [3, 2, 1, 1, 1, 1, 1, 1]);
+        }
+
+        fn faulted(
+            store: &Arc<MemoryStore>,
+            faults: &[(&str, ScriptedFault)],
+        ) -> Arc<FaultStore<Arc<MemoryStore>>> {
+            let plan = faults
+                .iter()
+                .fold(FaultPlan::empty(), |plan, (key, fault)| {
+                    plan.with_rule(
+                        Rule::new(Op::Get, fault.clone())
+                            .with_key_contains(*key)
+                            .with_occurrence(Occurrence::Nth(1)),
+                    )
+                });
+            Arc::new(FaultStore::new(Arc::clone(store), plan))
+        }
+
+        /// The later segment fails first; the earlier one's error is returned,
+        /// and a vanished later object causes no retry.
+        #[tokio::test]
+        async fn the_first_failing_segment_in_order_decides_the_error() {
+            let store = simple(8).await;
+            let keys = object_keys(&store).await;
+            let alone = faulted(&store, &[(&keys[1], ScriptedFault::CorruptRange)]);
+            let corrupt = refusal(
+                run_gated(alone, fan_out(1), DEFAULT_MAX_EXEMPLARS, Order::FirstFirst).await,
+            );
+            assert_eq!(corrupt.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+            for (later, kind) in [
+                (ScriptedFault::Timeout, FaultKind::Timeout),
+                (ScriptedFault::NotFoundBlip, FaultKind::NotFoundBlip),
+            ] {
+                let inner = faulted(
+                    &store,
+                    &[(&keys[1], ScriptedFault::CorruptRange), (&keys[5], later)],
+                );
+                let ran = run_gated(
+                    inner.clone(),
+                    fan_out(8),
+                    DEFAULT_MAX_EXEMPLARS,
+                    Order::LastFirst,
+                )
+                .await;
+                assert_eq!(inner.fault_count(Op::Get, FaultKind::CorruptRange), 1);
+                assert_eq!(inner.fault_count(Op::Get, kind), 1);
+                assert_eq!(ran.arrived.len(), 8, "one attempt");
+                let err = refusal(ran);
+                assert_eq!(err.status, corrupt.status);
+                assert_eq!(err.message, corrupt.message);
+            }
+        }
+
+        /// The reverse order of faults: the earlier segment's vanished object
+        /// gives the retry, whatever a later segment failed with, and the reads
+        /// in flight are dropped before the second attempt.
+        #[tokio::test]
+        async fn a_vanished_object_is_retried_once_and_answers() {
+            let store = simple(8).await;
+            let keys = object_keys(&store).await;
+            let clean = answer(
+                run_gated(
+                    store.clone(),
+                    fan_out(1),
+                    DEFAULT_MAX_EXEMPLARS,
+                    Order::FirstFirst,
+                )
+                .await,
+            );
+            let inner = faulted(
+                &store,
+                &[
+                    (&keys[1], ScriptedFault::NotFoundBlip),
+                    (&keys[5], ScriptedFault::Timeout),
+                ],
+            );
+            let ran = run_gated(
+                inner.clone(),
+                fan_out(8),
+                DEFAULT_MAX_EXEMPLARS,
+                Order::LastFirst,
+            )
+            .await;
+            assert_eq!(inner.fault_count(Op::Get, FaultKind::NotFoundBlip), 1);
+            assert_eq!(inner.fault_count(Op::Get, FaultKind::Timeout), 1);
+            assert_eq!(ran.arrived.len(), 16, "two attempts");
+            assert_eq!(answer(ran).0, clean.0);
+
+            // Gone in both attempts: no third one.
+            let gone = Arc::new(FaultStore::new(
+                Arc::clone(&store),
+                FaultPlan::empty().with_rule(
+                    Rule::new(Op::Get, ScriptedFault::NotFoundBlip).with_key_contains(&keys[1]),
+                ),
+            ));
+            let ran = run_gated(
+                gone.clone(),
+                fan_out(8),
+                DEFAULT_MAX_EXEMPLARS,
+                Order::LastFirst,
+            )
+            .await;
+            assert_eq!(gone.fault_count(Op::Get, FaultKind::NotFoundBlip), 2);
+            let expected = ServiceError::from_query(QueryError::SnapshotInvalidated);
+            assert_eq!(refusal(ran).message, expected.message);
+        }
+
+        #[tokio::test]
+        async fn erasure_gives_the_same_answer_at_any_fan_out() {
+            let store = uneven().await;
+            put_dreq(&store, &tenant(), &[("job", "a")], 0, 0).await;
+            let run = |n| {
+                run_gated(
+                    store.clone(),
+                    fan_out(n),
+                    DEFAULT_MAX_EXEMPLARS,
+                    Order::LastFirst,
+                )
+            };
+            let one = answer(run(1).await);
+            assert_eq!(one.0.len(), 1);
+            assert_eq!(one.0[0].0["job"], "b");
+            assert_eq!(answer(run(8).await), one);
+        }
+
+        /// An error drops the reads in flight behind it.
+        #[tokio::test]
+        async fn an_error_drops_the_reads_in_flight() {
+            let store = simple(8).await;
+            let keys = object_keys(&store).await;
+            let inner = faulted(&store, &[(&keys[0], ScriptedFault::Timeout)]);
+            let ran = run_gated(inner, fan_out(8), DEFAULT_MAX_EXEMPLARS, Order::FirstFirst).await;
+            assert!(ran.result.is_err());
+            assert_eq!(ran.open, [8], "the others were still parked");
+            assert_eq!(ran.left_open, 0);
+        }
+
+        /// The wall deadline ends the query with its reads parked, and both it
+        /// and a dropped query drop them.
+        #[tokio::test(start_paused = true)]
+        async fn the_deadline_drops_the_reads_in_flight() {
+            let (state, store) = gated(simple(16).await, fan_out(8), DEFAULT_MAX_EXEMPLARS);
+            let (request, live) = (request(), LiveCost::new());
+            let deadline = Duration::from_secs(7);
+            let run =
+                || collect_within_deadline(&state, tenant().hash(), &request, deadline, &live);
+            let mut query = Driven::new(&store, run());
+            assert!(query.settle().await.is_none());
+            assert_eq!(store.open(), 8);
+            tokio::time::advance(deadline + Duration::from_millis(1)).await;
+            let out = query.settle().await.expect("the deadline ends the query");
+            let err = out.err().expect("the deadline is an error");
+            assert_eq!(err.status, StatusCode::GATEWAY_TIMEOUT);
+            // `query` is still alive here.
+            assert_eq!(store.open(), 0);
+            assert_eq!(store.arrived().len(), 8);
+
+            let mut dropped = Driven::new(&store, run());
+            assert!(dropped.settle().await.is_none());
+            assert_eq!(store.open(), 8);
+            drop(dropped);
+            assert_eq!(store.open(), 0);
+        }
+
+        /// `count` L1 parts, each with one exemplar of its own series and
+        /// `samples` samples of provenance, which the budget is charged for.
+        async fn charged_segments(
+            store: &MemoryStore,
+            count: usize,
+            samples: usize,
+        ) -> Vec<SegmentRef> {
+            let mut segments = Vec::new();
+            for i in 0..count {
+                let key = format!("test/part-{i}.rseg");
+                let metric = format!("m{i}");
+                segments
+                    .push(put_l1_with_provenance_and_exemplar(store, &key, &metric, samples).await);
+            }
+            segments
+        }
+
+        fn every_series() -> ExemplarSelection {
+            ExemplarSelection {
+                matcher_sets: vec![Vec::new()],
+                series_ids: None,
+                erasure: Vec::new(),
+                start_ns: START,
+                end_ns: NOW,
+            }
+        }
+
+        fn budget(limit: u64) -> Arc<ravel_memory::MemoryBudget> {
+            Arc::new(ravel_memory::MemoryBudget::new(limit))
+        }
+
+        /// The smallest memory limit one read of `segment` answers under.
+        async fn room_for_one(store: &Arc<MemoryStore>, segment: &SegmentRef) -> u64 {
+            let (mut refused, mut enough) = (0u64, 1u64 << 30);
+            while enough - refused > 1 {
+                let limit = refused + (enough - refused) / 2;
+                let state = build_state_with_budget(store.clone(), &budget(limit));
+                let accounting = QueryAccounting::new();
+                let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
+                match reads.read(segment).await {
+                    Ok(_) => enough = limit,
+                    Err(FetchError::FetchMemoryExhausted { .. }) => refused = limit,
+                    Err(err) => panic!("{err}"),
+                }
+            }
+            enough
+        }
+
+        fn metric_names(collected: &[CollectedExemplar]) -> Vec<&str> {
+            collected
+                .iter()
+                .map(|(_, labels, _)| labels.get(METRIC_NAME_LABEL).expect("a name"))
+                .collect()
+        }
+
+        const PART_NAMES: [&str; 8] = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+
+        /// The budget refuses all eight reads of the first pass: the test holds
+        /// the room for one that a neighbour's decode would hold. Then it gives
+        /// that room back, and each segment is read again alone. The request
+        /// limit has room for one GET per segment, and the repeats do not count.
+        #[tokio::test]
+        async fn a_refused_segment_is_read_again_alone() {
+            let memory = Arc::new(MemoryStore::new());
+            let segments = charged_segments(&memory, 8, 64).await;
+            let room = room_for_one(&memory, &segments[0]).await;
+            let store = GatedStore::over(memory);
+            let config = EngineConfig {
+                max_s3_requests: RequestLimit::Bounded(8),
+                ..fan_out(8)
+            };
+
+            let tight = budget(room);
+            let state = build_state_with_budget(store.clone(), &tight);
+            let accounting = QueryAccounting::new();
+            let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
+            let neighbour = tight.reserve(room).expect("the budget is free");
+            let mut query = Driven::new(&store, read_segments(&reads, &segments, &config));
+            for left in (1..=8usize).rev() {
+                assert!(query.settle().await.is_none());
+                assert_eq!(store.open(), left);
+                store.release(Order::FirstFirst);
+            }
+            assert!(query.settle().await.is_none());
+            assert_eq!(tight.accounted_refusals(), 8);
+            assert_eq!(store.arrived()[8], segments[0].data_object_key);
+            drop(neighbour);
+            query.open.clear();
+            let Ok(collected) = query.finish(Order::FirstFirst).await else {
+                panic!("each segment alone fits the budget");
+            };
+            assert_eq!(query.open, [1; 8], "one at a time after a refusal");
+            assert_eq!(metric_names(&collected), PART_NAMES);
+            assert_eq!(tight.accounted_refusals(), 8, "no second read is refused");
+            assert_eq!(accounting.snapshot().total_s3_requests(), 16);
+        }
+
+        /// A segment that does not fit alone is refused, after one second read.
+        #[tokio::test]
+        async fn a_segment_refused_alone_is_an_error() {
+            let memory = Arc::new(MemoryStore::new());
+            let segments = charged_segments(&memory, 8, 64).await;
+            let room = room_for_one(&memory, &segments[0]).await;
+            let store = GatedStore::over(memory);
+            let tight = budget(room - 1);
+            let state = build_state_with_budget(store.clone(), &tight);
+            let accounting = QueryAccounting::new();
+            let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
+            let config = fan_out(8);
+            let mut query = Driven::new(&store, read_segments(&reads, &segments, &config));
+            let Err(CollectError::Api(err)) = query.finish(Order::FirstFirst).await else {
+                panic!("the budget has no room for one segment");
+            };
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(store.arrived().len(), 9);
+            assert_eq!(tight.reserved(), 0);
+        }
+
+        struct StepClock(AtomicU64);
+
+        impl ravel_cpu_gate::MonotonicClock for StepClock {
+            fn now_nanos(&self) -> u64 {
+                self.0.fetch_add(1, Ordering::SeqCst)
+            }
+        }
+
+        /// The refusal without a held reservation: decodes that overlap on the
+        /// read CPU gate compete for a budget with room for one. Repeated until
+        /// a decode is refused, and every round answers.
+        #[tokio::test]
+        async fn a_budget_for_one_segment_answers_at_a_fan_out_of_eight() {
+            let store = Arc::new(MemoryStore::new());
+            let segments = charged_segments(&store, 8, 20_000).await;
+            let tight = budget(room_for_one(&store, &segments[0]).await);
+            let mut state = build_state_with_budget(store, &tight);
+            state.read_gate = Some(Arc::new(ravel_cpu_gate::ReadGate::new(
+                ravel_cpu_gate::CpuGateConfig {
+                    inline_floor_bytes: 0,
+                    ..ravel_cpu_gate::CpuGateConfig::with_permits(8)
+                },
+                Arc::new(StepClock(AtomicU64::new(0))),
+            )));
+            let config = fan_out(8);
+            for _ in 0..200 {
+                let accounting = QueryAccounting::new();
+                let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
+                let Ok(collected) = read_segments(&reads, &segments, &config).await else {
+                    panic!("each segment alone fits the budget");
+                };
+                assert_eq!(metric_names(&collected), PART_NAMES);
+                if tight.accounted_refusals() > 0 {
+                    return;
+                }
+            }
+            panic!("no two decodes overlapped in 200 rounds");
+        }
+    }
 }
