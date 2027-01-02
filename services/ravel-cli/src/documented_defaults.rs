@@ -108,6 +108,7 @@ const DERIVED: &[(&str, &[&str])] = &[
     ),
     ("maintain copy-census", &["--now-ns"]),
     ("maintain migrate", &["--family", "--target-version"]),
+    ("store probe-create", &["--pairs", "--prefix"]),
     #[cfg(feature = "sql-explain")]
     (
         "sql explain",

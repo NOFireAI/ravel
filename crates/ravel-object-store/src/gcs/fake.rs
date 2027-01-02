@@ -108,7 +108,13 @@
 //! [`FakeGcs::script_next_matching`] aims at the next object requests of one
 //! method whose key contains a given text, and passes over every other request.
 //! It can refuse the request unserved, serve it and answer with an error
-//! status, or hold it ([`ScriptedAnswer`]).
+//! status, or hold it ([`ScriptedAnswer`]). [`FakeGcs::conflict_next_creates`]
+//! and [`FakeGcs::refuse_next_creates`] name two of its refusals: a 409 and a
+//! 412 to a PUT that stores nothing.
+//!
+//! [`FakeGcs::hold_until_released`] holds one object request until the test
+//! releases it, with no wait in real time, and tells the test when that request
+//! arrived ([`HeldRequest`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -122,6 +128,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use super::GcsConfig;
 use crate::StoreError;
@@ -215,6 +222,45 @@ struct MatchRule {
     answer: ScriptedAnswer,
 }
 
+/// The test's side of one [`FakeGcs::hold_until_released`]. Dropping it
+/// releases the request.
+#[derive(Debug)]
+pub struct HeldRequest {
+    arrived: watch::Receiver<bool>,
+    release: watch::Sender<bool>,
+}
+
+impl HeldRequest {
+    /// Waits until the request has arrived. The fake takes it when its headers
+    /// are in, so its body can still be on the way.
+    pub async fn arrived(&self) {
+        // An error is the fake dropped, and then no request can arrive: wait
+        // for the test's own end rather than report an arrival.
+        if self.arrived.clone().wait_for(|a| *a).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Whether the request has arrived.
+    pub fn has_arrived(&self) -> bool {
+        *self.arrived.borrow()
+    }
+
+    /// Let the fake serve the request.
+    pub fn release(self) {
+        self.release.send_replace(true);
+    }
+}
+
+/// The fake's side of one [`FakeGcs::hold_until_released`].
+#[derive(Debug)]
+struct Gate {
+    method: String,
+    key_contains: String,
+    arrived: watch::Sender<bool>,
+    released: watch::Receiver<bool>,
+}
+
 /// What the scripts say about one request, decided when it arrives.
 #[derive(Debug, Default)]
 struct Script {
@@ -225,6 +271,8 @@ struct Script {
     hold: Option<Duration>,
     /// The answer of the rule the request matched.
     matched: Option<ScriptedAnswer>,
+    /// The [`FakeGcs::hold_until_released`] the request took.
+    gate: Option<Gate>,
 }
 
 /// One open XML multipart upload, by part number.
@@ -256,6 +304,8 @@ struct Inner {
     holds_fired: AtomicU64,
     /// In the order they were added.
     rules: Mutex<Vec<MatchRule>>,
+    /// In the order they were added. Each holds one request.
+    gates: Mutex<Vec<Gate>>,
     date_secs: AtomicI64,
     /// What each of the next JSON `objects.get` requests does to its object
     /// before it answers, in order.
@@ -299,6 +349,7 @@ impl FakeGcs {
             holds: Mutex::new(VecDeque::new()),
             holds_fired: AtomicU64::new(0),
             rules: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
             date_secs: AtomicI64::new(DEFAULT_DATE_UNIX_SECS),
             races_before_get: Mutex::new(VecDeque::new()),
         });
@@ -403,6 +454,34 @@ impl FakeGcs {
             left: times,
             answer,
         });
+    }
+
+    /// Answer 409 to each of the next `times` object PUTs whose key contains
+    /// `key_contains`, and store nothing: [`Self::script_next_matching`] with
+    /// [`ScriptedAnswer::Fail`].
+    pub fn conflict_next_creates(&self, key_contains: &str, times: usize) {
+        self.script_next_matching("PUT", key_contains, times, ScriptedAnswer::Fail(409));
+    }
+
+    /// As [`Self::conflict_next_creates`], with 412: the answer of a name that
+    /// is taken, for a name that holds no object.
+    pub fn refuse_next_creates(&self, key_contains: &str, times: usize) {
+        self.script_next_matching("PUT", key_contains, times, ScriptedAnswer::Fail(412));
+    }
+
+    /// Hold the next object request of `method` whose decoded key contains
+    /// `key_contains` until the test releases it, and then serve it as usual,
+    /// a scripted answer included. A PUT held here has stored nothing yet.
+    pub fn hold_until_released(&self, method: &str, key_contains: &str) -> HeldRequest {
+        let (arrived_tx, arrived) = watch::channel(false);
+        let (release, released) = watch::channel(false);
+        self.inner.gates.lock().push(Gate {
+            method: method.to_string(),
+            key_contains: key_contains.to_string(),
+            arrived: arrived_tx,
+            released,
+        });
+        HeldRequest { arrived, release }
     }
 
     /// How many requests have arrived and been held, by [`Self::hold_next`] or
@@ -592,6 +671,10 @@ impl Inner {
         };
         let script = self.arrive(recorded);
         let body = axum::body::to_bytes(body, usize::MAX).await;
+        if let Some(mut gate) = script.gate {
+            // An error is the handle dropped, which releases too.
+            let _ = gate.released.wait_for(|released| *released).await;
+        }
         if let Some(hold) = script.hold {
             tokio::time::sleep(hold).await;
         }
@@ -637,7 +720,11 @@ impl Inner {
             Some(_) => None,
             None => self.take_rule(&request),
         };
+        let gate = self.take_gate(&request);
         requests.push(request);
+        if let Some(gate) = &gate {
+            gate.arrived.send_replace(true);
+        }
         if hold.is_some() || matches!(matched, Some(ScriptedAnswer::Hold(_))) {
             self.holds_fired.fetch_add(1, Ordering::Relaxed);
         }
@@ -645,15 +732,33 @@ impl Inner {
             failure,
             hold,
             matched,
+            gate,
         }
     }
 
-    fn take_rule(&self, request: &RecordedRequest) -> Option<ScriptedAnswer> {
+    /// The decoded object key `request` is for, when it is an object request
+    /// for the fake's bucket.
+    fn object_key_of(&self, request: &RecordedRequest) -> Option<String> {
         let path = percent_decode(&request.path, false)?;
         let key = path
             .strip_prefix('/')?
             .strip_prefix(self.bucket.as_str())?
             .strip_prefix('/')?;
+        Some(key.to_string())
+    }
+
+    fn take_gate(&self, request: &RecordedRequest) -> Option<Gate> {
+        let key = self.object_key_of(request)?;
+        let mut gates = self.gates.lock();
+        let at = gates.iter().position(|gate| {
+            gate.method.eq_ignore_ascii_case(&request.method)
+                && key.contains(gate.key_contains.as_str())
+        })?;
+        Some(gates.remove(at))
+    }
+
+    fn take_rule(&self, request: &RecordedRequest) -> Option<ScriptedAnswer> {
+        let key = self.object_key_of(request)?;
         let mut rules = self.rules.lock();
         let rule = rules.iter_mut().find(|rule| {
             rule.left > 0
@@ -1798,5 +1903,70 @@ mod tests {
         assert_eq!(parse_range("bytes=2-"), Some(ByteRange::From(2, None)));
         assert_eq!(parse_range("bytes=-3"), Some(ByteRange::Suffix(3)));
         assert_eq!(parse_range("items=1-2"), None);
+    }
+
+    /// The held PUT stores after its release and not before; a second request
+    /// for the key is served meanwhile.
+    #[tokio::test]
+    async fn a_request_is_held_until_the_test_releases_it() {
+        let fake = FakeGcs::start("b").await.expect("fake GCS starts");
+        let store = Arc::new(GcsStore::new(fake.config()).expect("store builds"));
+        let held = fake.hold_until_released("PUT", "held");
+        assert!(!held.has_arrived());
+        let put = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .put(
+                        "a/held",
+                        Bytes::from_static(b"x"),
+                        PutOptions::create_if_absent(),
+                    )
+                    .await
+            }
+        });
+        held.arrived().await;
+        assert!(held.has_arrived());
+        assert_eq!(fake.data_of("a/held"), None, "held, so not stored");
+        store
+            .put(
+                "a/held",
+                Bytes::from_static(b"y"),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("the hold is used up by the first");
+        held.release();
+        let err = put.await.expect("join").expect_err("the name is taken");
+        assert!(matches!(err, StoreError::AlreadyExists), "{err:?}");
+        assert_eq!(methods_for(&fake, "a/held"), ["PUT", "PUT"]);
+    }
+
+    #[tokio::test]
+    async fn a_scripted_create_refusal_stores_nothing() {
+        let fake = FakeGcs::start("b").await.expect("fake GCS starts");
+        let store = GcsStore::new(fake.config()).expect("store builds");
+        fake.conflict_next_creates("k1", 1);
+        fake.refuse_next_creates("k2", 1);
+        for key in ["k1", "k2"] {
+            let err = store
+                .put(
+                    key,
+                    Bytes::from_static(b"x"),
+                    PutOptions::create_if_absent(),
+                )
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, StoreError::AlreadyExists), "{err:?}");
+            assert_eq!(fake.data_of(key), None);
+            store
+                .put(
+                    key,
+                    Bytes::from_static(b"x"),
+                    PutOptions::create_if_absent(),
+                )
+                .await
+                .expect("one refusal each");
+        }
     }
 }

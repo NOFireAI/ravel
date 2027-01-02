@@ -13,8 +13,9 @@ use ravel_object_store::conformance::{
     BucketControlPlane, BucketProbes, BucketProtectionParams, BucketProtectionReport,
     ConditionState, ProtectionConditionId, probe_bucket_lock_and_config, probe_bucket_protection,
 };
+use ravel_object_store::create_probe::CreateProbe;
 use ravel_object_store::gcs::{GcsConfig, GcsStore};
-use ravel_object_store::instrument::StoreOp;
+use ravel_object_store::instrument::{MonotonicClock, StoreOp};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::{
     S3AuthMode, S3Config, S3HttpConfig, S3Store, UploadIntegrity, is_loopback_endpoint,
@@ -1206,6 +1207,28 @@ fn open_store(args: &StoreArgs, page_size: Option<usize>) -> anyhow::Result<Open
             let store = construct_azure_store(config)?;
             Ok(OpenedStore::Other(Arc::new(store)))
         }
+    }
+}
+
+/// The client of `store probe-create` for the bucket `args` names, whose
+/// answers are stamped with `clock`. Refused, before any request, for a
+/// backend it has no client for.
+pub fn build_create_probe(
+    args: &StoreArgs,
+    clock: Arc<dyn MonotonicClock>,
+) -> anyhow::Result<CreateProbe> {
+    match args.store_kind() {
+        StoreKind::S3 => CreateProbe::s3(s3_config(args)?, args.s3_http_config(), clock)
+            .map_err(|err| anyhow::anyhow!("failed to build the S3 probe client: {err}")),
+        StoreKind::Gcs => CreateProbe::gcs(gcs_config(args, None)?, clock)
+            .map_err(|err| anyhow::anyhow!("failed to build the GCS probe client: {err}")),
+        StoreKind::Azure => anyhow::bail!(
+            "store probe-create is refused under --store azure: it has no client for Azure Blob \
+             Storage, only for --store s3 and --store gcs"
+        ),
+        StoreKind::Memory => anyhow::bail!(
+            "store probe-create measures a real bucket: pass --store s3 or --store gcs"
+        ),
     }
 }
 
