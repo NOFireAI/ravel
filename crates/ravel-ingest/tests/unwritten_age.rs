@@ -330,13 +330,15 @@ macro_rules! age_tests {
                 }
                 // A metrics shard is started again and the others are not. The
                 // new actor's rows come and go beside what the dead one left.
-                let again = rig.write(&tenant("again"), WriteMode::StrictArrival).await;
-                let _ = again;
+                rig.write(&tenant("again"), WriteMode::StrictArrival).await;
                 let more = rig.write(&tenant("again"), WriteMode::StrictArrival).await;
                 assert_eq!(more, $signal == Signal::Metrics);
                 rig.until(9_011).await;
                 let left = if buffered { (9_006, 1) } else { (0, 0) };
                 assert_eq!((rig.age_ms(), rig.unwritten()), left);
+                let open = u64::from($signal != Signal::Metrics);
+                let snapshot = rig.router.metrics().snapshot();
+                assert_eq!(snapshot.flushes_queued_total, open);
             }
         }
 

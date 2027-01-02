@@ -743,14 +743,14 @@ own scaler (`docs/adrs/4314-operator-autoscaling.md:69-73`), and the Grafana
 dashboard plots it against the limit
 (`deploy/grafana/dashboards-standalone/ravel.json:372`). The changelog says
 that a threshold on it fires later. The series below are new with this ADR;
-the first two have landed (tasks 1a and 1b).
+all but the last have landed (tasks 1a, 1b and 7a).
 
 | Series | Type | Meaning | Where |
 |---|---|---|---|
 | `ravel_store_attempt_seconds{op,sent}` | histogram | One observation for each HTTP request. `sent` is `first`, `retry` or `unknown`. The buckets of `ravel_store_latency_seconds`. `execute` returns when the response head arrives, so a PUT is timed in full and a GET to its headers. A request dropped while it is open is observed by a drop guard, with the time it was open | `S3HttpService::call`, timed around the one `execute`, after the authority filter (`crates/ravel-object-store/src/s3/connector.rs:347-377`) |
 | `ravel_ingest_flush_store_requests_total{signal,put}` | counter | Every HTTP request sent inside a flush's store calls; `put` is `data` or `commit`. It is a count of requests and nothing is derived from it by subtraction. For `commit` the scope is the call ingest awaits, `publish_deferring_evidence`, so it includes the read-back GET that follows an `AlreadyExists` (`crates/ravel-commit/src/publish.rs:133-135`, `:231-239`), which is the path a 5xx whose write was applied takes. On S3 and Azure a create that settles a conflict with a HEAD counts 2 (`crates/ravel-object-store/src/s3/connector.rs:54-65`) | a `RequestTally` scope at the six call sites, awaited in place in the flush task (`crates/ravel-object-store/src/request_tally.rs:96-125`) |
-| `ravel_ingest_shard_open_flushes{signal,shard}`, `ravel_ingest_flush_permits{signal}` | gauges | Flushes spawned and not ended on a shard, and the permits a shard of that router has. Both also carry `mode`, as every per-shard series does | shard actors; one series for each shard index in use, which is `--shards` and any higher index of a tenant resharded above it (`docs/guides/observability.md:438-460`) |
-| `ravel_ingest_unwritten_oldest_seconds{signal}` | gauge | Age of the oldest buffered row that is in no published commit and in no loss count; 0 when there is none | each shard actor publishes the least arrival time over its open buffers (`oldest_arrival_ns`, `log_shard.rs:923`) and its flushes that have not ended. A pinned flush carries no arrival time today (`log_shard.rs:1282-1302`), so the actor keeps one for each flush until the task is reaped; that field is new |
+| `ravel_ingest_shard_open_flushes{signal,shard}`, `ravel_ingest_flush_permits{signal}` | gauges | Flushes spawned and not ended on a shard, and the permits a shard of that router has. Both also carry `mode`, as every per-shard series does | the count is the one the shard actors already kept for `--max-queued-flushes`, and the permits come from the router's resolved configuration; one series for each shard index in use, which is `--shards` and any higher index of a tenant resharded above it (`docs/guides/observability.md:438-460`) |
+| `ravel_ingest_unwritten_oldest_seconds{signal}` | gauge | Age of the oldest row, of a buffered or a strict write, in an open buffer or in a flush that has not ended; 0 when there is none | each shard actor publishes the least arrival time over its open buffers and its flushes that have not ended, and keeps one arrival for each flush until the task is reaped (`crates/ravel-ingest/src/unwritten_age.rs`). The router takes the age when it is asked. It can be too old by one flush tick, and a row still in a shard's channel is not in it |
 | `ravel_ingest_buffer_bytes_peak_1m` | gauge | Highest reading of `ravel_ingest_buffer_bytes` in the last 60 s | the budget keeps a second high-water mark that `note_peak` raises (`budget.rs:238-241`); a 1 s ticker in the server takes it, resets it to the current gauge, and exports the largest of the last 60 values |
 
 Retries inside the store client are read from the connector's own mark: the
@@ -1538,7 +1538,7 @@ Test A2t of task 2 passed. Task 3 has landed (#5977 and #5982), and no default
 has moved: the new rule applies only when the hidden flag
 `--ingest-budget-refund piece` is given. Task 1b has landed: the counter
 `ravel_ingest_flush_store_requests_total` (#5998) and the two log lines,
-`flush upload slow` and `flush committed` (#6005).
+`flush upload slow` and `flush committed` (#6005). Task 7a has landed (#6009).
 
 | # | Task | Acceptance tests |
 |---|---|---|

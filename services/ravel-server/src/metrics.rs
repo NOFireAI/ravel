@@ -2195,9 +2195,10 @@ fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestP
         "Seconds since the oldest row a shard holds arrived there, in an open buffer or in a \
          flush that has not ended, of a buffered or a strict write, by signal (ADR-5567). A \
          gauge, computed at the scrape; 0 when there is no such row or the clock went back. It \
-         can name a row written up to one flush tick ago. A row still in a shard's channel is \
-         not in it (ravel_ingest_shard_queue_depth). It keeps the buffered-mode rows a dead \
-         shard actor held, as ravel_ingest_acknowledged_rows_unwritten does.",
+         can be too old, not too young: a row written since the shard's last flush tick can \
+         still be the one it names. A row still in a shard's channel is not in it \
+         (ravel_ingest_shard_queue_depth). It keeps the buffered-mode rows of a shard actor \
+         that a flush panic ended, as ravel_ingest_acknowledged_rows_unwritten does.",
         "gauge",
     );
     for pipeline in pipelines {
@@ -3647,9 +3648,9 @@ fn shard_stats(pipeline: &IngestPipelineSnapshot) -> Vec<(u32, ravel_ingest::Sha
 }
 
 /// The per-shard ingest-skew family (ADR-1692) and the open flushes
-/// (ADR-5567): seven samples per rendered
-/// shard index, labelled `mode`, `signal`, `shard`, fed from each router's
-/// `shard_skew_by_shard` and configured default shard count. No tenant and no operation
+/// (ADR-5567): seven samples per rendered shard index, labelled `mode`,
+/// `signal`, `shard`, fed from each router's `shard_skew_by_shard` and
+/// configured default shard count. No tenant and no operation
 /// label ever joins `shard` on these samples (decision 1). An index at or
 /// above `MAX_SHARD_COUNT` is refused by `Label::shard` rather than rendered;
 /// `shard_stats` never produces one in practice, since the accumulator itself
