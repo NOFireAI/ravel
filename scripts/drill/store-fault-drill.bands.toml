@@ -269,6 +269,7 @@ step = ["only"]
 figure = "gauge_ratio"
 unit = "after / today"
 computed = true
+against = "today"
 max = 0.5
 servers = 3
 source = "cell S, 'at most 0.5 of the gauge of the today arm on the same server'; predicted: chosen (0.31 by arithmetic)"
@@ -716,6 +717,16 @@ computed = true
 min = 1
 servers = 2
 source = "cell R1, 'today refuses on at least 2 of 3'; predicted: generative replay, 198 of 200 runs"
+
+[[figure]]
+cell = "R1"
+arm = ["today"]
+step = ["only"]
+figure = "refused_requests"
+unit = "requests, sum of the counters of [refuses]"
+computed = true
+report = true
+source = "cell SS, 'the refused requests ... are reported beside those of cell R1's today arm'"
 
 [[figure]]
 cell = "R1"
