@@ -56,6 +56,7 @@ use crate::snapshot_format::{
 };
 use crate::tenant_config::DeclaredTypedColumn;
 
+mod catalog_sections;
 mod count_index_refs;
 use count_index_refs::CountIndexRefs;
 mod postings_build;
@@ -2420,45 +2421,12 @@ async fn open_rseg_footer_counted(
     object_size: u64,
     cost: &mut KeyIdxReadCost,
 ) -> Result<ravel_segment::FooterLocation, KeyIdxReadError> {
-    use ravel_segment::FooterOutcome;
     if object_size == 0 {
         return Err("entry names a zero-byte object".to_string().into());
     }
-    let limits = ReaderLimits::default();
-    let suffix_len = object_size.min(KEY_INDEX_FOOTER_SUFFIX_LEN);
-    cost.footer_gets += 1;
-    let tail = store
-        .get(key, GetRange::Suffix(suffix_len))
+    let location = catalog_sections::open_rseg_footer(store, key, object_size, cost)
         .await
-        .map_err(|e| KeyIdxReadError::Get(format!("footer suffix GET: {e}")))?;
-    cost.footer_bytes += tail.data.len() as u64;
-    let total_size = tail.total_size;
-    let location = match ravel_segment::open_from_suffix(&tail.data, total_size, limits)
-        .map_err(|e| format!("RSEG footer: {e}"))?
-    {
-        FooterOutcome::Ready(location) => location,
-        FooterOutcome::NeedRange { offset, len } => {
-            let end = offset
-                .checked_add(len)
-                .ok_or_else(|| "footer range overflows".to_string())?;
-            cost.footer_gets += 1;
-            let got = store
-                .get(key, GetRange::Range(offset, end))
-                .await
-                .map_err(|e| KeyIdxReadError::Get(format!("footer range GET: {e}")))?;
-            cost.footer_bytes += got.data.len() as u64;
-            match ravel_segment::open_from_suffix(&got.data, total_size, limits)
-                .map_err(|e| format!("RSEG footer: {e}"))?
-            {
-                FooterOutcome::Ready(location) => location,
-                FooterOutcome::NeedRange { .. } => {
-                    return Err("footer range GET did not cover the footer"
-                        .to_string()
-                        .into());
-                }
-            }
-        }
-    };
+        .map_err(|e| KeyIdxReadError::of("RSEG footer", e))?;
     if location.footer.tenant_hash.as_slice() != tenant.0.as_slice() {
         return Err("footer names another tenant".to_string().into());
     }
@@ -2542,6 +2510,16 @@ impl KeyIdxReadCost {
 enum KeyIdxReadError {
     Get(String),
     Invalid(String),
+}
+
+impl KeyIdxReadError {
+    /// `error` as the failure of reading `what`.
+    fn of(what: &str, error: PostingsBuildError) -> Self {
+        match error {
+            PostingsBuildError::Store(e) => Self::Get(format!("{what} GET: {e}")),
+            e => Self::Invalid(format!("{what}: {e}")),
+        }
+    }
 }
 
 impl From<String> for KeyIdxReadError {
@@ -8291,21 +8269,16 @@ impl Catalog {
     }
 }
 
-/// Fetch one entry's segment and return the distinct `__name__` values among
-/// its series. The segment is fetched in full (rather than the
-/// footer-suffix-then-range-chase protocol `ravel-query`'s fetcher uses for
-/// query-time page reads): a fold reads every newly-covered entry's catalog
-/// exactly once and needs no page data, so the extra bytes of a single full
-/// GET are cheaper than the extra round trips a suffix chase would add here.
+/// Fetch one entry's segment with one whole GET and return the distinct
+/// `__name__` values among its series.
 ///
-/// This is the one authoritative derivation of a segment's true `__name__`
-/// set from a [`SnapshotEntry`]: [`Catalog::build_postings`] uses it to build
-/// the name-postings index, and `ravel-maintain`'s content-tier scrubber
-/// (ADR-0059 decision 1) uses it to re-derive the same set at rest and diff it
-/// against what a covering postings object claims for the object. Keeping a
-/// single implementation is deliberate: two copies that must always agree
-/// would be a maintenance hazard, since a scrub is only meaningful if it
-/// derives names exactly the way the fold that wrote the postings did.
+/// `ravel-maintain`'s content-tier scrubber (ADR-0059 decision 1) diffs this
+/// set against what a covering postings object claims for the object, which
+/// means something only while both derive the names alike: this function and
+/// [`Catalog::build_postings`] share the key and identity derivation
+/// ([`segment_object_identity`]) and the names of decoded series
+/// ([`segment_names_of_series`]). The postings build reads a large object by
+/// range, and decodes the same catalog sections with the same section checks.
 ///
 /// Level-aware key and identity derivation, matching
 /// `build_segment_ref_from_entry` (`snapshot_resolve.rs`) exactly: an L0

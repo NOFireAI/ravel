@@ -1,17 +1,31 @@
 //! The fold's name-postings build: which names of the previous postings stay
 //! valid for the new entry list, and the reads for the entries without one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
+use bytes::Bytes;
+use ravel_memory::MemoryBudget;
+use ravel_object_store::ObjectStoreBackend;
 use ravel_proto::catalog::v1::SnapshotEntry;
+use ravel_segment::FooterLocation;
 use ravel_types::{Signal, TenantHash};
 
+use super::catalog_sections::{CatalogSections, CatalogSpan, open_rseg_footer};
 use super::{
-    HeldLabelDicts, RequestCounters, fetch_segment_object, metrics_label_value_from_object,
-    segment_names_of_series, segment_series_from_object, series_index,
+    HeldLabelDicts, KeyIdxReadCost, PostingsBuildError, RequestCounters, fetch_segment_at,
+    metrics_label_value_from_object, segment_names_of_series, segment_object_identity,
+    segment_series_from_object, series_index,
 };
 use crate::catalog::Catalog;
 use crate::snapshot_format::NamePostings;
+
+/// An object of at most this many bytes is read whole for its names, with one
+/// GET. A larger one is read by range, a footer GET and a GET of its catalog
+/// sections, unless the fold needs its whole bytes. The value is the one
+/// `ravel-query` opens metrics segments by, `DEFAULT_WHOLE_OBJECT_THRESHOLD`,
+/// which this crate cannot name because `ravel-query` depends on it.
+pub(super) const POSTINGS_WHOLE_OBJECT_MAX_BYTES: u64 = 512 * 1024;
 
 /// blake3 over every field [`segment_object_identity`] reads from an entry:
 /// two entries with one digest name one data object.
@@ -113,6 +127,71 @@ impl CarriedNames {
     }
 }
 
+enum ObjectBytes {
+    Whole(Bytes),
+    Sections(CatalogSections),
+}
+
+/// An object read for its names, its identity checked and nothing decoded.
+struct ReadObject {
+    location: FooterLocation,
+    bytes: ObjectBytes,
+}
+
+/// Reads the data object of `entry`, whole or by range. Both check the footer
+/// identity; the ranged read does so before it asks for the sections.
+async fn read_object(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantHash,
+    signal: Signal,
+    entry: &SnapshotEntry,
+    whole: bool,
+    cost: &mut KeyIdxReadCost,
+) -> Result<ReadObject, PostingsBuildError> {
+    let (key, expected) = segment_object_identity(tenant, signal, entry)?;
+    if whole {
+        cost.section_gets += 1;
+        let (data, location) = fetch_segment_at(store, &key, &expected).await?;
+        return Ok(ReadObject {
+            location,
+            bytes: ObjectBytes::Whole(data),
+        });
+    }
+    let location = open_rseg_footer(store, &key, entry.object_size, cost).await?;
+    expected.check(&location.footer)?;
+    let span = CatalogSpan::of(&location.footer)?;
+    let sections = span.read(store, &key, cost).await?;
+    Ok(ReadObject {
+        location,
+        bytes: ObjectBytes::Sections(sections),
+    })
+}
+
+/// The names of `object`, whose entry is at `ordinal`. An object held whole is
+/// offered to `held` as well.
+fn take_names(
+    budget: &Arc<MemoryBudget>,
+    tenant: &TenantHash,
+    ordinal: usize,
+    object: &ReadObject,
+    held: Option<&mut HeldLabelDicts>,
+) -> Result<HashSet<String>, PostingsBuildError> {
+    let location = &object.location;
+    let mut charge = crate::BudgetCatalogCharge::new(budget);
+    let series = match &object.bytes {
+        ObjectBytes::Whole(data) => segment_series_from_object(location, data, &mut charge)?,
+        ObjectBytes::Sections(sections) => sections.series(location, &mut charge)?,
+    };
+    let names = segment_names_of_series(&series)?;
+    if let (Some(held), ObjectBytes::Whole(data)) = (held, &object.bytes) {
+        held.offer(ordinal, || {
+            metrics_label_value_from_object(tenant, data, location)
+        });
+        held.offer_series(ordinal, || series_index::entry_series_of_catalog(&series));
+    }
+    Ok(names)
+}
+
 impl Catalog {
     /// The name postings of `entries`: the names in `carried`, and those of
     /// the objects it says to read. `None` on any failure (a fetch, identity
@@ -120,9 +199,9 @@ impl Catalog {
     /// entry that fails: a postings build covers every entry or is not
     /// published.
     ///
-    /// With `held_label_dicts`, each object read has its metrics
-    /// `label_value` field offered to it under the entry's ordinal; an entry it
-    /// holds is read by the leaf build with no GET.
+    /// With `held_label_dicts`, an object it wants is read whole and its
+    /// metrics `label_value` field offered to it under the entry's ordinal; an
+    /// entry it holds is read by the leaf build with no GET.
     pub(super) async fn build_postings(
         &self,
         tenant: &TenantHash,
@@ -138,20 +217,17 @@ impl Catalog {
         } = carried;
         for ordinal in to_read {
             let entry = &entries[ordinal];
-            counters.get_requests += 1;
-            let fetched = fetch_segment_object(self.store(), tenant, signal, entry).await;
-            let mut charge = crate::BudgetCatalogCharge::new(self.memory_budget());
-            let names = match fetched.and_then(|(_, data, location)| {
-                let series = segment_series_from_object(&location, &data, &mut charge)?;
-                let names = segment_names_of_series(&series)?;
-                if let Some(held) = held_label_dicts.as_deref_mut() {
-                    held.offer(ordinal, || {
-                        metrics_label_value_from_object(tenant, &data, &location)
-                    });
-                    held.offer_series(ordinal, || series_index::entry_series_of_catalog(&series));
-                }
-                Ok(names)
-            }) {
+            let whole = entry.object_size <= POSTINGS_WHOLE_OBJECT_MAX_BYTES
+                || held_label_dicts
+                    .as_deref()
+                    .is_some_and(|held| held.wants(ordinal));
+            let mut cost = KeyIdxReadCost::default();
+            let read = read_object(self.store(), tenant, signal, entry, whole, &mut cost).await;
+            counters.get_requests += cost.gets();
+            let held = held_label_dicts.as_deref_mut();
+            let names = match read
+                .and_then(|object| take_names(self.memory_budget(), tenant, ordinal, &object, held))
+            {
                 Ok(names) => names,
                 Err(error) => {
                     tracing::warn!(
