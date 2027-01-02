@@ -4,9 +4,11 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use object_store::CredentialProvider;
+use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use super::*;
 use crate::gcs::fake::{FakeGcs, ScriptedAnswer};
@@ -165,7 +167,7 @@ async fn an_s3_create_is_one_request_and_keeps_its_status() {
         let (endpoint, mut requests) =
             scripted(vec![Act::Answer(status, "etag: \"e\"\r\n", body)]).await;
         let probe = s3_probe(&endpoint, LONG);
-        let answer = probe.create(KEY, Bytes::from_static(b"x")).await;
+        let answer = probe.create(KEY, Bytes::from_static(b"x"), None).await;
         assert_eq!(answer.result, CreateResult::Status(status));
         assert_eq!(answer.result.is_created(), status == 200);
         // Reading 0 is the call's own; the request took the next two.
@@ -182,7 +184,7 @@ async fn a_gcs_create_is_one_request_and_keeps_its_status() {
     for status in [409, 412, 500, 503] {
         fake.clear_requests();
         fake.script_next_matching("PUT", KEY, 1, ScriptedAnswer::Fail(status));
-        let answer = probe.create(KEY, Bytes::from_static(b"x")).await;
+        let answer = probe.create(KEY, Bytes::from_static(b"x"), None).await;
         assert_eq!(answer.result, CreateResult::Status(status));
         let requests = fake.requests();
         assert_eq!(requests.len(), 1, "{status}: {requests:?}");
@@ -190,7 +192,7 @@ async fn a_gcs_create_is_one_request_and_keeps_its_status() {
         assert_eq!(fake.data_of(KEY), None);
     }
     for status in [200, 412] {
-        let answer = probe.create(KEY, Bytes::from_static(b"x")).await;
+        let answer = probe.create(KEY, Bytes::from_static(b"x"), None).await;
         assert_eq!(answer.result, CreateResult::Status(status));
     }
 }
@@ -204,14 +206,14 @@ async fn a_timeout_is_one_request() {
     config.request_timeout = short;
     let gcs = CreateProbe::gcs(config, clock()).expect("probe builds");
     let held = fake.hold_until_released("PUT", KEY);
-    let answer = gcs.create(KEY, Bytes::from_static(b"x")).await;
+    let answer = gcs.create(KEY, Bytes::from_static(b"x"), None).await;
     assert_failed(&answer, FailureKind::Timeout);
     assert!(held.has_arrived());
     assert_eq!(fake.requests().len(), 1);
 
     let (endpoint, mut requests) = scripted(vec![Act::Hang]).await;
     let s3 = s3_probe(&endpoint, short);
-    let answer = s3.create(KEY, Bytes::from_static(b"x")).await;
+    let answer = s3.create(KEY, Bytes::from_static(b"x"), None).await;
     assert_failed(&answer, FailureKind::Timeout);
     assert_eq!(drain(&mut requests).len(), 1);
 }
@@ -234,7 +236,7 @@ fn assert_failed(answer: &CreateAnswer, want: FailureKind) {
 async fn a_closed_connection_is_dropped_and_a_refused_one_is_connect() {
     let (endpoint, mut requests) = scripted(vec![Act::Close]).await;
     let answer = s3_probe(&endpoint, LONG)
-        .create(KEY, Bytes::from_static(b"x"))
+        .create(KEY, Bytes::from_static(b"x"), None)
         .await;
     assert_failed(&answer, FailureKind::Dropped);
     assert_eq!(drain(&mut requests).len(), 1);
@@ -243,7 +245,7 @@ async fn a_closed_connection_is_dropped_and_a_refused_one_is_connect() {
     let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
     drop(listener);
     let answer = s3_probe(&endpoint, LONG)
-        .create(KEY, Bytes::from_static(b"x"))
+        .create(KEY, Bytes::from_static(b"x"), None)
         .await;
     match answer.result {
         CreateResult::Failed { kind, .. } => assert_eq!(kind, FailureKind::Connect),
@@ -257,10 +259,126 @@ async fn a_redirect_is_an_answer_and_is_not_followed() {
     for probe in [|e: &str| s3_probe(e, LONG), gcs_probe] {
         let moved = Act::Answer(307, "location: /b/elsewhere\r\n", b"");
         let (endpoint, mut requests) = scripted(vec![moved]).await;
-        let answer = probe(&endpoint).create(KEY, Bytes::from_static(b"x")).await;
+        let answer = probe(&endpoint)
+            .create(KEY, Bytes::from_static(b"x"), None)
+            .await;
         assert_eq!(answer.result, CreateResult::Status(307));
         assert_eq!(drain(&mut requests), [format!("PUT /b/{KEY}")]);
     }
+}
+
+/// A caller learns of the hand-over while the store holds the request, and is
+/// given the stamp of the later answer.
+#[tokio::test]
+async fn the_hand_over_is_told_while_the_request_is_open() {
+    let fake = FakeGcs::start("b").await.expect("fake GCS starts");
+    let probe = CreateProbe::gcs(fake.config(), clock()).expect("probe builds");
+    let held = fake.hold_until_released("PUT", KEY);
+    let (tell, mut told) = oneshot::channel();
+    let create = tokio::spawn(async move {
+        probe
+            .create(KEY, Bytes::from_static(b"x"), Some(tell))
+            .await
+    });
+    held.arrived().await;
+    let sent = told.try_recv().expect("told while the request is open");
+    assert!(!create.is_finished());
+    held.release();
+    let answer = create.await.expect("join");
+    assert_eq!(answer.result, CreateResult::Status(200));
+    assert_eq!(sent, answer.sent_nanos);
+}
+
+/// A credential the test gives out, as a token that has to be fetched.
+#[derive(Debug)]
+struct HeldToken {
+    asked: Notify,
+    given: Semaphore,
+}
+
+#[async_trait]
+impl CredentialProvider for HeldToken {
+    type Credential = GcpCredential;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<GcpCredential>> {
+        self.asked.notify_one();
+        match self.given.acquire().await {
+            Ok(_) => Ok(Arc::new(GcpCredential {
+                bearer: "token".into(),
+            })),
+            Err(closed) => Err(object_store::Error::Generic {
+                store: "GCS",
+                source: closed.into(),
+            }),
+        }
+    }
+}
+
+/// A create that waits for its access token has handed nothing over, and one
+/// that gets no token never does.
+#[tokio::test]
+async fn nothing_is_handed_over_while_a_token_is_fetched() {
+    let fake = FakeGcs::start("b").await.expect("fake GCS starts");
+    let token = Arc::new(HeldToken {
+        asked: Notify::new(),
+        given: Semaphore::new(0),
+    });
+    let clock = clock();
+    let connector = ProbeConnector {
+        store: store_client(&S3HttpConfig::default(), true).expect("client builds"),
+        store_authority: Some(gcs::store_authority(Some(fake.endpoint())).expect("a host")),
+        clock: Arc::clone(&clock),
+    };
+    let store = GoogleCloudStorageBuilder::new()
+        .with_bucket_name("b")
+        .with_base_url(fake.endpoint())
+        .with_client_options(ClientOptions::new().with_allow_http(true))
+        .with_retry(no_retry())
+        .with_credentials(Arc::clone(&token) as _)
+        .with_http_connector(connector)
+        .build()
+        .expect("client builds");
+    let probe = Arc::new(CreateProbe {
+        store: Arc::new(store),
+        clock,
+        request_timeout: LONG,
+    });
+    let start = || {
+        let (tell, told) = oneshot::channel();
+        let probe = Arc::clone(&probe);
+        let create = tokio::spawn(async move {
+            probe
+                .create(KEY, Bytes::from_static(b"x"), Some(tell))
+                .await
+        });
+        (create, told)
+    };
+
+    let (create, mut told) = start();
+    token.asked.notified().await;
+    assert_eq!(told.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    assert!(fake.requests().is_empty());
+    token.given.add_permits(1);
+    let answer = create.await.expect("join");
+    assert_eq!(answer.result, CreateResult::Status(200));
+    assert_eq!(told.await, Ok(answer.sent_nanos));
+
+    fake.clear_requests();
+    token.given.close();
+    let (create, told) = start();
+    let answer = create.await.expect("join");
+    assert!(told.await.is_err(), "no request, so no hand-over");
+    assert!(
+        matches!(
+            answer.result,
+            CreateResult::Failed {
+                kind: FailureKind::NotSent,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    assert!(fake.requests().is_empty());
 }
 
 /// A key the client would rewrite is refused before a request, and the answer
@@ -269,11 +387,15 @@ async fn a_redirect_is_an_answer_and_is_not_followed() {
 async fn an_unaddressable_name_sends_nothing() {
     let (endpoint, mut requests) = scripted(vec![]).await;
     let probe = s3_probe(&endpoint, LONG);
-    let answer = probe.create("probe//x", Bytes::from_static(b"x")).await;
+    let (tell, told) = oneshot::channel();
+    let answer = probe
+        .create("probe//x", Bytes::from_static(b"x"), Some(tell))
+        .await;
+    assert!(told.await.is_err(), "no request, so no hand-over");
     let CreateResult::Failed { kind, detail } = answer.result else {
         panic!("expected a failure");
     };
-    assert_eq!(kind, FailureKind::Other);
+    assert_eq!(kind, FailureKind::NotSent);
     assert!(detail.starts_with("not sent: "), "{detail}");
     assert!(drain(&mut requests).is_empty());
 }
@@ -356,9 +478,14 @@ async fn a_held_tail_reaches_the_wire_after_the_release() {
         let (endpoint, mut received, served) = counting().await;
         let probe = probe(&endpoint);
         let (release, released) = oneshot::channel();
+        let (tell, mut told) = oneshot::channel();
         let create = tokio::spawn({
             let data = data.clone();
-            async move { probe.create_with_held_tail(KEY, data, released).await }
+            async move {
+                probe
+                    .create_with_held_tail(KEY, data, released, Some(tell))
+                    .await
+            }
         });
         received
             .wait_for(|n| *n >= before)
@@ -370,8 +497,10 @@ async fn a_held_tail_reaches_the_wire_after_the_release() {
         }
         assert_eq!(*received.borrow(), before);
         assert!(!create.is_finished());
+        let sent = told.try_recv().expect("told before the release");
         release.send(()).expect("the create waits");
         let answer = create.await.expect("join");
+        assert_eq!(sent, answer.sent_nanos);
         assert_eq!(answer.result, CreateResult::Status(200));
         let (head, body) = served.await.expect("join");
         assert_eq!(header(&head, "content-length"), Some("780000"));
@@ -393,7 +522,7 @@ async fn a_short_body_is_held_whole_and_a_dropped_sender_releases() {
     let probe = s3_probe(&endpoint, LONG);
     let create = tokio::spawn(async move {
         probe
-            .create_with_held_tail(KEY, Bytes::from_static(b"short"), released)
+            .create_with_held_tail(KEY, Bytes::from_static(b"short"), released, None)
             .await
     });
     for _ in 0..100 {
