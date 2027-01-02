@@ -355,9 +355,10 @@ impl Catalog {
     /// entry or is not published.
     ///
     /// Up to `fold_bucket_concurrency` objects are read at once for metrics,
-    /// within [`POSTINGS_IN_FLIGHT_MAX_BYTES`]. Objects of another signal are read one at a time, because
-    /// the first one ends the build: it is no RSEG object. Results are taken
-    /// and decoded in entry order, one catalog at a time.
+    /// within [`POSTINGS_IN_FLIGHT_MAX_BYTES`]. Objects of another signal are
+    /// read one at a time, because the first one ends the build: it is no RSEG
+    /// object. Results are taken and decoded in entry order, one catalog at a
+    /// time.
     ///
     /// With `held_label_dicts`, an object it wants is read whole and its
     /// metrics `label_value` field offered to it under the entry's ordinal; an

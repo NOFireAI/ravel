@@ -8269,21 +8269,16 @@ impl Catalog {
     }
 }
 
-/// Fetch one entry's segment and return the distinct `__name__` values among
-/// its series. The segment is fetched in full (rather than the
-/// footer-suffix-then-range-chase protocol `ravel-query`'s fetcher uses for
-/// query-time page reads): a fold reads every newly-covered entry's catalog
-/// exactly once and needs no page data, so the extra bytes of a single full
-/// GET are cheaper than the extra round trips a suffix chase would add here.
+/// Fetch one entry's segment with one whole GET and return the distinct
+/// `__name__` values among its series.
 ///
-/// This is the one authoritative derivation of a segment's true `__name__`
-/// set from a [`SnapshotEntry`]: [`Catalog::build_postings`] uses it to build
-/// the name-postings index, and `ravel-maintain`'s content-tier scrubber
-/// (ADR-0059 decision 1) uses it to re-derive the same set at rest and diff it
-/// against what a covering postings object claims for the object. Keeping a
-/// single implementation is deliberate: two copies that must always agree
-/// would be a maintenance hazard, since a scrub is only meaningful if it
-/// derives names exactly the way the fold that wrote the postings did.
+/// `ravel-maintain`'s content-tier scrubber (ADR-0059 decision 1) diffs this
+/// set against what a covering postings object claims for the object, which
+/// means something only while both derive the names alike: this function and
+/// [`Catalog::build_postings`] share the key and identity derivation
+/// ([`segment_object_identity`]) and the names of decoded series
+/// ([`segment_names_of_series`]). The postings build reads a large object by
+/// range, and decodes the same catalog sections with the same section checks.
 ///
 /// Level-aware key and identity derivation, matching
 /// `build_segment_ref_from_entry` (`snapshot_resolve.rs`) exactly: an L0
