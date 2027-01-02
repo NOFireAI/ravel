@@ -8,8 +8,10 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use common::{FlushPut, Hold, HoldRule, PutClass, TokioClock, WindowFaultStore, tenant};
@@ -20,6 +22,7 @@ use ravel_ingest::{
     IngestByteBudgetLimit, IngestConfig, LogIngestMetricsSnapshot, LogIngestRouter, LogWriteError,
     NoIndexedFields, PendingAckBudget, WriteMode, est_columnar_log_batch_object_bytes,
 };
+use ravel_logseg::footer;
 use ravel_logseg::{ColumnarLogBatch, LogRecord, stream_attrs_bytes};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, StoreError, list_all};
@@ -48,6 +51,10 @@ const REQUEST_EVERY: Duration = Duration::from_micros(12_500);
 const LOAD_START: Duration = Duration::from_millis(5);
 const WARM_UP: Duration = Duration::from_secs(2);
 const LOAD_AFTER_OPEN: Duration = Duration::from_secs(30);
+/// Where the window is longer than [`LOAD_AFTER_OPEN`], the load goes on to its
+/// end and this long after it, past the 20 s for which the last PUT call that
+/// starts in the window can be open.
+const LOAD_AFTER_CLOSE: Duration = Duration::from_secs(30);
 
 /// A stream that routes to `shard`, with its attribute blob.
 fn stream_on(shard: u32) -> (LogStreamId, Vec<u8>) {
@@ -144,11 +151,12 @@ impl Rig {
         }
     }
 
-    /// Rows in the store's commit records, each of whose data object must be
-    /// there at the size the record names.
-    async fn committed_rows(&self) -> u64 {
+    /// The store's commit records, each of whose data object must be there at
+    /// the size the record names.
+    async fn commits(&self) -> Vec<Commit> {
         let store = self.store.inner();
-        let mut rows = 0;
+        let stored = self.store.stored_commits();
+        let mut commits = Vec::new();
         for object in list_all(store, "t/").await.expect("list") {
             if !object.key.contains("/c/") {
                 continue;
@@ -157,10 +165,31 @@ impl Rig {
             let commit = record::decode(&commit.data).expect("decode commit record");
             let data = store.head(&commit.object_key).await.expect("data object");
             assert_eq!(data.size, commit.object_size);
-            rows += commit.sample_count;
+            commits.push(Commit {
+                shard: commit.shard,
+                flush: commit.writer_seq,
+                requests: commit.min_event_ts_ns - BASE_NS..=commit.max_event_ts_ns - BASE_NS,
+                rows: commit.sample_count,
+                stored_ns: stored[&object.key],
+            });
         }
-        rows
+        commits
     }
+
+    async fn committed_rows(&self) -> u64 {
+        self.commits().await.iter().map(|commit| commit.rows).sum()
+    }
+}
+
+/// One commit record in the store.
+struct Commit {
+    shard: u32,
+    flush: u64,
+    /// The first and the last request with rows in it: [`run_load`] stamps each
+    /// request's rows with its ordinal.
+    requests: RangeInclusive<i64>,
+    rows: u64,
+    stored_ns: i64,
 }
 
 async fn submit(router: &LogIngestRouter, batch: ColumnarLogBatch) -> Result<(), LogWriteError> {
@@ -219,9 +248,18 @@ struct Run {
 struct Submitted {
     sent_ns: i64,
     done_ns: i64,
-    /// The budget's gauge right after the admission, or the refusal with what
-    /// was held then.
-    outcome: Result<u64, (LogWriteError, Held)>,
+    /// The admission, or the refusal with what was held then.
+    outcome: Result<Admission, (LogWriteError, Held)>,
+}
+
+/// One admitted request.
+struct Admission {
+    request: i64,
+    at_ns: i64,
+    /// The budget's gauge right after the admission.
+    gauge: u64,
+    /// What the admission added to the gauge.
+    charge: u64,
 }
 
 /// The budget's gauge and the acknowledged rows in no commit record, read
@@ -249,10 +287,13 @@ struct Sample {
     /// Flushes spawned and not reaped, by shard.
     open_flushes: [u64; SHARDS as usize],
     oldest_age_ns: u64,
+    /// The budget's gauge.
+    gauge: u64,
 }
 
 impl Sample {
-    fn read(router: &LogIngestRouter, clock: &TokioClock, open_ns: i64) -> Self {
+    fn read(rig: &Rig, open_ns: i64) -> Self {
+        let (router, clock) = (&rig.router, &rig.clock);
         let mut open_flushes = [0; SHARDS as usize];
         for (shard, stats) in router.metrics().shard_skew_by_shard() {
             open_flushes[shard as usize] = stats.flushes_queued;
@@ -261,6 +302,7 @@ impl Sample {
             since_open_ns: clock.now_ns() - open_ns,
             open_flushes,
             oldest_age_ns: router.unwritten_oldest_age_ns(),
+            gauge: rig.budget.in_flight_bytes(),
         }
     }
 }
@@ -275,13 +317,31 @@ struct Readings {
     samples: Vec<Sample>,
     /// The budget's recent peak, taken twice after the run.
     taken_peaks: [u64; 2],
+    admissions: Vec<Admission>,
+    commits: Vec<Commit>,
+    /// The most flushes at once, over all shards, that had sent a data PUT and
+    /// had no commit record. In a run that abandons none these are the flushes
+    /// that hold a permit, because the encode takes no injected time.
+    most_with_a_permit: u64,
 }
 
-/// Sends one request every [`REQUEST_EVERY`], each from a task of its own,
-/// through a fault window of `window`, runs until every flush has ended, and
-/// checks what must hold whatever the fault: the byte budget is the only
-/// refusal, the gauge returns to 0, no flush is abandoned, and every admitted
-/// row is in a committed object.
+/// Where the admitted rows of a run ended.
+#[derive(Debug, PartialEq, Eq)]
+struct Ends {
+    /// Flushes abandoned and rows lost, by the router's metrics.
+    abandoned: u64,
+    rows_lost: u64,
+    rows_admitted: u64,
+    /// Rows over all commit records, so a row that is stored twice counts twice.
+    rows_committed: u64,
+    /// Flushes that sent a data PUT and have no commit record, and the rows in
+    /// the objects they sent.
+    flushes_uncommitted: u64,
+    rows_uncommitted: u64,
+}
+
+/// [`run_load`], and checks that no flush is abandoned and that every admitted
+/// row is in a commit record once.
 async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> Run {
     drive_and_read(config, window, rules, None).await.0
 }
@@ -294,6 +354,29 @@ async fn drive_and_read(
     rules: Vec<HoldRule>,
     read_at: Option<Duration>,
 ) -> (Run, Readings) {
+    let (run, readings, ends) = run_load(config, window, rules, read_at).await;
+    let all_committed = Ends {
+        abandoned: 0,
+        rows_lost: 0,
+        rows_admitted: ends.rows_admitted,
+        rows_committed: ends.rows_admitted,
+        flushes_uncommitted: 0,
+        rows_uncommitted: 0,
+    };
+    assert_eq!(ends, all_committed);
+    (run, readings)
+}
+
+/// Sends one request every [`REQUEST_EVERY`], each from a task of its own,
+/// through a fault window of `window`, runs until every flush has ended, and
+/// checks what must hold whatever the fault: the byte budget is the only
+/// refusal and the gauge returns to 0.
+async fn run_load(
+    config: IngestConfig,
+    window: Duration,
+    rules: Vec<HoldRule>,
+    read_at: Option<Duration>,
+) -> (Run, Readings, Ends) {
     let open = LOAD_START + WARM_UP;
     let rig = Rig::new(config, open, open + window, rules);
     let batch = request();
@@ -307,7 +390,12 @@ async fn drive_and_read(
         })
     });
 
-    let requests = (WARM_UP + LOAD_AFTER_OPEN).as_micros() / REQUEST_EVERY.as_micros();
+    let load_after_open = if window > LOAD_AFTER_OPEN {
+        window + LOAD_AFTER_CLOSE
+    } else {
+        LOAD_AFTER_OPEN
+    };
+    let requests = (WARM_UP + load_after_open).as_micros() / REQUEST_EVERY.as_micros();
     let open_ns = rig.clock.at(open);
     let mut samples = Vec::new();
     let mut submits = JoinSet::new();
@@ -316,16 +404,25 @@ async fn drive_and_read(
         rig.clock
             .sleep(due.saturating_sub(rig.clock.elapsed()))
             .await;
-        samples.push(Sample::read(&rig.router, &rig.clock, open_ns));
+        samples.push(Sample::read(&rig, open_ns));
         let (clock, router, budget) = (rig.clock.clone(), rig.router.clone(), rig.budget.clone());
-        let batch = batch.clone();
+        let request = i64::from(i);
+        let mut batch = batch.clone();
+        batch.ts_ns.fill(BASE_NS + request);
         submits.spawn(async move {
             let sent_ns = clock.now_ns();
+            let before = budget.in_flight_bytes();
             let outcome = submit(&router, batch).await;
+            let gauge = budget.in_flight_bytes();
             Submitted {
                 sent_ns,
                 outcome: match outcome {
-                    Ok(()) => Ok(budget.in_flight_bytes()),
+                    Ok(()) => Ok(Admission {
+                        request,
+                        at_ns: clock.now_ns(),
+                        gauge,
+                        charge: gauge.saturating_sub(before),
+                    }),
                     Err(error) => Err((error, Held::read(&router, &budget))),
                 },
                 done_ns: clock.now_ns(),
@@ -334,16 +431,17 @@ async fn drive_and_read(
     }
 
     let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut admitted, mut peak_bytes, mut longest_ns) = (0, 0, 0);
+    let (mut peak_bytes, mut longest_ns) = (0, 0);
+    let mut admissions = Vec::new();
     let mut first_refusal: Option<(i64, Held)> = None;
     let mut lines_by_second = vec![0; window.as_secs() as usize];
     for submitted in submits.join_all().await {
         longest_ns = longest_ns.max(submitted.done_ns - submitted.sent_ns);
         let since_open_ns = submitted.done_ns - open_ns;
         match submitted.outcome {
-            Ok(gauge) => {
-                admitted += rows;
-                peak_bytes = peak_bytes.max(gauge);
+            Ok(admission) => {
+                peak_bytes = peak_bytes.max(admission.gauge);
+                admissions.push(admission);
                 let second = usize::try_from(since_open_ns.div_euclid(1_000_000_000));
                 if let Some(lines) = second.ok().and_then(|s| lines_by_second.get_mut(s)) {
                     *lines += rows;
@@ -359,7 +457,7 @@ async fn drive_and_read(
     }
 
     for _ in 0..600 {
-        samples.push(Sample::read(&rig.router, &rig.clock, open_ns));
+        samples.push(Sample::read(&rig, open_ns));
         let unwritten = rig.router.metrics_snapshot().acked_rows.unwritten;
         if unwritten == 0 && rig.budget.in_flight_bytes() == 0 {
             break;
@@ -368,7 +466,7 @@ async fn drive_and_read(
     }
     // One flush tick, which publishes that no row is left.
     rig.clock.sleep(config.effective_flush_tick()).await;
-    samples.push(Sample::read(&rig.router, &rig.clock, open_ns));
+    samples.push(Sample::read(&rig, open_ns));
 
     let metrics = rig.router.metrics_snapshot();
     let puts = rig.store.counts();
@@ -394,10 +492,20 @@ async fn drive_and_read(
     assert_eq!(metrics.deferral_cap_refused, 0);
     assert_eq!(rig.budget.in_flight_bytes(), 0, "the gauge at the end");
     assert_eq!(metrics.acked_rows.unwritten, 0);
-    assert_eq!(rows_lost(&metrics), 0);
-    assert_eq!(abandoned(&metrics), 0);
     assert_eq!(puts.started, puts.finished);
-    assert_eq!(rig.committed_rows().await, admitted, "rows in the store");
+    let commits = rig.commits().await;
+    let committed: BTreeSet<_> = commits.iter().map(|c| (c.shard, c.flush)).collect();
+    let mut uncommitted = rig.store.data_objects();
+    uncommitted.retain(|flush, _| !committed.contains(flush));
+    let rows_of = |object| footer::open(object).expect("footer").record_count;
+    let ends = Ends {
+        abandoned: abandoned(&metrics),
+        rows_lost: rows_lost(&metrics),
+        rows_admitted: rows * admissions.len() as u64,
+        rows_committed: commits.iter().map(|commit| commit.rows).sum(),
+        flushes_uncommitted: uncommitted.len() as u64,
+        rows_uncommitted: uncommitted.values().map(|object| rows_of(object)).sum(),
+    };
     let readings = Readings {
         first_refusal: first_refusal.map(|(_, held)| held),
         asked: match asked {
@@ -406,8 +514,24 @@ async fn drive_and_read(
         },
         samples,
         taken_peaks: std::array::from_fn(|_| rig.budget.take_recent_peak()),
+        admissions,
+        commits,
+        most_with_a_permit: puts.most_uncommitted,
     };
-    (run, readings)
+    (run, readings, ends)
+}
+
+/// Runs `run` on a thread and a paused runtime of its own.
+fn on_a_thread<T, F>(run: impl FnOnce() -> F + Send + 'static) -> JoinHandle<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T>,
+{
+    std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().start_paused(true).build();
+        runtime.expect("runtime").block_on(run())
+    })
 }
 
 /// The byte budget's charge for one shard's piece of [`request`]: the four
@@ -434,11 +558,11 @@ fn by_shard_piece(permits: u32) -> IngestConfig {
     }
 }
 
-/// `peak` of a run is at full size between 260 and 350 MiB.
-fn assert_peak_in_band(peak: u64) {
+/// `peak` of a run is at full size inside a band of MiB.
+fn assert_peak_in_band(peak: u64, band: RangeInclusive<u64>) {
     let (full, mib) = (peak * SCALE as u64, MIB as u64);
-    let band = 260 * mib..=350 * mib;
-    assert!(band.contains(&full), "peak {full} bytes at full size");
+    let bytes = band.start() * mib..=band.end() * mib;
+    assert!(bytes.contains(&full), "peak {full} bytes at full size");
 }
 
 const EIGHT_SECONDS: Duration = Duration::from_secs(8);
@@ -450,6 +574,40 @@ const FULL_GAUGE: u64 = 33_541_120;
 
 fn hold(hold: Hold, selects: fn(&FlushPut) -> bool) -> Vec<HoldRule> {
     vec![HoldRule { selects, hold }]
+}
+
+fn every_put_hung() -> Vec<HoldRule> {
+    hold(Hold::ToWindowEndThenStore, |_| true)
+}
+
+/// On every shard one flush in eight, two apart between shards, has both PUTs
+/// held.
+fn staggered_hangs() -> Vec<HoldRule> {
+    hold(Hold::ThenStore(FIVE_SECONDS), |put| {
+        (put.flush + 2 * u64::from(put.shard)).is_multiple_of(8)
+    })
+}
+
+/// On every shard one flush in four has its first data PUT held and failed,
+/// and every second one of those its first retry too.
+fn puts_held_then_failed() -> Vec<HoldRule> {
+    hold(Hold::ThenTransient(FIVE_SECONDS), |put| {
+        let m = put.flush + u64::from(put.shard);
+        let held_calls = match m % 8 {
+            0 => 2,
+            4 => 1,
+            _ => 0,
+        };
+        put.class == PutClass::Data && put.call <= held_calls
+    })
+}
+
+/// On every shard one flush in four, one apart between shards, has both PUTs
+/// held.
+fn a_quarter_hung() -> Vec<HoldRule> {
+    hold(Hold::ThenStore(FIVE_SECONDS), |put| {
+        (put.flush + u64::from(put.shard)).is_multiple_of(4)
+    })
 }
 
 /// The double decides at a call's arrival: a PUT that arrives 1 ms before the
@@ -677,7 +835,7 @@ async fn one_stalled_shard_does_not_refuse_requests() {
     let run = drive(by_shard_piece(8), EIGHT_SECONDS, rules).await;
     assert_eq!(run.figures.refused, 0);
     assert_eq!(run.figures.holds, 7);
-    assert_peak_in_band(run.figures.peak_bytes);
+    assert_peak_in_band(run.figures.peak_bytes, 260..=350);
     let pinned = Figures {
         refused: 0,
         first_refusal_ms: None,
@@ -704,7 +862,7 @@ async fn refund_waits_for_the_commit_record() {
     let four_seconds = Some(Duration::from_secs(4));
     let (run, read) = drive_and_read(by_shard_piece(32), EIGHT_SECONDS, rules, four_seconds).await;
     assert_eq!(run.figures.refused, 0);
-    assert_peak_in_band(run.figures.peak_bytes);
+    assert_peak_in_band(run.figures.peak_bytes, 260..=350);
     let held = read.asked.expect("asked for a reading");
     let per_piece = charge_per_piece().await;
     assert!(gauge_is_the_unwritten_charge(held, per_piece), "{held:?}");
@@ -730,20 +888,14 @@ async fn refund_waits_for_the_commit_record() {
 /// does. Each run has a thread and a paused runtime of its own.
 #[test]
 fn a_full_outage_refuses_when_unwritten_rows_fill_the_ceiling() {
-    fn paused<T>(run: impl Future<Output = T>) -> T {
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().start_paused(true).build();
-        runtime.expect("runtime").block_on(run)
-    }
     let outage = |config: IngestConfig, seconds: u64| {
-        std::thread::spawn(move || {
-            let rules = hold(Hold::ToWindowEndThenStore, |_| true);
+        on_a_thread(move || async move {
             let window = Duration::from_secs(seconds);
-            let (run, read) = paused(drive_and_read(config, window, rules, None));
+            let (run, read) = drive_and_read(config, window, every_put_hung(), None).await;
             (run.figures, read.first_refusal)
         })
     };
-    let per_piece = paused(charge_per_piece());
+    let per_piece = on_a_thread(charge_per_piece).join().expect("charge");
     let pinned = |refused, peak_bytes, deferred, flushes| Figures {
         refused,
         first_refusal_ms: (refused > 0).then_some(3_750),
@@ -811,14 +963,9 @@ async fn held_commit_records_refuse_requests_today() {
     assert_eq!(run.figures, today);
 }
 
-/// On every shard one flush in eight, two apart between shards, has both PUTs
-/// held.
 #[tokio::test(start_paused = true)]
 async fn staggered_hangs_refuse_requests_today() {
-    let rules = hold(Hold::ThenStore(FIVE_SECONDS), |put| {
-        (put.flush + 2 * u64::from(put.shard)).is_multiple_of(8)
-    });
-    let run = drive(config(8), EIGHTEEN_SECONDS, rules).await;
+    let run = drive(config(8), EIGHTEEN_SECONDS, staggered_hangs()).await;
     let today = Figures {
         refused: 236,
         first_refusal_ms: Some(7_500),
@@ -835,22 +982,10 @@ async fn staggered_hangs_refuse_requests_today() {
     assert_eq!(run.figures, today);
 }
 
-/// On every shard one flush in four has its first data PUT held and failed,
-/// and every second one of those its first retry too.
-#[tokio::test(start_paused = true)]
-async fn puts_held_five_seconds_then_failed_refuse_requests_today() {
-    let rules = hold(Hold::ThenTransient(FIVE_SECONDS), |put| {
-        let m = put.flush + u64::from(put.shard);
-        let held_calls = match m % 8 {
-            0 => 2,
-            4 => 1,
-            _ => 0,
-        };
-        put.class == PutClass::Data && put.call <= held_calls
-    });
-    let run = drive(config(8), EIGHTEEN_SECONDS, rules).await;
-    assert_eq!(run.figures.put_retries, run.figures.holds);
-    let today = Figures {
+/// The run of [`puts_held_then_failed`] with the refund by request. No trigger
+/// is deferred, so 8 and 16 permits give the same run.
+fn held_then_failed_by_request() -> Figures {
+    Figures {
         refused: 641,
         first_refusal_ms: Some(4_000),
         peak_bytes: FULL_GAUGE,
@@ -862,19 +997,20 @@ async fn puts_held_five_seconds_then_failed_refuse_requests_today() {
         commit_puts: 384,
         puts_in_window: 356,
         most_open: 6,
-    };
-    assert_eq!(run.figures, today);
+    }
 }
 
-/// On every shard one flush in four, one apart between shards, has both PUTs
-/// held.
 #[tokio::test(start_paused = true)]
-async fn a_quarter_of_flushes_hung_refuses_requests_today() {
-    let rules = hold(Hold::ThenStore(FIVE_SECONDS), |put| {
-        (put.flush + u64::from(put.shard)).is_multiple_of(4)
-    });
-    let run = drive(config(8), EIGHTEEN_SECONDS, rules).await;
-    let today = Figures {
+async fn puts_held_five_seconds_then_failed_refuse_requests_today() {
+    let run = drive(config(8), EIGHTEEN_SECONDS, puts_held_then_failed()).await;
+    assert_eq!(run.figures.put_retries, run.figures.holds);
+    assert_eq!(run.figures, held_then_failed_by_request());
+}
+
+/// The run of [`a_quarter_hung`] with the refund by request. No trigger is
+/// deferred, so 8 and 16 permits give the same run.
+fn a_quarter_hung_by_request() -> Figures {
+    Figures {
         refused: 816,
         first_refusal_ms: Some(3_750),
         peak_bytes: FULL_GAUGE,
@@ -886,44 +1022,432 @@ async fn a_quarter_of_flushes_hung_refuses_requests_today() {
         commit_puts: 352,
         puts_in_window: 254,
         most_open: 5,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quarter_of_flushes_hung_refuses_requests_today() {
+    let run = drive(config(8), EIGHTEEN_SECONDS, a_quarter_hung()).await;
+    assert_eq!(run.figures, a_quarter_hung_by_request());
+}
+
+/// The PUT calls started in a window of 18 s in which every PUT is held, at 8
+/// and at 16 permits.
+const OUTAGE_PUTS_AT_8: u64 = 28;
+const OUTAGE_PUTS_AT_16: u64 = 60;
+
+/// The run of [`every_put_hung`] in a window of 18 s, at 8 or at 16 permits.
+/// Both refund rules give it.
+fn outage_figures(permits: u32) -> Figures {
+    let (puts, deferred, flushes) = match permits {
+        8 => (OUTAGE_PUTS_AT_8, 824, 260),
+        16 => (OUTAGE_PUTS_AT_16, 292, 284),
+        other => panic!("no outage run at {other} permits"),
     };
-    assert_eq!(run.figures, today);
+    Figures {
+        refused: 1_144,
+        first_refusal_ms: Some(3_750),
+        peak_bytes: FULL_GAUGE,
+        deferred,
+        holds: puts,
+        put_retries: 0,
+        flushes,
+        data_puts: flushes,
+        commit_puts: flushes,
+        puts_in_window: puts,
+        most_open: u64::from(permits) - 1,
+    }
 }
 
 /// Every PUT is held, so the PUT calls started in the window are one for each
 /// flush the tenant's share lets through.
 #[tokio::test(start_paused = true)]
 async fn an_outage_sends_this_many_puts_today() {
-    let at_8 = Figures {
-        refused: 1_144,
-        first_refusal_ms: Some(3_750),
-        peak_bytes: FULL_GAUGE,
-        deferred: 824,
-        holds: 28,
+    for permits in [8, 16] {
+        let run = drive(config(permits), EIGHTEEN_SECONDS, every_put_hung()).await;
+        assert!(run.figures.most_open <= u64::from(permits));
+        assert_eq!(run.figures, outage_figures(permits), "{permits} permits");
+    }
+}
+
+/// The most bytes charged at once if a request's whole charge is held until the
+/// last of its four pieces is in a commit record, and if each piece's quarter is
+/// held until that piece is. Both use the charges, the admission times and the
+/// commit records of one run.
+fn ledger_peaks(read: &Readings) -> (i64, i64) {
+    fn highest(mut changes: Vec<(i64, i64)>) -> i64 {
+        // At one instant the refunds come first.
+        changes.sort_unstable();
+        let mut held = 0;
+        let levels = changes.iter().map(|(_, bytes)| {
+            held += bytes;
+            held
+        });
+        levels.max().expect("an admission")
+    }
+    let (mut by_request, mut by_piece) = (Vec::new(), Vec::new());
+    for admission in &read.admissions {
+        let holds_it = |commit: &&Commit| commit.requests.contains(&admission.request);
+        let stored = read.commits.iter().filter(holds_it);
+        let stored: BTreeMap<u32, i64> = stored.map(|c| (c.shard, c.stored_ns)).collect();
+        assert_eq!(stored.len(), SHARDS as usize, "{}", admission.request);
+        let charge = i64::try_from(admission.charge).unwrap();
+        let piece = charge / i64::from(SHARDS);
+        by_request.push((admission.at_ns, charge));
+        by_request.push((*stored.values().max().unwrap(), -charge));
+        for stored_ns in stored.values() {
+            by_piece.push((admission.at_ns, piece));
+            by_piece.push((*stored_ns, -piece));
+        }
+    }
+    (highest(by_request), highest(by_piece))
+}
+
+/// C2, the fault of [`staggered_hangs_refuse_requests_today`]. The ledger by
+/// request of this run passes the ceiling. The ledger by piece, built from the
+/// same observations, reads the gauge's own peak.
+#[tokio::test(start_paused = true)]
+async fn staggered_hangs_are_ridden_by_the_refund_rule() {
+    let rules = staggered_hangs();
+    let (run, read) = drive_and_read(by_shard_piece(8), EIGHTEEN_SECONDS, rules, None).await;
+    assert_eq!(run.figures.refused, 0);
+    assert_peak_in_band(run.figures.peak_bytes, 170..=280);
+    let (by_request, by_piece) = ledger_peaks(&read);
+    assert_eq!(by_piece, run.figures.peak_bytes as i64);
+    assert!(by_request > BUDGET as i64, "{by_request} bytes by request");
+    assert_eq!(by_request, 44_861_248);
+    let pinned = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 13_416_448,
+        deferred: 0,
+        holds: 62,
         put_retries: 0,
-        flushes: 260,
-        data_puts: 260,
-        commit_puts: 260,
-        puts_in_window: 28,
+        flushes: 512,
+        data_puts: 512,
+        commit_puts: 512,
+        puts_in_window: 566,
+        most_open: 6,
+    };
+    assert_eq!(run.figures, pinned);
+}
+
+/// C2a. A PUT is held 5 s and then fails, and with both changes no request is
+/// refused. 16 permits with the refund by request refuse as 8 do.
+#[test]
+fn puts_held_five_seconds_then_failed_are_ridden() {
+    let run =
+        |config| on_a_thread(move || drive(config, EIGHTEEN_SECONDS, puts_held_then_failed()));
+    let (both, by_request) = (run(by_shard_piece(16)), run(config(16)));
+    let both = both.join().expect("by piece").figures;
+    assert_eq!(both.refused, 0);
+    assert_peak_in_band(both.peak_bytes, 250..=370);
+    assert_eq!(both.put_retries, both.holds);
+    assert!(both.most_open <= 15);
+    let pinned = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 19_705_408,
+        deferred: 0,
+        holds: 97,
+        put_retries: 97,
+        flushes: 512,
+        data_puts: 609,
+        commit_puts: 512,
+        puts_in_window: 612,
+        most_open: 9,
+    };
+    assert_eq!(both, pinned);
+
+    let by_request = by_request.join().expect("by request").figures;
+    assert!(by_request.refused >= 500);
+    let first = by_request.first_refusal_ms.expect("a refusal");
+    assert!((3_000..=5_000).contains(&first), "{first} ms");
+    assert_eq!(by_request, held_then_failed_by_request());
+}
+
+/// C2a8, the same fault at 8 permits. The fixture has no flush-backlog hold, so
+/// this does not show that a server refuses nothing.
+#[tokio::test(start_paused = true)]
+async fn puts_held_five_seconds_then_failed_are_ridden_at_8_permits() {
+    let rules = puts_held_then_failed();
+    let (run, read) = drive_and_read(by_shard_piece(8), EIGHTEEN_SECONDS, rules, None).await;
+    assert_eq!(run.figures.refused, 0);
+    assert_peak_in_band(run.figures.peak_bytes, 300..=420);
+    assert!(run.figures.deferred > 0);
+    assert_eq!(run.figures.put_retries, run.figures.holds);
+    let open = read.samples.iter().map(|s| s.open_flushes.iter().sum());
+    let most_open_flushes: u64 = open.max().expect("samples");
+    assert_eq!((read.most_with_a_permit, most_open_flushes), (28, 30));
+    let pinned = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 22_404_420,
+        deferred: 923,
+        holds: 82,
+        put_retries: 82,
+        flushes: 471,
+        data_puts: 553,
+        commit_puts: 471,
+        puts_in_window: 528,
         most_open: 7,
     };
-    let at_16 = Figures {
-        refused: 1_144,
-        first_refusal_ms: Some(3_750),
-        peak_bytes: FULL_GAUGE,
-        deferred: 292,
-        holds: 60,
+    assert_eq!(run.figures, pinned);
+}
+
+/// C3. Each change alone refuses requests in this fault, and the two together
+/// refuse none.
+#[test]
+fn a_quarter_of_flushes_hung_needs_both_changes() {
+    let run = |config| on_a_thread(move || drive(config, EIGHTEEN_SECONDS, a_quarter_hung()));
+    let (both, piece_alone) = (run(by_shard_piece(16)), run(by_shard_piece(8)));
+    let permits_alone = run(config(16));
+    let both = both.join().expect("both").figures;
+    assert_eq!((both.refused, both.deferred), (0, 0));
+    assert_peak_in_band(both.peak_bytes, 300..=450);
+    assert!(both.most_open <= 15);
+    let pinned = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 23_898_048,
+        deferred: 0,
+        holds: 124,
         put_retries: 0,
-        flushes: 284,
-        data_puts: 284,
-        commit_puts: 284,
-        puts_in_window: 60,
+        flushes: 512,
+        data_puts: 512,
+        commit_puts: 512,
+        puts_in_window: 556,
+        most_open: 11,
+    };
+    assert_eq!(both, pinned);
+
+    let piece_alone = piece_alone.join().expect("refund by piece alone").figures;
+    assert!(piece_alone.refused > 0);
+    let pinned = Figures {
+        refused: 122,
+        first_refusal_ms: Some(8_875),
+        peak_bytes: FULL_GAUGE,
+        deferred: 1_074,
+        holds: 93,
+        put_retries: 0,
+        flushes: 440,
+        data_puts: 440,
+        commit_puts: 440,
+        puts_in_window: 420,
+        most_open: 7,
+    };
+    assert_eq!(piece_alone, pinned);
+
+    let permits_alone = permits_alone.join().expect("permits alone").figures;
+    assert!(permits_alone.refused > 0);
+    assert_eq!(permits_alone, a_quarter_hung_by_request());
+}
+
+/// C4. Every second flush has both PUTs held, the same flushes on all four
+/// shards, and both changes together refuse requests. The gauge is back between
+/// the lowest and the highest reading of a run with no fault within 10 s of the
+/// window's end.
+#[test]
+fn aligned_hangs_are_refused_and_nothing_is_abandoned() {
+    const WINDOW_END_NS: i64 = EIGHTEEN_SECONDS.as_nanos() as i64;
+    let run = |rules: fn() -> Vec<HoldRule>| {
+        let config = by_shard_piece(16);
+        on_a_thread(move || drive_and_read(config, EIGHTEEN_SECONDS, rules(), None))
+    };
+    let no_fault = run(Vec::new);
+    let aligned = run(|| {
+        hold(Hold::ThenStore(FIVE_SECONDS), |put| {
+            put.flush.is_multiple_of(2)
+        })
+    });
+    let (run, read) = aligned.join().expect("aligned");
+    let (_, no_fault) = no_fault.join().expect("no fault");
+    let load_end_ns = LOAD_AFTER_OPEN.as_nanos() as i64;
+    let in_load = |sample: &&Sample| (0..load_end_ns).contains(&sample.since_open_ns);
+    let quiet = || no_fault.samples.iter().filter(in_load).map(|s| s.gauge);
+    let quiet = quiet().min().expect("samples")..=quiet().max().expect("samples");
+
+    assert!(run.figures.refused > 0);
+    assert!(run.figures.peak_bytes <= BUDGET as u64);
+    let loud = |sample: &&Sample| !quiet.contains(&sample.gauge);
+    let last_loud = read.samples.iter().filter(in_load).rfind(loud);
+    let settled_ns = last_loud.expect("a full gauge").since_open_ns - WINDOW_END_NS;
+    assert!(settled_ns <= 10_000_000_000, "{settled_ns} ns");
+    assert_eq!(
+        (quiet, settled_ns / 1_000_000),
+        (838_528..=2_830_032, 4_700)
+    );
+    let pinned = Figures {
+        refused: 256,
+        first_refusal_ms: Some(7_500),
+        peak_bytes: FULL_GAUGE,
+        deferred: 72,
+        holds: 200,
+        put_retries: 0,
+        flushes: 464,
+        data_puts: 464,
+        commit_puts: 464,
+        puts_in_window: 436,
         most_open: 15,
     };
-    for (permits, today) in [(8, at_8), (16, at_16)] {
-        let rules = hold(Hold::ToWindowEndThenStore, |_| true);
-        let run = drive(config(permits), EIGHTEEN_SECONDS, rules).await;
-        assert!(run.figures.most_open <= u64::from(permits));
-        assert_eq!(run.figures, today, "{permits} permits");
+    assert_eq!(run.figures, pinned);
+}
+
+/// C5, the fault of [`an_outage_sends_this_many_puts_today`]: the refund by
+/// shard piece sends as many PUT calls as the refund by request.
+#[test]
+fn an_outage_sends_no_extra_request() {
+    let run = |permits| {
+        on_a_thread(move || drive(by_shard_piece(permits), EIGHTEEN_SECONDS, every_put_hung()))
+    };
+    let runs = [(8, OUTAGE_PUTS_AT_8), (16, OUTAGE_PUTS_AT_16)];
+    for (permits, puts, run) in runs.map(|(permits, puts)| (permits, puts, run(permits))) {
+        let figures = run.join().expect("outage").figures;
+        assert_eq!(figures.puts_in_window, puts, "{permits} permits");
+        assert!(figures.most_open <= u64::from(permits));
+        let first = figures.first_refusal_ms.expect("a refusal");
+        assert!((3_000..=4_500).contains(&first), "{first} ms");
+        assert_eq!(figures, outage_figures(permits), "{permits} permits");
     }
+}
+
+/// Every PUT call that starts in the window gets a retryable error 3.5 s later.
+fn every_put_fails_fast() -> Vec<HoldRule> {
+    hold(Hold::ThenTransient(Duration::from_millis(3_500)), |_| true)
+}
+
+/// Every PUT call that starts in the window gets no answer for 20 s, and then
+/// [`StoreError::Timeout`].
+fn no_put_is_answered() -> Vec<HoldRule> {
+    hold(Hold::ThenTimeout(Duration::from_secs(20)), |_| true)
+}
+
+/// The figures of a run in which the whole buffer fills while every PUT call of
+/// the window ends in an error, so that each held call is one retry.
+fn all_puts_failed(
+    permits: u32,
+    refused: u64,
+    deferred: u64,
+    holds: u64,
+    puts: [u64; 3],
+) -> Figures {
+    let [flushes, data_puts, commit_puts] = puts;
+    Figures {
+        refused,
+        first_refusal_ms: Some(3_750),
+        peak_bytes: FULL_GAUGE,
+        deferred,
+        holds,
+        put_retries: holds,
+        flushes,
+        data_puts,
+        commit_puts,
+        puts_in_window: holds,
+        most_open: u64::from(permits) - 1,
+    }
+}
+
+/// Starts the run of `rules` by shard piece, each admitted row of which must
+/// be committed once.
+fn ride(permits: u32, window: u64, rules: fn() -> Vec<HoldRule>) -> JoinHandle<(Run, Readings)> {
+    let window = Duration::from_secs(window);
+    on_a_thread(move || drive_and_read(by_shard_piece(permits), window, rules(), None))
+}
+
+/// [`ride`] with five calls for a PUT, whose flushes may be abandoned.
+fn ride_with_five_calls(
+    permits: u32,
+    window: u64,
+    rules: fn() -> Vec<HoldRule>,
+) -> JoinHandle<Ends> {
+    let config = IngestConfig {
+        put_retry_max_attempts: 4,
+        ..by_shard_piece(permits)
+    };
+    let window = Duration::from_secs(window);
+    on_a_thread(move || async move { run_load(config, window, rules(), None).await.2 })
+}
+
+/// The pinned count of flushes is abandoned with the pinned rows, which are the
+/// rows of the objects that those flushes sent, and the rest is committed once.
+fn assert_abandons(ends: &Ends, flushes: u64, rows: u64) {
+    assert!(ends.abandoned > 0);
+    assert_eq!(ends.flushes_uncommitted, ends.abandoned);
+    assert_eq!(ends.rows_lost, ends.rows_uncommitted);
+    assert_eq!(ends.rows_committed, ends.rows_admitted - ends.rows_lost);
+    assert_eq!((ends.abandoned, ends.rows_lost), (flushes, rows));
+}
+
+/// The run has the pinned figures, and its last request, sent after the window,
+/// is admitted.
+fn assert_rode(run: JoinHandle<(Run, Readings)>, permits: u32, pinned: Figures) {
+    let (run, read) = run.join().expect("run");
+    assert!(run.figures.most_open <= u64::from(permits));
+    let sent = run.figures.refused + read.admissions.len() as u64;
+    let last = read.admissions.iter().map(|a| a.request).max();
+    assert_eq!(last, Some(sent as i64 - 1), "the last request is admitted");
+    assert_eq!(run.figures, pinned, "{permits} permits");
+}
+
+/// FF1. With five calls for a PUT the windows of 20 and 120 s abandon flushes.
+#[test]
+fn fast_failure_abandons_no_flush() {
+    let fails = || every_put_fails_fast as fn() -> Vec<HoldRule>;
+    let pinned = [
+        (8, 10, all_puts_failed(8, 554, 798, 84, [372, 444, 384])),
+        (8, 20, all_puts_failed(8, 1_312, 972, 157, [222, 355, 246])),
+        (
+            8,
+            120,
+            all_puts_failed(8, 9_343, 3_019, 777, [533, 1_196, 647]),
+        ),
+        (16, 10, all_puts_failed(16, 518, 149, 168, [409, 565, 421])),
+        (
+            16,
+            20,
+            all_puts_failed(16, 1_325, 371, 318, [247, 541, 271]),
+        ),
+        (
+            16,
+            120,
+            all_puts_failed(16, 9_316, 2_365, 1_653, [570, 2_111, 682]),
+        ),
+    ];
+    let five_calls = [
+        (8, 20, 28, 12_320),
+        (8, 120, 168, 128_084),
+        (16, 20, 60, 26_400),
+        (16, 120, 359, 165_352),
+    ];
+    let runs = pinned.map(|(permits, s, pinned)| (ride(permits, s, fails()), permits, pinned));
+    let twins = five_calls.map(|(permits, s, flushes, rows)| {
+        (ride_with_five_calls(permits, s, fails()), flushes, rows)
+    });
+    for (run, permits, pinned) in runs {
+        assert_rode(run, permits, pinned);
+    }
+    for (twin, flushes, rows) in twins {
+        assert_abandons(&twin.join().expect("twin"), flushes, rows);
+    }
+}
+
+/// FF2. With five calls for a PUT the window abandons flushes.
+#[test]
+fn a_put_with_no_answer_abandons_no_flush() {
+    let at_8 = ride(8, 90, no_put_is_answered);
+    let at_16 = ride(16, 90, no_put_is_answered);
+    let twin_at_8 = ride_with_five_calls(8, 90, no_put_is_answered);
+    let twin_at_16 = ride_with_five_calls(16, 90, no_put_is_answered);
+    assert_rode(
+        at_8,
+        8,
+        all_puts_failed(8, 7_777, 2_633, 140, [366, 486, 386]),
+    );
+    assert_rode(
+        at_16,
+        16,
+        all_puts_failed(16, 7_791, 2_042, 300, [391, 671, 411]),
+    );
+    assert_abandons(&twin_at_8.join().expect("twin"), 28, 12_320);
+    assert_abandons(&twin_at_16.join().expect("twin"), 60, 26_400);
 }
