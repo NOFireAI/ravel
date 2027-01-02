@@ -20,7 +20,7 @@ pub fn log_ingest_settings(cli: &Cli) -> anyhow::Result<()> {
     }
     let flushes = cli.resolve_flush_concurrency();
     warn_raised_queue_caps(&flushes, cli.ingest.max_queued_flushes);
-    warn_hold_before_permits(cli, &flushes);
+    warn_early_hold(cli, &flushes);
 
     let hold = cli.resolve_ingest_hold();
     let hold_on = !hold.max_wait.is_zero();
@@ -103,9 +103,10 @@ fn warn_raised_queue_caps(flushes: &FlushConcurrencyBySignal, configured: u32) {
     }
 }
 
-/// The two settings under which the flush-backlog hold acts before the flush
-/// permits are used (ADR-5567 decision 1). With the hold off neither applies.
-fn warn_hold_before_permits(cli: &Cli, flushes: &FlushConcurrencyBySignal) {
+/// The two settings under which the flush-backlog hold can act before the byte
+/// budget is full or the logs queues are (ADR-5567 decision 1). With the hold
+/// off neither applies.
+fn warn_early_hold(cli: &Cli, flushes: &FlushConcurrencyBySignal) {
     let hold = cli.resolve_ingest_hold();
     if hold.max_wait.is_zero() {
         return;
@@ -140,8 +141,9 @@ fn warn_hold_before_permits(cli: &Cli, flushes: &FlushConcurrencyBySignal) {
             queued_flushes_override,
             logs_shards_times_queue_cap = default_hold_bound(cli, logs),
             "--ingest-hold-queued-flushes is under --shards x the logs queue cap: when flushes \
-             stall, the flush-backlog hold makes writes wait, and can refuse them, before the \
-             logs shards use their flush permits."
+             stall, the flush-backlog hold can make writes wait, and can refuse them, before the \
+             logs shards fill their queues. Under --shards x the logs permits, it can do so \
+             before they use their permits."
         );
     }
 }

@@ -1169,10 +1169,11 @@ The line also has `buffer_ceiling_bytes` (`--max-ingest-buffer-bytes`, or
 Startup writes a WARN for each flag that raised a queue cap, with the flag and
 the routers. It also warns when the logs permits are set to 16 or more and
 `--ingest-hold-queued-flushes` is under the shard count times the logs queue
-cap. The hold counts running flushes too, so with such an override it can make
-writes wait, and refuse them, before the logs shards use their permits: the
-value to compare with is `logs_shards_times_queue_cap` in that line. Raise or
-drop the override to use all the permits. With the hold off
+cap, which the line gives as `logs_shards_times_queue_cap`. With such an
+override the hold can make writes wait, and refuse them, before the logs shards
+fill their queues. The hold counts running flushes too, so under the shard count
+times the logs permits it can do so before the shards use their permits. Raise
+or drop the override to use all of both. With the hold off
 (`--ingest-hold-max-wait 0`) that warning is not written.
 
 An arrival flush (`FlushTrigger::Arrival`, "Shard actor" above) takes the
