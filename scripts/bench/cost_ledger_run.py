@@ -185,9 +185,9 @@ class Client:
     """One keep-alive connection. A request is sent once and never retried, so
     what the server counts is what was sent."""
 
-    def __init__(self, url, token_file=None):
+    def __init__(self, url, token_file=None, timeout=120):
         parts = urllib.parse.urlsplit(url)
-        self.connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=120)
+        self.connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
         self.headers = {}
         if token_file:
             with open(token_file, encoding="utf-8") as f:
@@ -275,7 +275,7 @@ QUERIES = (
 
 
 def query(args):
-    client = Client(args.url, args.token_file)
+    client = Client(args.url, args.token_file, args.timeout)
     want = {"SERIES": args.series, "ROWS": args.rows, "REGIONS": REGIONS}
     sent = right = 0
     wrong = []
@@ -286,7 +286,10 @@ def query(args):
                 k: "%.3f" % (now + int(v)) if k in ("start", "end") else v for k, v in parameters.items()
             }
             sent += 1
-            status, body = client.call("GET", path + "?" + urllib.parse.urlencode(sending))
+            try:
+                status, body = client.call("GET", path + "?" + urllib.parse.urlencode(sending))
+            except TimeoutError:
+                die("no answer to the query %s within %d s" % (name, args.timeout))
             try:
                 got = read(json.loads(body)["data"]) if status == 200 else "HTTP %d" % status
             except (ValueError, KeyError, TypeError) as error:
@@ -1262,7 +1265,7 @@ def main():
     numbers(sending, "requests", "records", "services", "series", "interval-ms", "window-max")
     sending.add_argument("--body-words", type=int, default=12)
     sending.add_argument("--pod-hex", type=int, default=0, choices=range(65), metavar="N")
-    numbers(command("query", query, "url", "token-file", "out"), "rounds", "rows", "series")
+    numbers(command("query", query, "url", "token-file", "out"), "rounds", "rows", "series", "timeout")
     command("scrape", scrape, "url", "out")
     waiting = command("wait", wait, "url")
     waiting.add_argument("--for", dest="what", required=True, choices=("flushed", "background", "sealed"))

@@ -209,6 +209,9 @@ FOLD_INTERVAL_S=10
 # the first one has to be well above that.
 FLUSHED_TIMEOUT_S=120
 BACKGROUND_TIMEOUT_S=120
+# For one query. Longer than the 11 minutes after which the server gives up
+# (--gc-max-query-duration), so a slow store shows as the server's answer.
+QUERY_TIMEOUT_S=690
 # Upper bound on the life of the server.
 # shellcheck disable=SC2034  # read by spawn in drill-lib.sh
 LIFE=20m
@@ -252,8 +255,9 @@ if [ "$MODE" = sealed-hour ]; then
   FOLD_INTERVAL_S=300
   # The queries leave every commit record in the record cache. A sweep drops a
   # tenant that had no query for this long. It comes once in this long plus a
-  # tenth, so 63 minutes after the last query at the latest, and the fold comes 80
-  # minutes after it or later. At the shipped hour it could come after the fold.
+  # tenth, so 63 minutes after the last query at the latest. The fold comes 80
+  # minutes after the hour or later, and the last query before the hour ends or
+  # some minutes after. At the shipped hour the drop could come after the fold.
   IDLE_STATE=(--idle-tenant-state-ttl 30m)
   # From the second scrape, which is 600 s or more into the hour. The hour is
   # sealed for the fold 80 minutes after its end. An interval is 330 s at most,
@@ -630,7 +634,7 @@ fi
 # also come after the last flush, and it overlaps the queries.
 python3 "$CLIENT" scrape --url "$URL" --out "$PRIVATE/flushed.prom"
 say "sending $((QUERY_ROUNDS * QUERIES_PER_ROUND)) queries"
-python3 "$CLIENT" query --url "$URL" --token-file "$PRIVATE/token" --rounds "$QUERY_ROUNDS" \
+python3 "$CLIENT" query --url "$URL" --token-file "$PRIVATE/token" --rounds "$QUERY_ROUNDS" --timeout "$QUERY_TIMEOUT_S" \
   --rows "$((REQUESTS * LOG_RECORDS))" --series "$METRIC_SERIES" --out "$OUT/client.tsv"
 if [ "$MODE" = short ]; then
   say "waiting until the server has run two maintenance passes and two folds of this tenant since the last flush"
