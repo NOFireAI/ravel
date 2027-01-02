@@ -1232,7 +1232,7 @@ impl S3Store {
     /// credential field is rejected with a typed [`StoreError`] before any
     /// network call.
     #[allow(clippy::type_complexity)]
-    fn builder(
+    pub(crate) fn builder(
         config: &S3Config,
         http: &S3HttpConfig,
     ) -> Result<

@@ -92,6 +92,14 @@ cli:provision adopt:--signal	metrics, logs, spans	text	ravel_cli::provision::DEF
 cli:provision reshard:--lead-hours	2	count	clap
 cli:rlog footprint:--shards	4	count	clap
 cli:store inventory:--prefix	""	text	clap
+cli:store probe-create:--arm	natural	text	clap
+cli:store probe-create:--late-after	5000000000	ns	clap
+cli:store probe-create:--late-count	5	count	clap
+cli:store probe-create:--max-pairs	300	count	clap
+cli:store probe-create:--max-puts	1000000	count	clap
+cli:store probe-create:--object-bytes	780000	bytes	clap
+cli:store probe-create:--overlap-after	1000000000	ns	clap
+cli:store probe-create:--rate	50	count	clap
 cli:store qualify:--list-page-size	1000	count	clap
 cli:tenant token upsert:--managed-by	cli	text	clap
 const:catalog.max_ingest_lag	7200000000000	ns	ravel_catalog::DEFAULT_MAX_INGEST_LAG_NS
