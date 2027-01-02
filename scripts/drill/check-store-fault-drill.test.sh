@@ -321,6 +321,21 @@ else
   bad "no lost row is allowed in $lost steps and not in 61"
 fi
 
+echo "# each counter on its own"
+# The counters of "clean" and "refuses", typed from the ADR's definition.
+REFUSALS="ravel_ingest_buffer_shed_total ravel_ingest_concurrency_shed_total
+  ravel_ingest_deferral_cap_refused_total ravel_ingest_pending_ack_shed_total
+  ravel_ingest_head_hold_total{outcome=\"refused\"}"
+for counter in $REFUSALS 'ravel_ingest_head_hold_total{outcome="admitted"}' \
+  ravel_ingest_acknowledged_rows_lost_total client_answers_other_than_2xx client_dropped_lines; do
+  judged 1 "MISS      A today only server 1 clean = 0 ($counter = 1), band at least 1" "$counter alone is not clean" \
+    A today "fig('A', 'today', 1, '$counter', 1)"
+done
+for counter in $REFUSALS; do
+  judged 0 "PASS      N2 today only server 1 refuses = 1 ($counter = 1), band at least 1" "$counter alone is a refusal" \
+    N2 today "fig('N2', 'today', 1, SHED, 0); fig('N2', 'today', 1, '$counter', 1)"
+done
+
 echo "# an expectation of the ADR that is not a band"
 CLEAN_SERVER='for c, s in (("N3", "only"), ("N4", "0.10"), ("N4", "0.20")): fig(c, "today", 1, SHED, 0, step=s)'
 judged 0 "REPORTED  N3 today only refuses: server 1 0; server 2 1 (" "N3 today without a refusal is reported" \
