@@ -4832,9 +4832,10 @@ pub struct LoadGateArgs {
     /// column-statistics decodes, query segment, log and span block decodes
     /// (the query engine and the SQL scans), PromQL evaluation, and maintenance
     /// decodes; the read-gate sites in docs/guides/observability.md list
-    /// them all. Unset, it is `max(1, cores - 1)`. Lower it on a node shared
-    /// with other CPU-heavy work. `0` is rejected at startup, because a
-    /// zero-permit gate would never run a job.
+    /// them all. Unset, it is 2 on a server with 2 usable cores, otherwise
+    /// `max(1, cores - 1)`. Lower it on a node shared with other CPU-heavy
+    /// work. `0` is rejected at startup, because a zero-permit gate would
+    /// never run a job.
     #[arg(long = "cpu-gate-read-permits", value_name = "COUNT")]
     pub cpu_gate_read_permits: Option<usize>,
 
@@ -6717,7 +6718,8 @@ pub fn derive_catalog_resolve_concurrency(q: usize) -> usize {
 /// gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuGatePermits {
-    /// `--cpu-gate-read-permits`, or `max(1, cores - 1)`.
+    /// `--cpu-gate-read-permits`, or 2 on a server with 2 usable cores,
+    /// otherwise `max(1, cores - 1)`.
     pub read: usize,
     /// `--cpu-gate-write-permits`, or `max(1, cores / 2)`.
     pub write: usize,
@@ -21583,9 +21585,9 @@ mod tests {
         );
     }
 
-    /// ADR-1702 decision 3: unset, the read gate takes `max(1, cores - 1)`
-    /// and the write gate `max(1, cores / 2)`; a flag replaces only its own
-    /// gate's derivation.
+    /// ADR-1702 decision 3: unset, the read gate takes 2 on a server with 2
+    /// usable cores, otherwise `max(1, cores - 1)`, and the write gate
+    /// `max(1, cores / 2)`; a flag replaces only its own gate's derivation.
     #[test]
     fn cpu_gate_permits_derive_from_cores_unless_a_flag_is_set() {
         let host = HostProfile::new(8, None, None, None, None, None, None, None, None);

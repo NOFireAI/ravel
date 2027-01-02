@@ -1787,7 +1787,8 @@ Codec work that used to run on the main runtime's workers now runs behind
 two CPU gates on the blocking pool, and each gate's permit count bounds how
 much CPU that work takes from the workers. The operator does not set the
 permit counts, so every pod runs each gate's default, which is derived from
-the cores the pod sees. Each sample on the per-site gate families carries
+the cores the pod sees: the read gate's is 2 on a server with 2 usable cores,
+otherwise `max(1, cores - 1)`. Each sample on the per-site gate families carries
 both a `gate` label (`read` or `write`) and a `site` label naming the call
 site; see [CPU gates and runtime](observability.md#cpu-gates-and-runtime)
 in the observability guide for the full metric and site list.
