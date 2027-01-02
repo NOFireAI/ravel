@@ -524,7 +524,7 @@ class Server:
         if os.path.exists(path):
             counted = whole(read_json(path), "other_than_2xx", "writer-answers.json")
         if rose and counted is None:
-            raise Refused("%s or %s rose, so there were such answers, and neither counts answers: their number has to "
+            raise Refused("%s or %s rose, so there can have been such answers, and neither counts answers: their number has to "
                           "be in writer-answers.json, which is missing" % (RETRIES, GIVEN_UP))
         if not rose and counted:
             raise Refused("writer-answers.json counts %d and neither %s nor %s rose" % (counted, RETRIES, GIVEN_UP))
