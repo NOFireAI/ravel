@@ -4021,8 +4021,8 @@ already-sealed hours:
   mutable object and the only unit of atomic visibility.
 - **Postings.** A reconcile that changed any hour forces a full postings
   rebuild this fold, since the forward postings merge assumes append-only,
-  stable-ordinal growth that a supersession or removal breaks. (A change that
-  introduces an L1 entry suppresses postings entirely, as elsewhere.)
+  stable-ordinal growth that a supersession or removal breaks. A level-1 entry
+  is decoded for it like a level-0 one.
 
 Invariant this closes: a compaction record or retention tombstone landing in
 an already-folded hour is now eventually applied, once that hour's own
@@ -4346,7 +4346,12 @@ per-object column statistics").
 (tenant_hash, signal, shard, writer_id, epoch, seq, content_hash) and treat
 any mismatch with the stored `object_key` as a fatal invariant breach
 (ADR-0010 §7). After the suffix GET, the segment reader MUST verify footer
-tenant_hash, shard, writer_id, epoch, seq against the commit record.
+tenant_hash, shard, writer_id, epoch, seq against the commit record. The
+footer of a merged metrics (RSEG) part is checked against its compaction or
+rewrite record by tenant_hash, shard, level, ingest_hour_bucket,
+input_set_hash and part_index instead. Its footer `writer_id` is the id of the
+process that merged it, which the record does not carry, so the check does not
+read it.
 
 ## Commit tokens
 

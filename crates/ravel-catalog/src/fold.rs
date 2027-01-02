@@ -8424,8 +8424,9 @@ impl Catalog {
 /// writer identity of its own; the fold packs its `input_set_hash` into
 /// `writer_id` and its `part_index` into `writer_epoch`
 /// (`build_l1_snapshot_entry`), addressed with `keys::l1_part_key`, and its
-/// footer carries the nil/0 sentinel identity `ravel-query`'s fetcher checks
-/// L1 segments against (`expected_identity` in `ravel-query/src/fetcher.rs`).
+/// footer is checked by [`FooterIdentity::Merged`], the fields `ravel-query`'s
+/// fetcher checks an L1 segment by (`verify_l1_identity` in
+/// `ravel-query/src/fetcher.rs`).
 pub async fn fetch_segment_names(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
@@ -8459,12 +8460,64 @@ pub(crate) async fn fetch_segment_object(
 pub(crate) async fn fetch_segment_at(
     store: &dyn ObjectStoreBackend,
     data_key: &str,
-    expected: &ExpectedIdentity,
+    expected: &FooterIdentity,
 ) -> Result<(Bytes, ravel_segment::FooterLocation), PostingsBuildError> {
     let got = store.get(data_key, GetRange::Full).await?;
     let location = ravel_segment::open_from_full(&got.data, ReaderLimits::default())?;
-    ravel_segment::check_identity(&location.footer, expected)?;
+    expected.check(&location.footer)?;
     Ok((got.data, location))
+}
+
+/// The identity the footer of an entry's data object has to carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FooterIdentity {
+    /// A level-0 object: the writer identity of its flush.
+    Flushed(ExpectedIdentity),
+    /// An object above level 0. Its footer's `writer_id` is the id of the
+    /// process that merged it, which no entry records, so it is not compared.
+    Merged {
+        tenant_hash: [u8; 16],
+        shard: u32,
+        level: u32,
+        ingest_hour_bucket: u32,
+        input_set_hash: [u8; 32],
+        part_index: u32,
+    },
+}
+
+impl FooterIdentity {
+    /// [`SegmentError::IdentityMismatch`] naming the first field of `footer`
+    /// that differs.
+    fn check(&self, footer: &ravel_proto::segment::v1::Footer) -> Result<(), SegmentError> {
+        match self {
+            FooterIdentity::Flushed(expected) => ravel_segment::check_identity(footer, expected),
+            FooterIdentity::Merged {
+                tenant_hash,
+                shard,
+                level,
+                ingest_hour_bucket,
+                input_set_hash,
+                part_index,
+            } => {
+                let differs = if footer.tenant_hash.as_slice() != tenant_hash {
+                    "tenant_hash"
+                } else if footer.shard != *shard {
+                    "shard"
+                } else if footer.ingest_hour_bucket != *ingest_hour_bucket {
+                    "ingest_hour_bucket"
+                } else if footer.input_set_hash.as_slice() != input_set_hash {
+                    "input_set_hash"
+                } else if footer.part_index != *part_index {
+                    "part_index"
+                } else if footer.level != *level {
+                    "level"
+                } else {
+                    return Ok(());
+                };
+                Err(SegmentError::IdentityMismatch(differs))
+            }
+        }
+    }
 }
 
 /// The key of the data object `entry` names, and the identity its footer has
@@ -8473,7 +8526,7 @@ pub(crate) fn segment_object_identity(
     tenant: &TenantHash,
     signal: Signal,
     entry: &SnapshotEntry,
-) -> Result<(String, ExpectedIdentity), PostingsBuildError> {
+) -> Result<(String, FooterIdentity), PostingsBuildError> {
     let content_hash: [u8; 32] = entry
         .content_hash
         .as_slice()
@@ -8503,7 +8556,7 @@ pub(crate) fn segment_object_identity(
             writer_epoch: entry.writer_epoch,
             writer_seq: entry.writer_seq,
         };
-        Ok((data_key, expected))
+        Ok((data_key, FooterIdentity::Flushed(expected)))
     } else {
         let input_set_hash: [u8; 32] = entry
             .writer_id
@@ -8521,12 +8574,13 @@ pub(crate) fn segment_object_identity(
             part_index,
             &hex::encode(&content_hash[..8]),
         )?;
-        let expected = ExpectedIdentity {
+        let expected = FooterIdentity::Merged {
             tenant_hash: tenant.0,
             shard: entry.shard,
-            writer_id: Uuid::nil().to_string(),
-            writer_epoch: 0,
-            writer_seq: 0,
+            level: entry.level,
+            ingest_hour_bucket: entry.ingest_hour_bucket,
+            input_set_hash,
+            part_index,
         };
         Ok((data_key, expected))
     }
@@ -14043,21 +14097,65 @@ pub(crate) mod tests {
     }
 
     /// Like `publish_real_segment`, but writes the real RSEG part as an L1
-    /// compaction output (`keys::l1_part_key`, footer identity nil/0/0 per
-    /// `build_l1_snapshot_entry`) with a `CompactionRecord` pointing at it,
+    /// compaction output (`keys::l1_part_key`, its footer as the compactor with
+    /// id `compactor` stamps it) with a `CompactionRecord` pointing at it,
     /// instead of a `CommitRecord`-addressed L0 object. Needed so a test can
     /// observe `Catalog::build_postings` actually GET and decode an L1
     /// entry, the same way it already does for L0 via
     /// `publish_real_segment`.
     async fn publish_real_compaction(
         store: &MemoryStore,
+        compactor: Uuid,
         shard: u32,
         ingest_hour_bucket: u32,
         created_unix_ns: i64,
         metrics: &[&str],
     ) -> CompactionRecord {
+        let identity = SegmentIdentity {
+            tenant_hash: tenant().0,
+            shard,
+            writer_id: compactor.to_string(),
+            writer_epoch: 0,
+            writer_seq: 0,
+        };
+        let meta = merged_meta(shard, ingest_hour_bucket);
+        publish_merged_object(
+            store,
+            shard,
+            &meta,
+            identity,
+            meta.clone(),
+            created_unix_ns,
+            metrics,
+        )
+        .await
+    }
+
+    /// The footer fields the compactor gives part 0 of `(shard, hour)`.
+    fn merged_meta(shard: u32, ingest_hour_bucket: u32) -> ravel_segment::CompactionMetaV4 {
+        let inputs = format!("l1-inputs-{shard}-{ingest_hour_bucket}");
+        ravel_segment::CompactionMetaV4 {
+            ingest_hour_bucket,
+            input_set_hash: *blake3::hash(inputs.as_bytes()).as_bytes(),
+            part_index: 0,
+            level: 1,
+        }
+    }
+
+    /// Publishes the level-1 compaction record of `shard` and `named`, and at
+    /// the key it names an object whose footer carries `identity` and
+    /// `footer`, which a test can make differ from the record.
+    async fn publish_merged_object(
+        store: &MemoryStore,
+        shard: u32,
+        named: &ravel_segment::CompactionMetaV4,
+        identity: SegmentIdentity,
+        footer: ravel_segment::CompactionMetaV4,
+        created_unix_ns: i64,
+        metrics: &[&str],
+    ) -> CompactionRecord {
         let tenant_id = TenantId::new("fold-postings-fault-test");
-        let series: Vec<SeriesInput> = metrics
+        let series: Vec<ravel_segment::SeriesInputV7> = metrics
             .iter()
             .map(|metric| {
                 let labels = LabelSet::new(vec![Label {
@@ -14066,44 +14164,42 @@ pub(crate) mod tests {
                 }])
                 .expect("valid labels");
                 let series_id = SeriesId::compute(&tenant_id, metric, &labels).expect("series id");
-                SeriesInput {
+                let values = ravel_segment::SeriesValues::Scalar(vec![Sample {
+                    ts_ns: created_unix_ns,
+                    value: 1.0,
+                }]);
+                let run = ravel_segment::encode_run_v4(&series_id, created_unix_ns, 1, 1, &values)
+                    .expect("frame run");
+                ravel_segment::SeriesInputV7 {
                     series_id,
                     labels,
-                    samples: vec![Sample {
-                        ts_ns: created_unix_ns,
-                        value: 1.0,
+                    value_kind: ravel_segment::ValueKind::Scalar,
+                    runs: vec![ravel_segment::RunInputV7 {
+                        run,
+                        provenance: None,
                     }],
                 }
             })
             .collect();
-        let identity = SegmentIdentity {
-            tenant_hash: tenant().0,
-            shard,
-            writer_id: Uuid::nil().to_string(),
-            writer_epoch: 0,
-            writer_seq: 0,
-        };
-        let min_ingest_ts_ns = created_unix_ns - 1_000;
-        let max_ingest_ts_ns = created_unix_ns;
         let bounds = IngestBounds {
-            min_ingest_ts_ns,
-            max_ingest_ts_ns,
+            min_ingest_ts_ns: created_unix_ns - 1_000,
+            max_ingest_ts_ns: created_unix_ns,
         };
-        let written = SegmentWriter::write(series, identity, bounds).expect("write segment");
-        let input_set_hash =
-            *blake3::hash(format!("l1-inputs-{shard}-{ingest_hour_bucket}").as_bytes()).as_bytes();
+        let written =
+            SegmentWriter::write_v7_with_provenance(series, identity, bounds, footer, Vec::new())
+                .expect("write segment");
         let part = CompactionPart {
-            part_index: 0,
+            part_index: named.part_index,
             first_series_id: vec![0u8; 16],
             last_series_id: vec![0xffu8; 16],
             content_hash: written.summary.blake3.to_vec(),
             object_size: written.bytes.len() as u64,
             sample_count: written.summary.sample_count,
             series_count: written.summary.series_count,
-            run_count: 1,
+            run_count: metrics.len() as u64,
             min_event_ts_ns: written.summary.min_event_ts_ns,
             max_event_ts_ns: written.summary.max_event_ts_ns,
-            segment_format_version: 3,
+            segment_format_version: u32::from(ravel_segment::VERSION_V7),
             declared_column_stats: Vec::new(),
         };
         let record = CompactionRecord {
@@ -14111,10 +14207,10 @@ pub(crate) mod tests {
             tenant_hash: tenant().0.to_vec(),
             signal: signal::to_proto(Signal::Metrics).into(),
             shard,
-            ingest_hour_bucket,
+            ingest_hour_bucket: named.ingest_hour_bucket,
             level: 1,
             inputs: Vec::new(),
-            input_set_hash: input_set_hash.to_vec(),
+            input_set_hash: named.input_set_hash.to_vec(),
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
@@ -15700,7 +15796,15 @@ pub(crate) mod tests {
             &["cpu"],
         )
         .await;
-        publish_real_compaction(&store, 0, 8, now - 2 * NS_PER_HOUR, &["disk"]).await;
+        publish_real_compaction(
+            &store,
+            Uuid::new_v4(),
+            0,
+            8,
+            now - 2 * NS_PER_HOUR,
+            &["disk"],
+        )
+        .await;
 
         let report = catalog
             .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now, &[], None)
@@ -25388,6 +25492,7 @@ pub(crate) mod tests {
         let store = recording_store();
         publish_real_compaction(
             &store.inner,
+            Uuid::from_u128(0xC0),
             0,
             KIDX_HOUR,
             i64::from(KIDX_HOUR) * NS_PER_HOUR + 60_000_000_000,
@@ -25899,6 +26004,7 @@ pub(crate) mod tests {
     mod head_identity_requests;
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
+    mod merged_postings;
     mod refold_without_advance;
     mod rollup_builder;
     mod rollup_carry;
