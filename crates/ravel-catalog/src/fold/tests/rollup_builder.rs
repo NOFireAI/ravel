@@ -24,6 +24,9 @@ const DAY_A: u32 = 100;
 const DAY_B: u32 = 101;
 const DAY_C: u32 = 102;
 
+/// The process that wrote every compacted part here.
+const COMPACTOR: Uuid = Uuid::from_u128(0xC0);
+
 /// Ingest hour `hour` of `day`.
 fn hour(day: u32, hour: u32) -> u32 {
     day * 24 + hour
@@ -220,7 +223,8 @@ impl ObjectStoreBackend for Rig {
 /// A bucket whose one object is a compacted part with one sample in event hour
 /// `event_hour`.
 async fn compacted(store: &MemoryStore, shard: u32, ingest_hour: u32, event_hour: u32) {
-    publish_real_compaction(store, shard, ingest_hour, event_ns(event_hour), &["m"]).await;
+    let at = event_ns(event_hour);
+    publish_real_compaction(store, COMPACTOR, shard, ingest_hour, at, &["m"]).await;
 }
 
 /// An L0 object with one sample in event hour `event_hour`.
@@ -1358,7 +1362,7 @@ async fn a_day_past_the_retention_of_its_first_instant_is_not_named_again() {
     let store = Arc::new(MemoryStore::new());
     let early = hour(DAY_A, 0) - 1;
     let skewed_ns = day_start_ns(DAY_A) + 5 * MINUTE_NS;
-    publish_real_compaction(&store, 0, early, skewed_ns, &["m"]).await;
+    publish_real_compaction(&store, COMPACTOR, 0, early, skewed_ns, &["m"]).await;
     compacted(&store, 0, hour(DAY_A, 5), hour(DAY_A, 5)).await;
     let sealed = last_hour(DAY_A);
     fold_at(store.clone(), sealed, &[]).await;

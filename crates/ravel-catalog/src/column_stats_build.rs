@@ -671,8 +671,7 @@ mod tests {
     /// part key (`keys::l1_part_key`), and return the matching L1
     /// [`SnapshotEntry`] in exactly the shape `fold::build_l1_snapshot_entry`
     /// produces: `writer_id` holds the 32-byte `input_set_hash`, `writer_epoch`
-    /// holds the `part_index`. An L1 compaction output carries nil writer
-    /// identity in its own footer.
+    /// holds the `part_index`.
     async fn write_l1(
         store: &dyn ObjectStoreBackend,
         ingest_hour_bucket: u32,
