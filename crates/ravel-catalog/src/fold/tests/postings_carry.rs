@@ -721,15 +721,15 @@ async fn the_postings_do_not_depend_on_the_order_reads_finish_in() {
     assert_eq!(built[0], built[1]);
 }
 
-/// Objects 9 and 11 fail for different reasons, and at a concurrency of 8 the
-/// read of 11 finishes first.
+/// Objects 3 and 6 fail for different reasons, and at a concurrency of 8 the
+/// read of 6 finishes first.
 #[tokio::test]
 async fn the_first_failing_entry_is_logged_at_any_concurrency() {
     let mut logged = Vec::new();
     for concurrency in [1, 8] {
         let inner = Arc::new(MemoryStore::new());
         let records = twenty_objects(&inner).await;
-        let corrupt = l0_key(&records[8]);
+        let corrupt = l0_key(&records[2]);
         let object = inner.get(&corrupt, GetRange::Full).await.expect("object");
         let mut bytes = object.data.to_vec();
         let (offset, _) = label_dict_range(&bytes);
@@ -738,12 +738,12 @@ async fn the_first_failing_entry_is_logged_at_any_concurrency() {
             .put(&corrupt, Bytes::from(bytes), PutOptions::default())
             .await
             .expect("put");
-        inner.delete(&l0_key(&records[10])).await.expect("delete");
+        inner.delete(&l0_key(&records[5])).await.expect("delete");
 
         let (finished, built, warnings) = fold_last_first(&inner, concurrency).await;
         let place = |key: &str| finished.iter().position(|done| done == key);
         if concurrency == 8 {
-            assert!(place(&l0_key(&records[10])) < place(&corrupt));
+            assert!(place(&l0_key(&records[5])) < place(&corrupt));
         }
         assert!(!built);
         logged.push(warnings);

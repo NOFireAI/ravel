@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0a3774a0fd20d8e956d6dca984d3b8375c090f9e555337ac298091e0b72fb2d1 # shrinks to groups = [[Seal([(0, 0)])]], max_entries = 1
+cc dd79039f53132c06dbeccc0abd21a2b437b74dd52f2b4d3d1268f7147384820a # shrinks to groups = [[Compact { bucket: Index(0), take: 1, name: 0 }]], max_entries = 1
+cc 92f46854cd00f8221b6442b4f91abf1cf7737dd1fae0186964df96a668629863 # shrinks to groups = [[Compact { bucket: Index(0), take: 1, name: 0 }]], max_entries = 1
+cc db623a777451c63042973aa54b54c8869df9efb67a2013cab6f936664d754bbd # shrinks to groups = [[Compact { bucket: Index(0), take: 1, name: 0 }]], max_entries = 1
