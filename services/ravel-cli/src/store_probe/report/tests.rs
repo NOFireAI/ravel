@@ -391,6 +391,23 @@ fn only_answered_second_requests_count_as_ended_first() {
     }
 }
 
+/// The store never saw the name open when the first create got no connection.
+/// One that hung at the store until the timeout was open there.
+#[test]
+fn a_first_create_with_no_connection_makes_no_pair() {
+    let pair = pairs(MIX).remove(0);
+    assert!(overlapped(&pair.first, &pair.second, &pair.control));
+    for (failure, want) in [("connect", false), ("timeout", true), ("dropped", true)] {
+        let first = Attempt {
+            status: None,
+            failure: Some(failure),
+            ..pair.first.clone()
+        };
+        let is_pair = overlapped(&first, &pair.second, &pair.control);
+        assert_eq!(is_pair, want, "{failure}");
+    }
+}
+
 /// A second request that hangs until the timeout is over 1 s, answered or not.
 #[test]
 fn second_requests_that_time_out_are_slow() {

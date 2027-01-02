@@ -253,6 +253,30 @@ async fn a_closed_connection_is_dropped_and_a_refused_one_is_connect() {
     }
 }
 
+/// The lookup never ends, so the client gives up with no connection.
+#[tokio::test]
+async fn a_connect_timeout_is_connect_and_not_a_timeout() {
+    struct NeverResolves;
+    impl reqwest::dns::Resolve for NeverResolves {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(std::future::pending())
+        }
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(NeverResolves))
+        .connect_timeout(Duration::from_millis(10))
+        .build()
+        .expect("client builds");
+    let e = client
+        .put("http://store.invalid/b/k")
+        .send()
+        .await
+        .expect_err("no connection");
+    assert!(e.is_timeout() && e.is_connect(), "{e:?}");
+    assert_eq!(failure_kind(&e), FailureKind::Connect);
+}
+
 /// A followed redirect would be a second request.
 #[tokio::test]
 async fn a_redirect_is_an_answer_and_is_not_followed() {

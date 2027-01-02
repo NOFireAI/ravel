@@ -72,9 +72,10 @@ pub const HELD_TAIL_BYTES: usize = 64 * 1024;
 /// Why a create got no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FailureKind {
-    /// The request timeout, or the connect timeout, ran out.
+    /// The request timeout ran out.
     Timeout,
-    /// No connection was made.
+    /// No connection was made, a connect timeout included. The store has not
+    /// seen the request.
     Connect,
     /// The connection ended before the answer.
     Dropped,
@@ -429,11 +430,12 @@ fn create_request(
 }
 
 fn failure_kind(e: &reqwest::Error) -> FailureKind {
-    if e.is_timeout() {
-        return FailureKind::Timeout;
-    }
+    // First: a connect timeout is both.
     if e.is_connect() {
         return FailureKind::Connect;
+    }
+    if e.is_timeout() {
+        return FailureKind::Timeout;
     }
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {

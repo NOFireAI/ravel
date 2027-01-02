@@ -1557,11 +1557,13 @@ request timeout run from the moment the request is handed to the HTTP client. An
 upload that gets no token makes no pair and no drop.
 
 Three creates are a pair when all of them have ended, and the requests of the
-second and of the control were both sent before the first ended. Otherwise they
-are in no count over the pairs, the report lists them as `not overlapping`, and
-the command makes another pair in their place. Their PUTs count toward
-`--max-puts`. The forced arm also sends no more than the three PUTs for each pair
-that it announced, so it can end with fewer pairs than you asked for.
+second and of the control were both sent before the first ended. A first create
+that got no connection was never open at the store and makes no pair. Creates that
+are no pair are in no count over the pairs, the report lists them as
+`not overlapping`, and the command makes another pair in their place. Their PUTs
+count toward `--max-puts`. The forced arm also sends no more than the three PUTs
+for each pair that it announced, so it can end with fewer pairs than you asked
+for.
 
 After every 409 and every 412 the command reads the name and keeps the answer:
 `absent`, `same`, `other` bytes, or `failed`.
