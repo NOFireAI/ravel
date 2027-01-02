@@ -12,6 +12,7 @@ existing Parquet data with `ravel-cli load`.
 | Send Prometheus Remote Write | [Endpoints](#endpoints) |
 | Authenticate a writer | [Authentication](#authentication) |
 | Choose strict or buffered acknowledgement | [Strict vs. buffered acknowledgement](#strict-vs-buffered-acknowledgement) |
+| Size a sender's queue for a storage fault | [How much a sender has to queue](#how-much-a-sender-has-to-queue) |
 | Read your own write | [Commit tokens and read-your-write](#commit-tokens-and-read-your-write) |
 | Understand a rejected point or record | [Partial success and rejections](#partial-success-and-rejections), [Log rejections](#log-rejections) |
 | Send delta-temporality metrics | [Delta temporality metrics](#delta-temporality-metrics) |
@@ -268,7 +269,8 @@ Acked buffered rows can be lost in these cases:
   either completes.
   The flush task then waits for a `max_inflight_flushes` permit on its shard
   before it issues its store calls. A shard whose permits are held by a
-  stalled flush widens the window that a crash loses.
+  stalled flush widens the window that a crash loses. An operator can
+  [limit it](operations/configuration.md#limit-what-a-crash-loses).
 - **Store calls that cannot complete in time.** Acked rows are dropped, with
   no crash, when the store calls of the flush cannot complete in time:
   `max_flush_lifetime`, the budget for those store calls, defaults to
@@ -316,6 +318,30 @@ share is one less than the permits of the signal. A flush that does queue behind
 prefix reaches the store once the stall clears, unless the wait outlasts its
 hour's bound above. A co-resident stall by itself is therefore not a
 buffered-mode loss. See [docs/consistency-model.md](../consistency-model.md).
+
+### How much a sender has to queue
+
+Give each sender a queue for the time that the server can refuse writes. When
+the store fails and the ingest buffer fills, the server answers new writes with
+HTTP 429 and `Retry-After`, or gRPC `RESOURCE_EXHAUSTED`. It keeps nothing of a
+write that it refuses this way, so the sender has to hold it and send it again. A
+sender that has no more room in its queue loses data.
+
+In one measured fault a sender had to hold 1,020,000 log lines, 7.3 s of its
+input:
+
+- **The fault.** On 2026-12-27 Google Cloud Storage answered requests of five
+  servers with 500, 503 and 504 for 18 s. Each server ran with the shipped
+  settings and took 140,000 log lines/s from a load generator.
+- **The result.** One server refused 729 requests. Its load generator had a queue
+  of 400,000 lines, 2.9 s of input, and dropped 578,288 lines. The other four
+  servers refused nothing.
+
+Take 7.3 s of your own input as a start and not as a limit: it is one fault at
+one rate, and its raw samples were not kept. While a server refuses every write,
+each second adds a second of input to the queue. To choose how long the server
+itself lasts, see
+[Limit what a crash loses](operations/configuration.md#limit-what-a-crash-loses).
 
 ## Partial success and rejections
 
