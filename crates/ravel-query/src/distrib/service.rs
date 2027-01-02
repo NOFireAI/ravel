@@ -85,11 +85,12 @@
 //! to `SNAPSHOT_INVALIDATED`, which the coordinator retries once.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::Stream;
+use futures::stream::{FuturesOrdered, StreamExt};
 use ravel_catalog::{DeclaredColumnStats, SegmentLevel, SegmentRef, tallied_get};
 use ravel_commit::keys;
 use ravel_cpu_gate::{InstantClock, MonotonicClock};
@@ -704,6 +705,16 @@ impl SliceFailure {
     }
 }
 
+/// What the read of one metrics segment hands to the merge.
+type SegmentRead = Result<
+    (
+        Vec<FetchedSeriesSoa>,
+        FetchStats,
+        Vec<FetchedHistogramSeries>,
+    ),
+    FetchError,
+>;
+
 /// The phases a slice reports: the worker opens no key-index or fetch
 /// interval.
 pub(crate) const WORKER_REPORTED_PHASES: [QueryPhase; 4] = [
@@ -767,7 +778,9 @@ pub struct SeriesFetchService<R: SegmentResolver + 'static> {
     /// budget means "no cap from the coordinator", never "no cap at all". The
     /// default is [`EngineConfig::default`], whose `max_bytes_scanned` is
     /// `Unlimited`, so a caller that does not wire its config keeps the
-    /// pre-#1687 behavior of honouring the wire budget verbatim.
+    /// pre-#1687 behavior of honouring the wire budget verbatim. Its
+    /// [`EngineConfig::promql_fetch_fanout`] is how many segments of a metrics
+    /// slice are read at once.
     engine: EngineConfig,
     /// Whether this slice arrived as a cross-cluster resolve-scope request
     /// (federation), set via [`with_resolve_scope`](Self::with_resolve_scope).
@@ -1226,6 +1239,32 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         err.status_code()
     }
 
+    /// Reads one segment of a metrics slice: its scalar runs, page counters and
+    /// native-histogram runs.
+    async fn read_metrics_segment(
+        &self,
+        tenant_hash: TenantHash,
+        seg: &SegmentRef,
+        matchers: &[ravel_promql::LabelMatcher],
+        accounting: &QueryAccounting,
+        timings: &Arc<QueryTimings>,
+    ) -> SegmentRead {
+        // Every phase charges the one pooled slice handle, as the pooled fetch
+        // does, so a caller holding it reads the spend live; the timings add the
+        // per-phase time and GETs beside it.
+        let phase_accounting =
+            PhaseAccounting::pooled_over(accounting).with_timings(Some(Arc::clone(timings)));
+        self.fetcher
+            .fetch_soa_and_histograms_phase_accounted(
+                tenant_hash,
+                seg,
+                matchers,
+                DeltaSeries::Return,
+                &phase_accounting,
+            )
+            .await
+    }
+
     /// The Metrics slice path: resolve the pinned scope to refs, fetch each
     /// segment's scalar and histogram series, enforce the per-slice
     /// bytes-scanned budget, apply erasure, and stream one `SeriesFrame` per
@@ -1238,6 +1277,39 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
     /// runs and streams one [`pb::PartialAggregate`] per series instead of every
     /// series frame (ADR-0103 decision 2). The branch is per request, not per
     /// series, so one slice returns all partials or all raw frames, never a mix.
+    ///
+    /// Up to [`EngineConfig::promql_fetch_fanout`] segments are read at once and
+    /// merged in the order of the slice's identities, so the frames do not depend
+    /// on the fan-out or on which read ends first. The error returned is the one
+    /// of the first failing segment in that order, unless the byte limit trips at
+    /// a segment before it. The reads are polled by this future, not spawned:
+    /// returning or dropping it drops the ones in flight.
+    ///
+    /// # Limits
+    ///
+    /// The byte limit is checked after each merged segment against a counter that
+    /// includes the segments in flight. A slice whose total is within the limit
+    /// passes. One over it can be refused at an earlier segment than reads one at
+    /// a time would give, and overshoots by up to the fan-out in segments plus one
+    /// second read (below).
+    ///
+    /// # Memory
+    ///
+    /// Alive at once: the decoded runs of every merged segment, and up to the
+    /// fan-out in segments that are being read or wait for their turn to merge. A
+    /// segment being read holds its fetched bytes, its decoded catalog and its
+    /// runs so far; one that waits holds its runs only. Fetched bytes and catalogs
+    /// are reserved against the fetcher's memory budget. Decoded runs are not:
+    /// the slice's own segments bound them, as its answer holds them all.
+    ///
+    /// The budget refuses a reservation that does not fit and does not wait. At
+    /// the turn of the first refused segment that was started at a fan-out above
+    /// 1, this starts no further one, lets those in flight finish, and reads it
+    /// again alone. From there on segments are read one at a time, and only
+    /// refused ones a second time. So the slice is refused for memory when one
+    /// segment read alone does not fit beside what others hold of the budget. A
+    /// second read starts over: what it repeats is charged to the slice again and
+    /// counts against the byte limit.
     #[expect(
         clippy::result_large_err,
         reason = "SliceFailure carries the attempt accounting by value; boxing it is a type change outside the toolchain bump"
@@ -1279,51 +1351,92 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         // snapshot into the query's aggregate (ADR-0071).
         let accounting = self.slice_accounting();
 
-        // Per-slice bytes-scanned budget, enforced per completed segment
-        // exactly as the local path does (ADR-0061 decision 1).
+        // Per-slice bytes-scanned budget, checked after each merged segment
+        // (ADR-0061 decision 1).
         let byte_limit = slice_byte_limit(budgets.as_ref(), self.engine.max_bytes_scanned);
 
         let mut scalar = Vec::new();
         let mut histograms: Vec<FetchedHistogramSeries> = Vec::new();
         let mut stats = FetchStats::default();
-        for seg in &segments {
-            // Every phase charges the one pooled slice handle, as the pooled
-            // fetch does, so a caller holding it reads the spend live; the
-            // timings add the per-phase time and GETs beside it.
-            let phase_accounting =
-                PhaseAccounting::pooled_over(&accounting).with_timings(Some(Arc::clone(&timings)));
-            let (seg_scalar, seg_stats, seg_hist) = self
-                .fetcher
-                .fetch_soa_and_histograms_phase_accounted(
-                    tenant_hash,
-                    seg,
-                    &matchers,
-                    DeltaSeries::Return,
-                    &phase_accounting,
-                )
-                .await
-                // The failing segment's predecessors already cost real GETs
-                // (issue #1723): the terminal summary carries them, so the
-                // coordinator folds this attempt's spend before it re-dispatches
-                // the slice to another worker.
-                .map_err(|e| {
-                    SliceFailure::from(map_fetch_error(e))
+
+        let read = |seg_idx: usize| {
+            self.read_metrics_segment(
+                tenant_hash,
+                &segments[seg_idx],
+                &matchers,
+                &accounting,
+                &timings,
+            )
+        };
+        // A slice of one segment has nothing to read beside it, so a refusal of
+        // its read is final.
+        let mut fan_out = self.engine.promql_fetch_fanout().min(segments.len()).max(1);
+        let mut waiting = 0..segments.len();
+        let mut in_flight = FuturesOrdered::new();
+        // Results that come before everything in `in_flight`.
+        let mut finished: VecDeque<SegmentRead> = VecDeque::new();
+        // The segments before this index were started at a fan-out above 1.
+        let mut started_wide = 0usize;
+        let mut seg_idx = 0usize;
+        loop {
+            // A finished segment counts until it is merged, so a slow early one
+            // cannot let decoded segments pile up behind it.
+            while finished.len() + in_flight.len() < fan_out
+                && let Some(next_idx) = waiting.next()
+            {
+                in_flight.push_back(read(next_idx));
+                if fan_out > 1 {
+                    started_wide = next_idx + 1;
+                }
+            }
+            let next = match finished.pop_front() {
+                Some(segment) => Some(segment),
+                None => in_flight.next().await,
+            };
+            let Some(mut segment) = next else {
+                break;
+            };
+            if matches!(segment, Err(FetchError::FetchMemoryExhausted { .. }))
+                && seg_idx < started_wide
+            {
+                fan_out = 1;
+                // The reads in flight are paid for, and hold the memory this
+                // segment needs until they end.
+                while let Some(later) = in_flight.next().await {
+                    finished.push_back(later);
+                }
+                segment = read(seg_idx).await;
+            }
+            let (seg_scalar, seg_stats, seg_hist) = match segment {
+                Ok(runs) => runs,
+                // The terminal summary carries what this attempt spent (issue
+                // #1723), so the coordinator folds it before it re-dispatches
+                // the slice. The GETs of segments in flight were issued and
+                // cost money, so they belong in it: the snapshot is taken once
+                // those reads are dropped and can add nothing more.
+                Err(e) => {
+                    drop(in_flight);
+                    return Err(SliceFailure::from(map_fetch_error(e))
                         .with_spend(&accounting, &stats)
-                        .with_report(report(None))
-                })?;
+                        .with_report(report(None)));
+                }
+            };
+            seg_idx += 1;
             histograms.extend(seg_hist);
             stats.raw_f64_pages += seg_stats.raw_f64_pages;
             stats.raw_f64_bytes += seg_stats.raw_f64_bytes;
             scalar.push(seg_scalar);
-            // Short-circuit the moment a completed segment fetch pushes this
-            // slice over budget, matching the local per-segment check. The
-            // terminal summary carries the accounting spent so far so the
-            // coordinator folds the slice's real cost before failing the query
-            // (never a lost double-spend); the message is the same typed
-            // `TooManyBytesScanned` string the local path produces.
+            // The counter includes segments in flight, so this can trip before
+            // the merged segments alone are over the limit, but not for a slice
+            // whose total is within it. The terminal summary carries the
+            // accounting taken after the reads in flight are dropped, so the
+            // coordinator folds the slice's real cost before failing the query;
+            // the message is the `TooManyBytesScanned` string the local path
+            // produces.
             if let Some(err) =
                 bytes_scanned_exceeded(accounting.snapshot().total_s3_bytes(), byte_limit)
             {
+                drop(in_flight);
                 return Ok(vec![summary_frame(
                     &accounting.snapshot(),
                     0,

@@ -383,9 +383,11 @@ pub fn count_unfolded_segments(origins: &[SegmentOrigin]) -> u64 {
 
 /// Batches one concurrency-bounded fan-out over `item_count` items is forced
 /// into under `concurrency` simultaneous permits: `ceil(item_count /
-/// concurrency)`. `concurrency` is clamped to at least 1 (mirrors every fetch
-/// call site's own `self.config.fetch_concurrency.max(1)`), so this never
-/// divides by zero.
+/// concurrency)`. The PromQL log lane passes `promql_fetch_fanout().max(1)`,
+/// the metrics lane each wave's capacity derived from that fan-out
+/// ([`service_batches_over_plan_waves`]), and ravel-sql the smaller of its
+/// partition count and the shared GET permits. `concurrency` is clamped to at
+/// least 1, so this never divides by zero.
 pub fn service_batches(item_count: u64, concurrency: u64) -> u32 {
     let concurrency = concurrency.max(1);
     item_count.div_ceil(concurrency).min(u64::from(u32::MAX)) as u32
