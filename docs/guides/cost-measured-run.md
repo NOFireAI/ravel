@@ -222,16 +222,33 @@ and the bill rows of the bucket for that hour hold 144 `PutObject`, 62,755
 `ListBucket` and 102,948 `GetObject`. The hour's only other request rows were
 8 `ReadLocation`, which Ravel does not send.
 
-### Savings, not ranked
+### Savings, ranked
 
-The ledger points at these. None is ranked: a ranking waits until a run's
-bill residual is explained, and whether the fit above is enough for that is
-not decided:
+Requests that Ravel sends and could do without, in the order of what they cost
+in 30 days. The amounts use the symbols, inputs and prices of the
+[worked example](cost-model.md#worked-example). The last column says what a row
+needs: a row that is not for the example is no part of that tenant's sum. Each
+count is from the code and each amount is modeled. None is a promise of a fix: what an item can save depends on how it is
+built. Two items can count the same request, so do not add them up.
 
-- the config read of every tenant prefix on every cycle;
-- the cache warmup of every tenant prefix at each start;
-- requests repeated inside one fold tick or maintenance pass;
-- the erasure listing on every resolve.
+| Requests | Per day | 30 days | For |
+|---|---|---:|---|
+| A snapshot resolved again by each alert rule | `1,440 x 9 x (S + 1) x p` | $9.72 | 10 rules on one signal; none without rules |
+| The commit prefix of a recent hour, listed again by the sweep | `288 x M x G x S x 37/12 x p` | $1.07 | the example |
+| One LIST per hour and shard in a fold that has work, where one per shard would do | `24 x M x G x S x 27 x p` | $0.78 | the example |
+| Listings of a maintenance pass that could be shared or made less often | `288 x M x 16 x p` | $0.69 | the example, at most |
+| Compaction records read a second time by a full sweep | `4 x M x G x S x 720 x g` | $0.28 | the example with 30 days of data |
+| Requests repeated inside one fold tick or maintenance pass | `288 x ((2 + 2 x M x (3 - G)) x p + M x (3S + 9 + 2 x (3 - G)) x g)` | $0.25 | the example |
+| The listing of pending erasures on every resolve | `Q x p` | $0.15 | the example |
+| The config of a tenant prefix that the server does not serve | `288 x 4 x g` | $0.01 | each such prefix |
+
+Two more do not fit the table:
+
+- **With a retention window,** the repeated look at expired hours is the largest
+  of all for this tenant: up to $40 per 30 days, as the worked example says.
+- **Each start of the server** warms the cache from every tenant prefix.
+  [What a start of the server costs](#what-a-start-of-the-server-costs) has the
+  amount for this run, nearly all of it the warmup.
 
 The server has no counter of maintenance passes yet, and its fold counter
 counts tenants folded and not ticks, so a ledger cannot give the cost per
@@ -271,7 +288,9 @@ replaces those without arithmetic by hand. Five things above are not in
    The other bands are wider: one more GET for each query, or one more request
    for each data object, stays inside them. The other tables are requests by
    task, the unit costs, the background share, and the requests before the
-   first scrape.
+   first scrape. To put the run's figures on this page, commit its
+   `economics.json` as `scripts/bench/cost-runs/<run id>.json`:
+   `scripts/guards/check-cost-figures.py` compares the two.
 4. Price with the region's rates. The script prices a second time when
    `COST_LEDGER_REGION_PROFILE` names a
    [store cost profile](operations/configuration.md); the workflow passes
@@ -288,6 +307,16 @@ replaces those without arithmetic by hand. Five things above are not in
    month that holds files in more than one directory. Join only hours
    in which nothing else used the bucket: the weekly bench does, on its
    schedule.
+
+To measure the merge and the fold of an ingest hour too, dispatch the workflow
+with `mode` set to `sealed-hour`, or set `COST_LEDGER_MODE=sealed-hour` for the
+script. It sends for 10 minutes into one ingest hour, and then waits until that
+hour is merged and folded and one more maintenance pass and fold have ended,
+which takes hours and not minutes. `judged.md` then also has the figures of the
+merges, the fold, one pass and one fold tick. `ledger-sealed.md` prices that
+part, apart from `ledger.md`. The bucket must have the unkeyed tenant hash, and
+the server must maintain no other tenant there. The script's header has the
+predicted length, cost and size of such a run.
 
 To compare two runs, compare the judged figures and the unit costs. Compare
 the background tasks only between runs on a bucket with the same number of
@@ -357,12 +386,15 @@ present twice; the latency figures warn and never fail it.
 
 The cost ledger, the task that each store request is counted under, the run on
 real S3, and the rule that savings are ranked only after a run's bill residual
-is explained: ADR-5559. The fit of the 3 LISTs and 19 GETs that the bill has
+is explained, with the decision that it is: ADR-5559. The fit of the 3 LISTs and 19 GETs that the bill has
 over the counters: issue #5663. The three
 unexplained items in the measured envelope: issue #2686. The config read of
 every tenant prefix on every cycle, and the cache
 warmup of every tenant prefix at a start: issue #5683.
 Requests repeated inside one fold tick or maintenance pass: issue #5684. The
 erasure listing on every resolve: issue #5685. Counters of maintenance passes
-and fold ticks: issue #5686. The admission reconcile loop's requests: issue
-#5890. The metrics fold's plain LIST: issue #5903.
+and fold ticks: issue #5686. The metrics fold's plain LIST: issue #5903.
+The other ranked savings: alert rules, issue #5894; the sweep's repeated
+listings, issue #5893; the fold's listings, issue #5895; the fixed listings of a
+pass, issue #5892; compaction records read twice, issue #5908; expired hours,
+issue #5891.

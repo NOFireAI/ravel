@@ -6,7 +6,8 @@ description: Use when the user gives a paragraph of feature intent and wants the
 # Delivering an epic end to end
 
 One paragraph of intent in, merged epic out. Five stages; exactly one
-human gate (ADR approval, end of stage 1). Every other decision is yours.
+human gate (ADR approval, end of stage 1), and one question before it when
+an earlier ADR says not to build this. Every other decision is yours.
 The ledger in the epic issue is the source of truth for resume: write it
 before acting, not after, so a dropped session loses nothing.
 
@@ -41,16 +42,32 @@ whole budget on the wrong half of the system. Before Stage 1:
    dominates, and the measurement command so anyone can re-run it.
 3. The epic's Decision must name the measured bottleneck it attacks and
    the number it moves. "The audit suggests X is slow" is not a
-   bottleneck; a stage timing is.
+   bottleneck; a stage timing is. Put both in the epic body, each on its
+   own line:
 
-Skip Stage 0 only for an epic with no performance claim at all. If you
-skip it, say so in the epic body and say why.
+   ```
+   Measured bottleneck: <phase, figure, where it was measured>
+   Reduced by: <how this work makes that cost smaller>
+   ```
+
+   `bin/agent-cli dispatch` refuses an epic without them. It checks that
+   the lines are there and that the first has a figure; whether the work
+   attacks that cost is yours to answer before Stage 1.
+
+Skip Stage 0 only for an epic with no performance claim at all. Its body
+then says `Measured bottleneck: none, <reason>`.
 
 ## Stage 1 - Design
 
 1. Research against the actual codebase: Explore subagents over the
    crates the intent touches, plus their normative docs from the
-   CLAUDE.md doc map. Never read vendored dependency sources.
+   CLAUDE.md doc map. Never read vendored dependency sources. Search
+   docs/adrs/ for an earlier decision on the same thing. If one says not
+   to build it, or to fix something else first, tell the user before any
+   design work: quote its reason and offer "fix that first" as a choice,
+   also when you had no question of your own to ask. Wait for the answer.
+   This is the one stop before the approval in step 4, and only such an
+   ADR causes it.
 2. Open the epic issue FIRST:
    `gh issue create --title "Epic: <feature>" --body-file <body>`
    Body: intent paragraph, Stage 0 numbers, empty `## Tasks` checklist,
@@ -71,6 +88,11 @@ skip it, say so in the epic body and say why.
    trip. If any frozen format is touched, follow the format-change skill
    before writing the full ADR.
 4. STOP. Present ADR summary, rejected alternatives, and issue number.
+   Put first a list of every goal the user stated, in their words, each
+   marked kept, changed or dropped. A changed or dropped goal gets one
+   full sentence on what they get instead, or that they get nothing. Write
+   the list in plain sentences even when a terse style is on: a dropped
+   goal in a fragment gets approved unread.
    Nothing is committed yet: there is no stub to land, because the issue
    number already reserves the ADR number. This is the only mandatory
    human gate; on approval, commit the ADR
@@ -171,7 +193,7 @@ the first ledger entry.
    Both records matter, which is why the command runs both. The intent
    script writes COMMENTS, which close out the dangling-intent check;
    `epic-orchestrator.sh record` writes the `- #<ticket> task=<uuid>
-   dispatched tier=<t> floor=<n>` line into the issue BODY and reads it back to prove it
+   dispatched tier=<t> floor=<n> mem_floor=<m>` line into the issue BODY and reads it back to prove it
    arrived (exit 70 if not: `gh` exits 0 on an edit another session
    overwrote), and indexes it locally. `bin/agent-cli epic <epic>` reads
    the body and nothing else, so a task recorded only in comments is
@@ -201,7 +223,8 @@ Failure playbook (in order of check):
 
 | Signal | Action |
 |---|---|
-| `bin/agent-cli task` reports class `below-floor` (`EXECUTOR BELOW FLOOR:` report) | The host had less free disk than the spec's `disk_floor_gb`. Re-dispatch once with `--label host=<a named amd64 executor with room>`. A second `below-floor` stops the wave: ledger `blocked`, report to user. |
+| `bin/agent-cli task` reports class `below-floor` (`EXECUTOR BELOW FLOOR:` report) | The disk filled between the host's report and the first build. Re-dispatch once as-is. A second `below-floor` stops the wave: ledger `blocked`, report to user. |
+| still queued after 30 minutes | No host reports the floors free. Read `status_reason` from `fleet_status`. Wait when a large host is busy; when none is online, or a floor is higher than the gate needs, cancel and re-dispatch with a lower floor, or report to user. Do not lower the floor below what the gate needs. |
 | done, but `git ls-remote origin refs/heads/task/<id>/result` empty | Work lost. Re-dispatch same spec once. |
 | rate limit / auth / transient executor error | Retry once as-is. Second failure: re-dispatch with `label_selector` naming a different executor. |
 | runtime ceiling (~4h kill) | Fleet recovers committed work. Fetch the recovered ref, re-dispatch as a CONTINUATION from that ref (`ref:` param, spec says what remains). Never restart from scratch. |

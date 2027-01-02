@@ -31,7 +31,7 @@ use ravel_ingest::{
     IngestByteShed, IngestPoint, Submitted, WriteError, WriteMode, plausible_ingest_clock,
 };
 use ravel_ipcrypt::tally::IpcryptTally;
-use ravel_otap::normalize::{normalize_prepared_points_tally, prepare_batch};
+use ravel_otap::normalize::{holds_delta_metric, normalize_prepared_points_tally, prepare_batch};
 use ravel_otap::proto::experimental::arrow::v1::arrow_metrics_service_server::ArrowMetricsService;
 use ravel_otap::proto::experimental::arrow::v1::{BatchArrowRecords, BatchStatus, StatusCode};
 use ravel_otap::stream::{DecodeError, DecodedBatch, StreamConfig, StreamError, StreamState};
@@ -352,10 +352,11 @@ fn write_reply(
             // refused delta point (ADR-5698 decision 3) is the client's
             // INVALID_ARGUMENT, anything else is an internal fault. An OTAP
             // batch carries scalar points only, so it meets the mismatch when
-            // the shard buffer already holds a histogram for the series from
-            // another write. The buffer-budget shed (ADR-0069), including the
-            // label-projection charge (ADR-2708 D2), is specifically
-            // RESOURCE_EXHAUSTED, matching the byte-rate rejection.
+            // the shard buffer already holds the series under another kind: a
+            // histogram from another write, or the other temporality. The
+            // buffer-budget shed (ADR-0069), including the label-projection
+            // charge (ADR-2708 D2), is specifically RESOURCE_EXHAUSTED,
+            // matching the byte-rate rejection.
             let code = match err {
                 ravel_ingest::WriteError::BufferBudgetExceeded
                 | ravel_ingest::WriteError::DeferralCapReached
@@ -492,24 +493,20 @@ async fn submit_batch<'a>(
         .ipcrypt
         .rules_for(tenant)
         .map_err(|_| IngestRequestError::IpcryptRules)?;
-    let prepared = prepare_batch(decoded.borrow(), &ingest.limits, &rules);
+    let holds_delta = holds_delta_metric(decoded.borrow());
+    let limits = ingest.request_limits(tenant, holds_delta).await?;
+    let prepared = prepare_batch(decoded.borrow(), &limits, &rules);
     let label_charge = crate::ingest::charge_projected_labels(
         &ingest.budget,
         prepared.projected_label_bytes().get(),
-        ingest.limits.max_resolved_label_bytes_per_request,
+        limits.max_resolved_label_bytes_per_request,
     )
     .map_err(|IngestByteShed| IngestRequestError::Write(WriteError::BufferBudgetExceeded))?;
-    let mut cap = ExemplarCap::new(ingest.limits.exemplar_cap_window_ns);
+    let mut cap = ExemplarCap::new(limits.exemplar_cap_window_ns);
     // The exemplars' IPCrypt tally is dropped with the exemplars: the counter
     // counts stored values only.
-    let (result, _discarded_exemplar_tally, metadata) = normalize_prepared_points_tally(
-        tenant,
-        prepared,
-        &ingest.limits,
-        &rules,
-        ingest_ts_ns,
-        &mut cap,
-    );
+    let (result, _discarded_exemplar_tally, metadata) =
+        normalize_prepared_points_tally(tenant, prepared, &limits, &rules, ingest_ts_ns, &mut cap);
     let normalized = result.output;
     drop(decoded);
     // Layer 3's rejections, counted exactly as the OTLP path counts them

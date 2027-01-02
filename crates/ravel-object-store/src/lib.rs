@@ -9,6 +9,7 @@ pub mod attempt_latency;
 pub mod azure;
 pub mod billed;
 pub mod conformance;
+pub mod create_probe;
 #[cfg(test)]
 mod event_capture;
 pub mod external;

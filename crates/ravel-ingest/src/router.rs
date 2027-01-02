@@ -12,7 +12,7 @@ use ravel_otlp::NormalizedPoint;
 use ravel_types::{CommitToken, Signal, TenantHash, TenantId, shard_for};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::budget::{BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit};
+use crate::budget::{BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit, ShardCharges};
 use crate::clock::Clock;
 use crate::compat::{CompatSlot, IngestCompatPolicy, PublishLifetimeAboveCompat};
 use crate::config::IngestConfig;
@@ -410,6 +410,13 @@ impl LiveSender<ShardMsg> for ShardHandle {
     }
 }
 
+/// The byte budget's charge for `points` and `exemplars` together.
+fn est_request_bytes(points: &[IngestPoint], exemplars: &[IngestExemplar]) -> u64 {
+    let points = points.iter().map(IngestPoint::est_charge_bytes);
+    let exemplars = exemplars.iter().map(|e| e.est_bytes() as u64);
+    points.chain(exemplars).fold(0u64, u64::saturating_add)
+}
+
 /// Routes writes to generation-versioned shard-actor sets (ADR-0052).
 ///
 /// The generation-0 set of `config.shard_count` shard actors is spawned once at
@@ -733,9 +740,11 @@ impl IngestRouter {
 
     /// The admission check of a write that holds a delta-temporality point
     /// (ADR-5698 decision 3), after [`Self::admit_compat`]: refused unless the
-    /// `rseg` version in force stores the delta kinds.
+    /// `rseg` version in force stores the delta kinds. A view that never read
+    /// `sys/compat` is a [`WriteError::CompatRefused`], not a
+    /// [`WriteError::DeltaRefused`]: it does not know the active version.
     fn admit_delta(&self, tenant: ravel_types::TenantHash) -> Result<(), WriteError> {
-        let refused = match self.switch.compat_write_version(tenant, FormatFamily::Rseg) {
+        let refused = match self.switch.compat_delta_version(tenant) {
             None => DeltaRefusal::NoActivationPolicy {
                 writes: ravel_segment::SegmentVersion::CURRENT.number(),
             },
@@ -747,6 +756,34 @@ impl IngestRouter {
             }
         };
         Err(WriteError::DeltaRefused(refused))
+    }
+
+    /// What a write of delta-temporality points for `tenant` gets now, for a
+    /// caller that has to know before it normalizes a request (ADR-5698
+    /// decision 3). It asks the policy view the write itself asks, after the
+    /// same re-read of a stale provisioning view.
+    ///
+    /// `Ok` admits them. [`WriteError::DeltaRefused`] is a definite no: the
+    /// caller may drop the delta points and write the rest. Any other error
+    /// says the state is not known; it is retryable, it is counted here as the
+    /// write would count it, and the caller must not write or drop any of the
+    /// points.
+    ///
+    /// The answer holds for now only, so the write checks again. Of a policy
+    /// that has admitted delta once, the later check fails only retryably: a
+    /// view never lowers an active version it has seen.
+    pub async fn check_delta(&self, tenant: &TenantId) -> Result<(), WriteError> {
+        let tenant = tenant.hash();
+        if self.switch.has_compat_policy() {
+            // Not `active_set`: the write that follows counts a grace routing.
+            if let WriteRoute::Refused = self.switch.route_write(tenant, self.clock.now_ns()).await
+            {
+                self.metrics.record_stale_provisioning_flush();
+                return Err(WriteError::StaleProvisioningView);
+            }
+            self.admit_compat(tenant)?;
+        }
+        self.admit_delta(tenant)
     }
 
     pub fn metrics(&self) -> &IngestMetrics {
@@ -773,6 +810,23 @@ impl IngestRouter {
             pending_ack_shed: self.pending_ack_budget.shed_total(),
             ..self.metrics.snapshot()
         }
+    }
+
+    /// Nanoseconds since the arrival of the oldest row this router's shards
+    /// hold in an open buffer or an unreaped flush, by the router's clock at
+    /// this call; 0 when there is none, or when the clock went back (ADR-5567
+    /// task 7a). It can read too old until the shard's next flush tick. A row
+    /// still in a shard's mailbox is not in it.
+    pub fn unwritten_oldest_age_ns(&self) -> u64 {
+        self.metrics
+            .unwritten_arrivals()
+            .oldest_age_ns(self.clock.as_ref())
+    }
+
+    /// The flush permits each shard of this router has: the size of the
+    /// semaphore its flushes wait on.
+    pub fn flush_permits(&self) -> u32 {
+        self.config.max_inflight_flushes
     }
 
     /// Resolve the tenant's active shard-actor set for a write at `now_ns`
@@ -972,6 +1026,19 @@ impl IngestRouter {
         &self.pending_ack_budget
     }
 
+    /// Fills `shard`'s mailbox with a shutdown at its head, so a write that is
+    /// sending to the shard waits for room and then meets a closed mailbox.
+    #[cfg(test)]
+    pub(crate) fn queue_shutdown(&self, shard: usize) {
+        let (tx, _) = self.switch.all_sets()[0][shard].send_target();
+        let (done, _) = oneshot::channel();
+        let mut msg = ShardMsg::Shutdown { done };
+        while tx.try_send(msg).is_ok() {
+            let (done, _) = oneshot::channel();
+            msg = ShardMsg::FlushNow { done };
+        }
+    }
+
     async fn submit_points(
         &self,
         tenant: TenantId,
@@ -1010,30 +1077,18 @@ impl IngestRouter {
         // buffered bytes here -- after decode/normalize/admission (the caller
         // hands us the admitted points), before any shard buffer is touched --
         // and shed at the ceiling before routing so a shed request touches no
-        // shard and mints no commit token. The charge is refunded when the
-        // flush(es) holding these bytes complete or fail: the guard is cloned
-        // into every shard message below, each shard buffer holds its clone
-        // until it flushes, and `IngestByteCharge::drop` refunds the exact
-        // amount once the last clone is dropped. On any early return from here
-        // on (a stale provisioning view, a dead shard) the clones not yet
-        // handed to a live shard drop with this frame, so nothing leaks.
+        // shard and mints no commit token. `ShardCharges` gives every shard
+        // message below its guard by the router's refund rule, and each shard
+        // buffer holds its guard until its flush ends. On any early return from
+        // here on (a stale provisioning view, a dead shard) what was not handed
+        // to a live shard drops with this frame, so nothing leaks.
         #[cfg(feature = "stage-timing")]
         let admit_start = std::time::Instant::now();
-        let estimate: u64 = points
-            .iter()
-            .map(IngestPoint::est_charge_bytes)
-            .fold(0u64, u64::saturating_add)
-            .saturating_add(
-                exemplars
-                    .iter()
-                    .map(|e| e.est_bytes() as u64)
-                    .fold(0u64, u64::saturating_add),
-            );
-        let charge = Arc::new(
-            self.budget
-                .try_charge(estimate)
-                .map_err(|_| WriteError::BufferBudgetExceeded)?,
-        );
+        let estimate = est_request_bytes(&points, &exemplars);
+        let charge = self
+            .budget
+            .try_charge(estimate)
+            .map_err(|_| WriteError::BufferBudgetExceeded)?;
         #[cfg(feature = "stage-timing")]
         self.stage_timings
             .record(MetricStage::Admit, admit_start.elapsed());
@@ -1110,6 +1165,17 @@ impl IngestRouter {
                 .note_refusal(self.signal, capped);
             return Err(WriteError::DeferralCapReached);
         }
+        let mut charges = ShardCharges::new(self.config.budget_refund, charge, || {
+            shard_ids
+                .iter()
+                .map(|shard| {
+                    est_request_bytes(
+                        by_shard.get(shard).map_or(&[], Vec::as_slice),
+                        exemplars_by_shard.get(shard).map_or(&[], Vec::as_slice),
+                    )
+                })
+                .collect()
+        });
 
         // Parallel to `ack_rxs`: the (shard, incarnation) each receiver belongs
         // to, so a closed ack channel is attributed to the right shard and to
@@ -1151,7 +1217,7 @@ impl IngestRouter {
                 points,
                 exemplars: exemplars_by_shard.remove(&shard).unwrap_or_default(),
                 ack,
-                charge: Some(Arc::clone(&charge)),
+                charge: charges.take_next(),
                 arrival,
             };
             if shard_tx.send(msg).await.is_err() {

@@ -293,9 +293,9 @@ A bare vector selector has these properties:
 ### Delta series
 
 A delta-temporality sample is the change over its own interval, where a
-cumulative sample is a running total. No ingest path writes delta series yet:
-[ingest rejects them](ingest.md#delta-temporality-metrics). PromQL already
-evaluates a stored one:
+cumulative sample is a running total. OTLP and OTAP ingest store delta samples
+[once `rseg` 8 is active](ingest.md#delta-temporality-metrics). PromQL evaluates
+them by rules of their own:
 
 - `increase(m[5m])` is the sum of the points in the window, and `rate(m[5m])`
   is that sum divided by 300. Neither extrapolates, and one point is enough.
@@ -930,8 +930,9 @@ The `samples` table columns are `ts` (`Timestamp(ns)`), `value` (`Float64`),
 `Map(Utf8, Utf8)`), and `temporality` (`Utf8`). None of them is null.
 
 `temporality` says how to read `value`: in a `cumulative` row it is a running
-total or a gauge, in a `delta` row it is the change over one interval. No server
-accepts delta points yet, so every row holds `cumulative` today.
+total or a gauge, in a `delta` row it is the change over one interval. Every row
+holds `cumulative` until a server
+[accepts delta metrics](ingest.md#delta-temporality-metrics).
 
 A series whose sender switched has rows of both. If it has a cumulative and a
 delta sample at one timestamp, those are two rows. A retry of a request adds no

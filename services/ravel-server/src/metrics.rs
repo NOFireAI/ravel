@@ -11,13 +11,13 @@
 //! # Label allowlist
 //!
 //! [`Label`] is the only way to attach a label to a rendered sample, and it
-//! renders exactly thirty-one label keys (a build with the `agents` feature adds
+//! renders exactly thirty-two label keys (a build with the `agents` feature adds
 //! `list` and `cap`):
 //! `tenant_hash`, `signal`, `mode`, `op`, `error_kind`, `workload_class`,
 //! `level`, `reason`, `shard`, `cache`, `tier`, `intent`, `kind`, `outcome`,
 //! `allocator`, `stat`, `component`, `class`, `carrier`, `gate`, `site`,
 //! `worker`, `family`, `variant`, `phase`, `source`, `cause`, `stage`,
-//! `ack_mode`, `task`, and `sent` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
+//! `ack_mode`, `task`, `sent`, and `put` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
 //! admission-rejection family and reused by ADR-0059 section 2 for the scrub
 //! seal-divergence family, `shard` added by ADR-1692 decision 2 as the ninth
 //! key for the per-shard ingest-skew family, `cache` to split the read-cache
@@ -47,9 +47,10 @@
 //! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
 //! decision 2 for the acknowledgement counter, and `task` added by ADR-5559
 //! decision 1 for the per-operation store counters, and `sent` added by issue
-//! #5567 for the store request histogram). The keys come from
-//! sixty-eight `Label` variants, seventy-one in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and seventy-two in a `flight-sql` build,
+//! #5567 for the store request histogram, and `put` added by issue #5998 for
+//! the flush request counter). The keys come from
+//! sixty-nine `Label` variants, seventy-two in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and seventy-three in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -110,10 +111,11 @@ use axum::routing::get;
 use ravel_cache::CacheMetricsSnapshot;
 use ravel_catalog::Catalog;
 use ravel_ingest::{
-    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, HandBackReason,
-    IngestMetricsSnapshot, IngestRouter, LatencyHistogramSnapshot, LogIngestMetricsSnapshot,
-    LogIngestRouter, LogLatencySnapshot, ProvisioningReadCause, SpanIngestMetricsSnapshot,
-    SpanIngestRouter, StrictAckPhase, TenantPutAttribution, TenantUsage,
+    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, FlushPut,
+    FlushStoreRequestsSnapshot, HandBackReason, IngestMetricsSnapshot, IngestRouter,
+    LatencyHistogramSnapshot, LogIngestMetricsSnapshot, LogIngestRouter, LogLatencySnapshot,
+    ProvisioningReadCause, SpanIngestMetricsSnapshot, SpanIngestRouter, StrictAckPhase,
+    TenantPutAttribution, TenantUsage,
 };
 use ravel_maintain::ScrubLevel;
 use ravel_maintain::UnreadableReason;
@@ -595,6 +597,11 @@ pub enum Label {
     /// owned by `ravel_ingest`, which also owns the spelling. Shares the
     /// `cause` key with `ProvisioningReadCause`.
     AckedLossCause(ravel_ingest::AckedLossCause),
+    /// Which of a flush's two store calls sent a request
+    /// (`ravel_ingest::FlushPut`, ADR-5567 task 1b): `data` or `commit`. A
+    /// closed enum owned by `ravel_ingest`, which also owns the spelling. The
+    /// only variant with the `put` key.
+    FlushPut(FlushPut),
     /// The rule that refused a merge of small columnar pieces in a log shard
     /// buffer (`ravel_ingest::PieceMergeRefusal`). A closed enum owned by
     /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
@@ -926,6 +933,7 @@ impl Label {
             Label::LogsDirectFallbackReason(_) => "reason",
             Label::LinesRefusedReason(_) => "reason",
             Label::AckedLossCause(_) => "cause",
+            Label::FlushPut(_) => "put",
             Label::PieceMergeRefusal(_) => "reason",
             Label::CountIndexOutcome(_) => "reason",
             Label::AckMode(_) => "ack_mode",
@@ -1017,6 +1025,7 @@ impl Label {
             Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
             Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
             Label::AckedLossCause(cause) => cause.as_str().to_string(),
+            Label::FlushPut(put) => put.as_str().to_string(),
             Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
             Label::CountIndexOutcome(outcome) => outcome.name().to_string(),
             Label::AckMode(mode) => mode.as_str().to_string(),
@@ -1654,6 +1663,9 @@ pub struct IngestPipelineSnapshot {
     /// the adaptive one included, which stays zero for logs and spans.
     pub data_puts: DataPutsSnapshot,
     pub put_retries: u64,
+    /// HTTP requests sent by the flushes' data and commit calls (ADR-5567 task
+    /// 1b). Carried for every signal.
+    pub flush_store_requests: FlushStoreRequestsSnapshot,
     pub abandoned_retry_exhausted: u64,
     /// Flushes abandoned by their flush-open deadline while queued for a
     /// `max_inflight_flushes` permit, before any store call (issue #1739).
@@ -1776,6 +1788,12 @@ pub struct IngestPipelineSnapshot {
     /// spawns past the cap, which is what `flush_trigger_deferred_total`
     /// staying flat under a rising depth distinguishes.
     pub flushes_queued_total: u64,
+    /// The flush permits each shard of this pipeline's router has
+    /// (`flush_permits()`), and the age of the router's oldest unwritten row
+    /// when it was asked (`unwritten_oldest_age_ns()`) (ADR-5567 task 7a).
+    /// Both are the router's to answer, not its metrics snapshot's.
+    pub flush_permits: u32,
+    pub unwritten_oldest_age_ns: u64,
     /// Size and age flush triggers refused because their shard was already at
     /// `--max-queued-flushes`, summed across shards (issue #1740). Cumulative,
     /// and carried for every signal for the same reason
@@ -1920,6 +1938,7 @@ impl IngestPipelineSnapshot {
             flushes_manual: snapshot.flushes_manual,
             data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
+            flush_store_requests: snapshot.flush_store_requests,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
             abandoned_hour_bound: snapshot.abandoned_hour_bound,
@@ -1962,6 +1981,8 @@ impl IngestPipelineSnapshot {
             in_flight_flushes_total: snapshot.in_flight_flushes_total,
             flush_permit_wait_ns_total: snapshot.flush_permit_wait_ns_total,
             flushes_queued_total: snapshot.flushes_queued_total,
+            flush_permits: 0,
+            unwritten_oldest_age_ns: 0,
             flush_trigger_deferred_total: snapshot.flush_trigger_deferred_total,
             deferral_cap_refused_total: snapshot.deferral_cap_refused,
             flush_all_residue_tenants: snapshot.flush_all_residue_tenants,
@@ -1989,6 +2010,7 @@ impl IngestPipelineSnapshot {
             flushes_manual: snapshot.flushes_manual,
             data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
+            flush_store_requests: snapshot.flush_store_requests,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
             abandoned_hour_bound: snapshot.abandoned_hour_bound,
@@ -2030,6 +2052,8 @@ impl IngestPipelineSnapshot {
             in_flight_flushes_total: snapshot.in_flight_flushes_total,
             flush_permit_wait_ns_total: snapshot.flush_permit_wait_ns_total,
             flushes_queued_total: snapshot.flushes_queued_total,
+            flush_permits: 0,
+            unwritten_oldest_age_ns: 0,
             flush_trigger_deferred_total: snapshot.flush_trigger_deferred_total,
             deferral_cap_refused_total: snapshot.deferral_cap_refused,
             flush_all_residue_tenants: snapshot.flush_all_residue_tenants,
@@ -2057,6 +2081,7 @@ impl IngestPipelineSnapshot {
             flushes_manual: snapshot.flushes_manual,
             data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
+            flush_store_requests: snapshot.flush_store_requests,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
             abandoned_hour_bound: snapshot.abandoned_hour_bound,
@@ -2089,6 +2114,8 @@ impl IngestPipelineSnapshot {
             in_flight_flushes_total: snapshot.in_flight_flushes_total,
             flush_permit_wait_ns_total: snapshot.flush_permit_wait_ns_total,
             flushes_queued_total: snapshot.flushes_queued_total,
+            flush_permits: 0,
+            unwritten_oldest_age_ns: 0,
             flush_trigger_deferred_total: snapshot.flush_trigger_deferred_total,
             deferral_cap_refused_total: snapshot.deferral_cap_refused,
             flush_all_residue_tenants: snapshot.flush_all_residue_tenants,
@@ -2111,7 +2138,8 @@ impl IngestPipelineSnapshot {
 /// `ravel_ingest_acknowledged_rows_lost_total`, one sample per pipeline and
 /// [`ravel_ingest::AckedLossCause`], zeros included, and
 /// `ravel_ingest_acknowledged_rows_unwritten`, one per pipeline (ADR-5479
-/// decision 5 and its lost-row correction).
+/// decision 5 and its lost-row correction), and
+/// `ravel_ingest_unwritten_oldest_seconds`, one per pipeline (ADR-5567).
 fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
     const LOST: &str = "ravel_ingest_acknowledged_rows_lost_total";
     write_header(
@@ -2157,6 +2185,28 @@ fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestP
             UNWRITTEN,
             &[Label::Mode(mode), Label::Signal(pipeline.signal)],
             pipeline.acked_rows.unwritten,
+        );
+    }
+
+    const OLDEST: &str = "ravel_ingest_unwritten_oldest_seconds";
+    write_header(
+        out,
+        OLDEST,
+        "Seconds since the oldest row a shard holds arrived there, in an open buffer or in a \
+         flush that has not ended, of a buffered or a strict write, by signal (ADR-5567). A \
+         gauge, computed at the scrape; 0 when there is no such row or the clock went back. Unless \
+         the clock stepped back it can only be too old: a row written since the shard's last \
+         flush tick can still be the one it names. A row still in a shard's channel is not in it \
+         (ravel_ingest_shard_queue_depth). It keeps the buffered-mode rows of a shard actor \
+         that a flush panic ended, as ravel_ingest_acknowledged_rows_unwritten does.",
+        "gauge",
+    );
+    for pipeline in pipelines {
+        write_sample_f64(
+            out,
+            OLDEST,
+            &[Label::Mode(mode), Label::Signal(pipeline.signal)],
+            pipeline.unwritten_oldest_age_ns as f64 / 1_000_000_000.0,
         );
     }
 }
@@ -2383,6 +2433,36 @@ fn render_data_put_families(out: &mut String, mode: Mode, pipelines: &[IngestPip
     }
 }
 
+/// `ravel_ingest_flush_store_requests_total` (ADR-5567 task 1b), one sample per
+/// pipeline and [`FlushPut`], zeros included.
+fn render_flush_store_requests(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
+    const NAME: &str = "ravel_ingest_flush_store_requests_total";
+    write_header(
+        out,
+        NAME,
+        "HTTP requests sent inside the flushes' store calls, by signal and by put: data is the \
+         PUT of the data object, commit the publish of the commit record, with the read of the \
+         stored record when its PUT finds the key taken. Requests, not calls: the store client's \
+         own retries are in it. A call is added when it ends, a call cut off at the flush \
+         deadline included.",
+        "counter",
+    );
+    for pipeline in pipelines {
+        for put in FlushPut::ALL {
+            write_sample(
+                out,
+                NAME,
+                &[
+                    Label::Mode(mode),
+                    Label::Signal(pipeline.signal),
+                    Label::FlushPut(put),
+                ],
+                pipeline.flush_store_requests.of(put),
+            );
+        }
+    }
+}
+
 fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
     fn labels(mode: Mode, signal: Signal) -> [Label; 2] {
         [Label::Mode(mode), Label::Signal(signal)]
@@ -2508,6 +2588,8 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             pipeline.put_retries,
         );
     }
+
+    render_flush_store_requests(out, mode, pipelines);
 
     write_header(
         out,
@@ -3191,6 +3273,23 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
 
     write_header(
         out,
+        "ravel_ingest_flush_permits",
+        "Flushes each shard of this signal's router can run at the same time, by signal \
+         (ADR-5567): the configured --max-inflight-flushes. A gauge. Flushes open on a shard \
+         past this number wait for one to end.",
+        "gauge",
+    );
+    for pipeline in pipelines {
+        write_sample(
+            out,
+            "ravel_ingest_flush_permits",
+            &labels(mode, pipeline.signal),
+            u64::from(pipeline.flush_permits),
+        );
+    }
+
+    write_header(
+        out,
         "ravel_ingest_flush_trigger_deferred_total",
         "Size and age flush triggers refused because their shard was already holding \
          --max-queued-flushes spawned flush tasks (issue #1740) or their tenant already held \
@@ -3548,9 +3647,10 @@ fn shard_stats(pipeline: &IngestPipelineSnapshot) -> Vec<(u32, ravel_ingest::Sha
         .collect()
 }
 
-/// The per-shard ingest-skew family (ADR-1692): six samples per rendered
-/// shard index, labelled `mode`, `signal`, `shard`, fed from each router's
-/// `shard_skew_by_shard` and configured default shard count. No tenant and no operation
+/// The per-shard ingest-skew family (ADR-1692) and the open flushes
+/// (ADR-5567): seven samples per rendered shard index, labelled `mode`,
+/// `signal`, `shard`, fed from each router's `shard_skew_by_shard` and
+/// configured default shard count. No tenant and no operation
 /// label ever joins `shard` on these samples (decision 1). An index at or
 /// above `MAX_SHARD_COUNT` is refused by `Label::shard` rather than rendered;
 /// `shard_stats` never produces one in practice, since the accumulator itself
@@ -3629,6 +3729,29 @@ fn render_ingest_shard_family(out: &mut String, mode: Mode, pipelines: &[IngestP
                 "ravel_ingest_shard_queue_depth",
                 &labels(mode, *signal, label),
                 s.queue_depth,
+            );
+        }
+    }
+
+    write_header(
+        out,
+        "ravel_ingest_shard_open_flushes",
+        "Flush tasks this shard has spawned and not yet reaped, waiting for a permit or \
+         running, at scrape time, by signal and shard (ADR-5567). A gauge; \
+         ravel_ingest_queued_flushes is its sum. Each shard generation's actor at this index \
+         sets it, so with two of them it is the count of the one that set it last.",
+        "gauge",
+    );
+    for (signal, stats) in &per_pipeline {
+        for (shard, s) in stats {
+            let Some(label) = Label::shard(*shard) else {
+                continue;
+            };
+            write_sample(
+                out,
+                "ravel_ingest_shard_open_flushes",
+                &labels(mode, *signal, label),
+                s.flushes_queued,
             );
         }
     }
@@ -4969,21 +5092,19 @@ fn render_pending_strict_ack_family(
 
 /// The process-wide ingest buffer byte budget family (ADR-0069 decision 1,
 /// amended): the current gauge of estimated buffered bytes plus in-flight
-/// OTLP HTTP gzip and Remote Write snappy decode state, the configured
-/// ceiling, and the cumulative shed counter. Mode-only labeled like `render_ingest_concurrency_family`
-/// above: the budget is a single gauge shared across metrics/logs/traces
-/// with no per-signal breakdown.
+/// OTLP HTTP gzip and Remote Write snappy decode state, its peak of the last
+/// 60 s, the configured ceiling, and the cumulative shed counter. Mode-only
+/// labeled like `render_ingest_concurrency_family` above: the budget is a
+/// single gauge shared across metrics/logs/traces with no per-signal breakdown.
 ///
 /// `ravel_ingest_buffer_bytes_limit` is `0` when the ceiling is unlimited
 /// (`--max-ingest-buffer-bytes 0`), matching the flag's own "0 = unlimited"
 /// convention; a scraper reads a `0` limit as "no ceiling", not "reject
 /// everything".
-fn render_ingest_buffer_budget_family(
+pub(crate) fn render_ingest_buffer_budget_family(
     out: &mut String,
     mode: Mode,
-    in_flight_bytes: u64,
-    ceiling: u64,
-    shed_total: u64,
+    budget: IngestBufferBudgetSnapshot,
 ) {
     write_header(
         out,
@@ -4995,7 +5116,19 @@ fn render_ingest_buffer_budget_family(
         out,
         "ravel_ingest_buffer_bytes",
         &[Label::Mode(mode)],
-        in_flight_bytes,
+        budget.in_flight_bytes,
+    );
+    write_header(
+        out,
+        "ravel_ingest_buffer_bytes_peak_1m",
+        "Highest value of ravel_ingest_buffer_bytes in the last 60 s, also of a charge that came and went between two scrapes (ADR-5567). In the first 60 s of the process it is the highest since start.",
+        "gauge",
+    );
+    write_sample(
+        out,
+        "ravel_ingest_buffer_bytes_peak_1m",
+        &[Label::Mode(mode)],
+        budget.peak_1m_bytes,
     );
     write_header(
         out,
@@ -5007,7 +5140,7 @@ fn render_ingest_buffer_budget_family(
         out,
         "ravel_ingest_buffer_bytes_limit",
         &[Label::Mode(mode)],
-        ceiling,
+        budget.ceiling,
     );
     write_header(
         out,
@@ -5019,7 +5152,7 @@ fn render_ingest_buffer_budget_family(
         out,
         "ravel_ingest_buffer_shed_total",
         &[Label::Mode(mode)],
-        shed_total,
+        budget.shed_total,
     );
 }
 
@@ -10223,8 +10356,8 @@ pub struct ReconcileCycleSnapshot {
     /// Last cycle's duration in nanoseconds, measured on the controller's
     /// injected clock. Rendered in seconds.
     pub cycle_duration_ns: i64,
-    /// Distinct non-stale sibling processes the last cycle saw, which is the
-    /// live fleet size this process reconciled against.
+    /// Distinct non-stale sibling processes the last cycle saw on the tenants
+    /// it reconciled.
     pub siblings_observed: u64,
     /// Listed keys the last cycle did not GET because the LIST already showed
     /// them past the staleness window.
@@ -10575,7 +10708,7 @@ fn render_admission_family(out: &mut String, mode: Mode, snapshot: &AdmissionCou
 
     // The cycle itself, beside the failure counter above. `mode` alone, no
     // {tenant_hash, signal}: one cycle reconciles every tenant this process
-    // tracks, so there is no per-tenant figure to label. The failure counter
+    // tracks and that is not idle on it, so there is no per-tenant figure to label. The failure counter
     // keeps its tenant dimension because a read failure is per (tenant,
     // signal); nothing here is.
     //
@@ -10606,9 +10739,9 @@ fn render_admission_family(out: &mut String, mode: Mode, snapshot: &AdmissionCou
     write_header(
         out,
         "ravel_admission_reconciliation_siblings_observed",
-        "Distinct non-stale sibling processes the last completed reconciliation cycle saw, the \
-         live fleet size this process reconciled its share of each tenant's cap against. It \
-         falling to 0 while replicas are up means this process is reading no sibling as live.",
+        "Distinct non-stale sibling processes the last completed reconciliation cycle saw on the \
+         tenants that this process reconciled. 0 is normal when every tenant is idle or when each \
+         tenant's traffic stays on one process.",
         "gauge",
     );
     write_sample(
@@ -12202,13 +12335,7 @@ pub fn render(
     render_query_family(&mut out, mode, query_accounting);
     render_attribution_family(&mut out, mode, attribution);
     render_ingest_concurrency_family(&mut out, mode, ingest_concurrency_shed_total);
-    render_ingest_buffer_budget_family(
-        &mut out,
-        mode,
-        ingest_buffer_budget.in_flight_bytes,
-        ingest_buffer_budget.ceiling,
-        ingest_buffer_budget.shed_total,
-    );
+    render_ingest_buffer_budget_family(&mut out, mode, ingest_buffer_budget);
     render_pending_strict_ack_family(&mut out, mode, pending_strict_acks);
     if let Some(snapshot) = distrib {
         render_distrib_family(&mut out, mode, snapshot);
@@ -12235,14 +12362,30 @@ pub fn render(
     out
 }
 
-/// The three process-wide ingest byte budget readings the `/metrics` handler
+/// The four process-wide ingest byte budget readings the `/metrics` handler
 /// snapshots from [`ravel_ingest::IngestByteBudget`] at scrape time (ADR-0069).
 /// `ceiling` is `0` for unlimited, matching the flag's convention.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IngestBufferBudgetSnapshot {
     pub in_flight_bytes: u64,
+    /// The highest `in_flight_bytes` of the last 60 s.
+    pub peak_1m_bytes: u64,
     pub ceiling: u64,
     pub shed_total: u64,
+}
+
+impl IngestBufferBudgetSnapshot {
+    pub(crate) fn read(
+        budget: &ravel_ingest::IngestByteBudget,
+        peaks: &crate::ingest_buffer_watch::BufferPeaks,
+    ) -> Self {
+        IngestBufferBudgetSnapshot {
+            in_flight_bytes: budget.in_flight_bytes(),
+            peak_1m_bytes: peaks.peak_bytes(budget),
+            ceiling: budget.ceiling().unwrap_or(0),
+            shed_total: budget.shed_total(),
+        }
+    }
 }
 
 /// The process-wide pending strict-ack budget readings (ADR-2793 decision 4),
@@ -12387,6 +12530,9 @@ pub struct MetricsState {
     /// at scrape time for the `ravel_ingest_buffer_bytes` gauge, its limit, and
     /// the `ravel_ingest_buffer_shed_total` counter.
     pub ingest_buffer_budget: Arc<ravel_ingest::IngestByteBudget>,
+    /// The budget's marks of the last 60 ticks, for
+    /// `ravel_ingest_buffer_bytes_peak_1m`.
+    pub ingest_buffer_peaks: Arc<crate::ingest_buffer_watch::BufferPeaks>,
     /// The ADR-0071 distributed read fan-out counters. `Some` only
     /// when the process serves queries with `--distributed-query` on; `None`
     /// otherwise leaves the whole `ravel_distrib_*` family off the exposition.
@@ -12511,18 +12657,24 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
         let mut pipeline = IngestPipelineSnapshot::from_metrics(router.metrics().snapshot());
         pipeline.shard_skew = router.metrics().shard_skew_by_shard();
         pipeline.active_shard_count = router.shard_count();
+        pipeline.flush_permits = router.flush_permits();
+        pipeline.unwritten_oldest_age_ns = router.unwritten_oldest_age_ns();
         pipelines.push(pipeline);
     }
     if let Some(router) = &state.log_ingest_router {
         let mut pipeline = IngestPipelineSnapshot::from_log_metrics(router.metrics().snapshot());
         pipeline.shard_skew = router.metrics().shard_skew_by_shard();
         pipeline.active_shard_count = router.shard_count();
+        pipeline.flush_permits = router.flush_permits();
+        pipeline.unwritten_oldest_age_ns = router.unwritten_oldest_age_ns();
         pipelines.push(pipeline);
     }
     if let Some(router) = &state.span_ingest_router {
         let mut pipeline = IngestPipelineSnapshot::from_span_metrics(router.metrics().snapshot());
         pipeline.shard_skew = router.metrics().shard_skew_by_shard();
         pipeline.active_shard_count = router.shard_count();
+        pipeline.flush_permits = router.flush_permits();
+        pipeline.unwritten_oldest_age_ns = router.unwritten_oldest_age_ns();
         pipelines.push(pipeline);
     }
 
@@ -12660,11 +12812,8 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
 
     let ingest_concurrency_shed_total = state.ingest_concurrency.shed_total();
 
-    let ingest_buffer_budget = IngestBufferBudgetSnapshot {
-        in_flight_bytes: state.ingest_buffer_budget.in_flight_bytes(),
-        ceiling: state.ingest_buffer_budget.ceiling().unwrap_or(0),
-        shed_total: state.ingest_buffer_budget.shed_total(),
-    };
+    let ingest_buffer_budget =
+        IngestBufferBudgetSnapshot::read(&state.ingest_buffer_budget, &state.ingest_buffer_peaks);
 
     // The three routers share one pending-ack budget, so the first present
     // router's snapshot is the process-wide figure; summing would count it
@@ -13059,6 +13208,7 @@ pub(crate) mod scrape_test_support {
             ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
                 crate::ingest_concurrency::IngestConcurrencyLimit::Unlimited,
             ),
+            ingest_buffer_peaks: Default::default(),
             ingest_buffer_budget: IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited),
             distrib: None,
             #[cfg(feature = "flight-sql")]
@@ -13913,6 +14063,7 @@ mod tests {
             Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
             Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
             Label::AckedLossCause(ravel_ingest::AckedLossCause::ALL[0]),
+            Label::FlushPut(FlushPut::Data),
             Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
             Label::CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome::Covered),
             Label::AckMode(crate::ingest_mode::AckMode::Buffered),
@@ -14005,6 +14156,7 @@ mod tests {
                 Label::LogsDirectFallbackReason(_) => "reason",
                 Label::LinesRefusedReason(_) => "reason",
                 Label::AckedLossCause(_) => "cause",
+                Label::FlushPut(_) => "put",
                 Label::PieceMergeRefusal(_) => "reason",
                 Label::CountIndexOutcome(_) => "reason",
                 Label::AckMode(_) => "ack_mode",
@@ -14149,6 +14301,9 @@ mod tests {
                 "reason",
                 // AckedLossCause (ADR-5479 decision 5) reuses the `cause` key.
                 "cause",
+                // FlushPut (ADR-5567 task 1b) is the thirty-second key, for the
+                // flush request counter only.
+                "put",
                 // PieceMergeRefusal (issue #5304) reuses the `reason` key.
                 "reason",
                 // CountIndexOutcome (ADR-5255 decision 12) reuses the `reason`
@@ -14169,18 +14324,18 @@ mod tests {
              `component`, ADR-0071's `class` (issue #1722), ADR-0873 decision 2's `carrier`, \
              ADR-1702 decision 11's `gate`/`site`/`worker`, ADR-1746's `family`, ADR-2993's \
              `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, \
-             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, issue #5567's `sent`, and issue #1686's `level` reuse by `ScrubLevel`"
+             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, issue #5567's `sent`, issue #5998's `put`, and issue #1686's `level` reuse by `ScrubLevel`"
         );
         assert_eq!(
             one_of_each.len(),
-            68,
-            "exactly 68 label variants every build has, 31 distinct keys (sql adds DdlKind, \
+            69,
+            "exactly 69 label variants every build has, 32 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
             keys.iter().collect::<HashSet<_>>().len(),
-            31,
-            "exactly 31 distinct keys"
+            32,
+            "exactly 32 distinct keys"
         );
     }
 
@@ -15981,6 +16136,52 @@ mod tests {
             .filter(|line| line.starts_with("ravel_ingest_data_put"))
             .collect();
         assert_eq!(rendered, expected);
+    }
+
+    /// ADR-5567 task 1b: each signal's two counts reach their own sample. The
+    /// six figures are distinct and come from the ingest crate's snapshots.
+    #[test]
+    fn flush_store_requests_render_by_signal_and_put() {
+        let requests = |data, commit| FlushStoreRequestsSnapshot { data, commit };
+        let mut body = String::new();
+        render_ingest_family(
+            &mut body,
+            Mode::Gateway,
+            &[
+                IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot {
+                    flush_store_requests: requests(1, 2),
+                    ..Default::default()
+                }),
+                IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot {
+                    flush_store_requests: requests(3, 4),
+                    ..Default::default()
+                }),
+                IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot {
+                    flush_store_requests: requests(5, 6),
+                    ..Default::default()
+                }),
+            ],
+        );
+        let family = "ravel_ingest_flush_store_requests_total";
+        assert_eq!(
+            body.matches(&format!("# TYPE {family} counter\n")).count(),
+            1
+        );
+        let rendered: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix(family))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "{mode=\"gateway\",signal=\"metrics\",put=\"data\"} 1",
+                "{mode=\"gateway\",signal=\"metrics\",put=\"commit\"} 2",
+                "{mode=\"gateway\",signal=\"logs\",put=\"data\"} 3",
+                "{mode=\"gateway\",signal=\"logs\",put=\"commit\"} 4",
+                "{mode=\"gateway\",signal=\"spans\",put=\"data\"} 5",
+                "{mode=\"gateway\",signal=\"spans\",put=\"commit\"} 6",
+            ]
+        );
     }
 
     /// Issue #4363: a buffer dropped after `max_flush_lifetime` on an
@@ -22964,6 +23165,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
                 crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
             ),
+            ingest_buffer_peaks: Default::default(),
             ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
                 ravel_ingest::IngestByteBudgetLimit::Unlimited,
             ),
@@ -23130,6 +23332,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
                 crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
             ),
+            ingest_buffer_peaks: Default::default(),
             ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
                 ravel_ingest::IngestByteBudgetLimit::Unlimited,
             ),
@@ -24894,7 +25097,8 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             true,
         );
 
-        const FAMILIES: [&str; 6] = [
+        const FAMILIES: [&str; 7] = [
+            "ravel_ingest_shard_open_flushes",
             "ravel_ingest_shard_messages_enqueued_total",
             "ravel_ingest_shard_messages_processed_total",
             "ravel_ingest_shard_queue_depth",
@@ -24946,6 +25150,128 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
                 "the busy shard must render {family} exactly {value}:\n{body}"
             );
         }
+    }
+
+    /// E4r of ADR-5567: each shard's own count, on two signals at once.
+    #[test]
+    fn shard_open_flushes_render_by_mode_signal_and_shard() {
+        let skew = |open: [u64; 4]| {
+            (0..4)
+                .zip(open)
+                .map(|(shard, flushes_queued)| {
+                    let stats = ravel_ingest::ShardSkewStats {
+                        messages_enqueued: 1,
+                        flushes_queued,
+                        ..Default::default()
+                    };
+                    (shard, stats)
+                })
+                .collect()
+        };
+        let mut logs = IngestPipelineSnapshot::from_log_metrics(Default::default());
+        logs.shard_skew = skew([1, 1, 7, 1]);
+        logs.active_shard_count = 4;
+        logs.flush_permits = 16;
+        logs.unwritten_oldest_age_ns = 7_500_000_000;
+        let mut spans = IngestPipelineSnapshot::from_span_metrics(Default::default());
+        // Shard 1 has activity and no open flush, and shard 4 none of either.
+        spans.shard_skew = skew([2, 0, 3, 5]);
+        spans.active_shard_count = 5;
+        spans.flush_permits = 8;
+        let pipelines = [logs, spans];
+
+        let mut body = String::new();
+        render_ingest_shard_family(&mut body, Mode::Gateway, &pipelines);
+        render_ingest_family(&mut body, Mode::Gateway, &pipelines);
+        let samples = |family: &str| -> Vec<&str> {
+            let of_family = |line: &&str| line.starts_with(&format!("{family}{{"));
+            body.lines().filter(of_family).collect()
+        };
+        assert_eq!(
+            samples("ravel_ingest_shard_open_flushes"),
+            [
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"logs\",shard=\"0\"} 1",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"logs\",shard=\"1\"} 1",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"logs\",shard=\"2\"} 7",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"logs\",shard=\"3\"} 1",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"spans\",shard=\"0\"} 2",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"spans\",shard=\"1\"} 0",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"spans\",shard=\"2\"} 3",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"spans\",shard=\"3\"} 5",
+                "ravel_ingest_shard_open_flushes{mode=\"gateway\",signal=\"spans\",shard=\"4\"} 0",
+            ]
+        );
+        assert_eq!(
+            samples("ravel_ingest_flush_permits"),
+            [
+                "ravel_ingest_flush_permits{mode=\"gateway\",signal=\"logs\"} 16",
+                "ravel_ingest_flush_permits{mode=\"gateway\",signal=\"spans\"} 8",
+            ]
+        );
+        assert_eq!(
+            samples("ravel_ingest_unwritten_oldest_seconds"),
+            [
+                "ravel_ingest_unwritten_oldest_seconds{mode=\"gateway\",signal=\"logs\"} 7.5",
+                "ravel_ingest_unwritten_oldest_seconds{mode=\"gateway\",signal=\"spans\"} 0",
+            ]
+        );
+        for family in [
+            "ravel_ingest_shard_open_flushes",
+            "ravel_ingest_flush_permits",
+            "ravel_ingest_unwritten_oldest_seconds",
+        ] {
+            assert_eq!(body.matches(&format!("# TYPE {family} gauge\n")).count(), 1);
+        }
+    }
+
+    /// The `trigger` field of the `flush committed` line and the data-PUT
+    /// series name the six triggers alike.
+    #[test]
+    fn flush_trigger_names_match_the_data_put_series() {
+        use ravel_ingest::{DataPutTotals, FlushTrigger};
+        let puts = |puts| DataPutTotals { puts, bytes: 0 };
+        let pipeline = IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot {
+            data_puts: ravel_ingest::DataPutsSnapshot {
+                by_size: puts(1),
+                by_age: puts(2),
+                by_age_adaptive: puts(3),
+                by_age_floor: puts(4),
+                by_arrival: puts(5),
+                manual: puts(6),
+            },
+            ..Default::default()
+        });
+        let mut body = String::new();
+        render_ingest_family(&mut body, Mode::Gateway, &[pipeline]);
+        let rendered: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("ravel_ingest_data_puts_"))
+            .collect();
+        let named: Vec<String> = [
+            (FlushTrigger::Size, "size"),
+            (FlushTrigger::Age, "age"),
+            (FlushTrigger::AgeAdaptive, "age_adaptive"),
+            (FlushTrigger::AgeFloor, "age_floor"),
+            (FlushTrigger::Arrival, "arrival"),
+            (FlushTrigger::Manual, "manual"),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((trigger, name), puts)| {
+            assert_eq!(trigger.as_str(), name);
+            // A manual flush has no cause for the series to name with `by_`.
+            let by = if trigger == FlushTrigger::Manual {
+                ""
+            } else {
+                "by_"
+            };
+            format!(
+                "ravel_ingest_data_puts_{by}{}_total{{mode=\"gateway\",signal=\"metrics\"}} {puts}",
+                trigger.as_str()
+            )
+        })
+        .collect();
+        assert_eq!(rendered, named);
     }
 
     /// ADR-1692 decision 2: a shard index at or above `MAX_SHARD_COUNT` is

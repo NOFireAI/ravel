@@ -731,12 +731,38 @@ registry record as drained, and the other maintaining processes drop it on their
 next registry read, which each makes every 60 s<!-- pin: const:fleet.heartbeat_interval -->.
 They take over its units in the cycles that follow.
 
+Alert evaluation, the JWKS refresh, the store probe, the two admission
+reconciles and the lifecycle refresh are told to stop at the same moment and
+have the same time limit. The mark on the record does not wait for them. The
+query-audit drain comes after all of these tasks and uses the time that is left.
+
+The final metadata flush runs beside the tasks and the query-audit drain, so a
+slow flush takes no time from the audit drain. Only `--shutdown-timeout` limits
+it. A flush that still runs then makes the shutdown an overrun, and the metric
+metadata it did not write is missing or out of date until a process that
+receives the series writes it again.
+
+The limit on the tasks has these effects:
+
 - A cycle that runs longer is abandoned, and the log has the warning
   `background tasks had not stopped by their shutdown deadline` with the
-  names of the tasks. The record is still marked. Until the process exits, the
-  abandoned cycle can work on a unit that another process has taken over, which
+  names of the tasks. The shutdown goes on, and the record is still marked.
+- For `scheduled fold`, `maintenance` and `scrub`, the abandoned cycle can work
+  on a unit that another process has taken over until this process exits, which
   duplicates work and does not corrupt committed state. A compaction claim that
   the cycle held makes the others skip that bucket until the claim expires.
+- `alert evaluation` means that an evaluation tick was still running, for
+  example on a slow query or store call. The tick goes on until the process
+  exits. Under `--audit-mode required`, a rule whose audit record comes after the
+  query-audit drain is refused: it writes no transition and sends no
+  notification for it. The process that next holds the tenant's alert lease
+  evaluates the rule again. Under `best-effort` such a rule is applied and its
+  audit record is lost, as for any record that mode cannot write. With the audit
+  off, the tick applies its rules as usual until the process exits. A notification
+  from an earlier transition can still go out, and can go out again after a
+  restart, because delivery is at-least-once.
+- The other names, `JWKS refresh`, `store probe`, `admission reconcile`,
+  `query admission reconcile` and `lifecycle refresh`, need no action.
 - The same warning appears when the steps before took nine tenths of the time or
   more, for example a slow ingest flush together with a connection that stayed
   open. The tasks are then told to stop and not waited for, also when they were

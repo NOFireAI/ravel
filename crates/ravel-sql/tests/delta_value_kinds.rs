@@ -3,9 +3,9 @@
 //! delta sample of one series at one timestamp are two rows, and a native
 //! histogram of either temporality is left out with the same warning.
 //!
-//! Everything here reads published objects through `SqlExecutor`. No server
-//! accepts a delta point yet, so the segment writer builds the objects, and the
-//! compacted ones come from the real compactor.
+//! Everything here reads published objects through `SqlExecutor`. The segment
+//! writer builds the objects, and the compacted ones come from the real
+//! compactor; `ravel-server`'s delta ingest tests cover the ones ingest writes.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::util;

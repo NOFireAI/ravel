@@ -360,11 +360,37 @@ The two kinds of cap converge differently:
   is at most the configured cap. When a replica joins or leaves, the fleet
   total settles back to the cap within one interval.
 
-Until the first reconciliation cycle of a process completes, enforcement is
-per-process. The same applies briefly after a replica count change. A newly
-started fleet can therefore admit more than the cap for a short time, by a
-bounded margin that corrects itself. A shorter interval tightens that window
-and costs more reconciliation requests. A longer interval does the reverse.
+A process stops reconciling a tenant that is idle on it. A tenant is idle
+after one hour of cycles in which it had no active series or stream, admitted
+no byte, created no series or stream, and every snapshot write succeeded. From
+then on the process sends no reconciliation request for the tenant, and its
+siblings no longer count it in `N` once its last snapshot is stale. The first
+cycle after an admitted byte reconciles the tenant again. A rejected request
+does not end the idle state. While the process's share of a rate cap is
+zero, which takes a cap below `N` per second, the tenant does not become idle,
+because only a cycle can raise that share.
+
+- For metrics and logs the requests stop 2 to 3 hours after the last sample,
+  because a series or stream stays active for 1 to 2 hours first.
+- For a tenant that sends only traces they stop after one hour.
+
+The fleet can admit more than the cap for a short time in these cases:
+
+- **A process starts.** Until its first reconciliation cycle completes, its
+  enforcement is per-process. The same applies briefly after a replica count
+  change.
+- **A process resumes an idle tenant.** Until its next cycle it enforces the
+  configured count caps, and the rate share that it last computed before the
+  tenant became idle. The processes that stayed active share the whole rate
+  cap among themselves until they see its snapshot. One process that resumes
+  beside active ones can therefore bring the sustained rate to at most twice
+  the cap. When every process resumes at once, the sum is at most `N` times
+  the cap. Both last two cycles at most, if the snapshot writes and reads
+  succeed.
+
+The margin is bounded and corrects itself. A shorter interval tightens that
+window and costs more reconciliation requests. A longer interval does the
+reverse.
 
 ## Flush cadence
 

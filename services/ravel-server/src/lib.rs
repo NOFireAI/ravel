@@ -18,6 +18,11 @@ macro_rules! antithesis_unreachable {
     };
 }
 
+// The library's tests include files of `tests/support`, which name this crate
+// from outside.
+#[cfg(test)]
+extern crate self as ravel_server;
+
 pub mod admission_reconcile;
 #[cfg(feature = "agents")]
 pub mod agents;
@@ -39,6 +44,8 @@ pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
 pub mod declared_columns;
+#[cfg(test)]
+mod delta_gate_tests;
 pub mod diagnostic_log;
 pub mod distrib;
 pub mod documented_defaults;
@@ -63,6 +70,7 @@ pub mod health_listener;
 pub mod idle_tenant_state;
 pub mod ingest;
 pub mod ingest_admission;
+pub mod ingest_buffer_watch;
 pub mod ingest_byte_metrics;
 pub mod ingest_concurrency;
 pub mod ingest_decode;
@@ -138,8 +146,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsSe
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
 use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceServiceServer;
 use ravel_ingest::{
-    AdmissionController, IngestConfig, IngestConfigError, IngestRouter, LogIngestRouter,
-    PendingAckBudget, SpanIngestRouter, SystemClock,
+    AdmissionController, IngestBudgetRefund, IngestConfig, IngestConfigError, IngestRouter,
+    LogIngestRouter, PendingAckBudget, SpanIngestRouter, SystemClock,
 };
 use ravel_object_store::{ObjectStoreBackend, StoreMetrics};
 #[cfg(feature = "otap")]
@@ -1302,6 +1310,10 @@ pub struct Running {
     /// handles rather than router clones, but left running it is a task with
     /// no owner left to join it.
     ingest_hold_detector_task: Option<ingest_hold::DetectorTask>,
+    /// The watch on the ingest byte budget, `Some` in the modes that buffer
+    /// ingest. Stopped in [`Running::shutdown`] before the routers are drained,
+    /// because a tick can hold a router for as long as it reads it.
+    ingest_buffer_watch_task: Option<ingest_buffer_watch::WatchTask>,
     /// Whether every router [`drain_router`] was given during this shutdown
     /// actually reached sole ownership and joined its shard actors, read
     /// through [`Running::shard_actors_joined_handle`] once `shutdown` has
@@ -1337,10 +1349,11 @@ pub struct Running {
     idle_tenant_state_task: idle_tenant_state::IdleTenantStateTask,
     metadata_sink_task: metadata_sink_task::MetadataSinkTask,
     /// The query-audit pipeline (ADR-0062 decision 2b), `Some` exactly in the
-    /// query-serving modes that spawned one. `shutdown` drains it last, after
-    /// every query surface that could still submit to it has been signalled to
-    /// stop and, unless the listener join was abandoned at its sub-budget,
-    /// actually joined.
+    /// query-serving modes that spawned one. `shutdown` drains it after
+    /// every query surface and alert evaluator that could still submit to it has
+    /// been signalled to stop and, unless its join was abandoned (the listeners
+    /// at their sub-budget, an alert tick at the deadline of the background
+    /// tasks), actually joined.
     audit_pipeline: Option<Arc<ravel_maintain::AuditPipeline>>,
     /// The bound on that drain: `--audit-max-age` plus [`AUDIT_DRAIN_GRACE`].
     audit_drain_timeout: Duration,
@@ -1379,8 +1392,9 @@ pub struct Running {
     /// This process's hold on `<cache-dir>/sql-spill/<instance-id>` (ADR-0954
     /// requirement 7, amended by issue #2416), `Some` when SQL spill resolved
     /// under `--cache-dir`. Its lock tells every other process's startup sweep
-    /// the root is live, so it is held to the end of [`Running::shutdown`],
-    /// past the last query that could spill there.
+    /// the root is live, so it is held to the end of [`Running::shutdown`]. A
+    /// query whose join that shutdown abandoned, of a listener or of an alert
+    /// tick, can outlive it. A sweep by another process then fails its spill.
     #[cfg(feature = "sql")]
     sql_spill_owner: Option<ravel_sql::spill::SpillRootOwner>,
 }
@@ -1490,41 +1504,31 @@ fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout / 10
 }
 
-/// How long after the drain started the joins of the scheduled fold,
-/// maintenance and scrub tasks are given up (ADR-5812 decision 2). It leaves
-/// one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows them:
-/// the drained stamp, and beside it the metadata sink's final flush and then
-/// the query-audit drain. Those two also wait for the alert tasks, whose join
-/// has no deadline of its own: an alert tick that runs long can still leave
-/// them nothing.
-fn unit_task_join_budget(shutdown_timeout: Duration) -> Duration {
+/// How long after the drain started the joins of the background tasks are given
+/// up (ADR-5812 decision 2 for the scheduled fold, maintenance and scrub). It
+/// leaves one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows
+/// them: the drained stamp, and beside it the query-audit drain. The metadata
+/// sink's final flush runs beside the joins and is not under this deadline.
+fn task_join_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout - heartbeat_stop_budget(shutdown_timeout)
 }
 
-/// Stop the three tasks that read the maintain live set to pick units, all at
-/// once, and join each until `deadline`. A join cut off there is abandoned: the
-/// task was signalled, and runs on until its cycle or the process ends. A drain
-/// that reaches this step after `deadline` signals the tasks and abandons the
-/// joins at once, an idle task's too.
-async fn join_unit_tasks(
-    fold: fold::FoldTasks,
-    maintenance: maintain::MaintenanceTasks,
-    scrub: scrub::ScrubTask,
+/// Run `stop`, which signals the task called `name` on its first poll and then
+/// joins it, until `deadline`. Returns `name` when the join is cut off there. It
+/// is then abandoned: the task runs on until its cycle or the process ends. With
+/// `deadline` already past, the task is signalled and its join abandoned at
+/// once, an idle task's too.
+async fn join_until(
     deadline: tokio::time::Instant,
-) {
-    let (fold, maintenance, scrub) = tokio::join!(
-        tokio::time::timeout_at(deadline, fold.shutdown()),
-        tokio::time::timeout_at(deadline, maintenance.shutdown()),
-        tokio::time::timeout_at(deadline, scrub.shutdown()),
-    );
-    let abandoned: Vec<&str> = [
-        ("scheduled fold", fold.is_err()),
-        ("maintenance", maintenance.is_err()),
-        ("scrub", scrub.is_err()),
-    ]
-    .into_iter()
-    .filter_map(|(task, cut_off)| cut_off.then_some(task))
-    .collect();
+    name: &'static str,
+    stop: impl Future<Output = ()>,
+) -> Option<&'static str> {
+    let joined = tokio::time::timeout_at(deadline, stop).await;
+    joined.is_err().then_some(name)
+}
+
+/// Log the tasks whose joins [`join_until`] gave up, when there are any.
+fn warn_abandoned_joins(abandoned: &[&str]) {
     if !abandoned.is_empty() {
         tracing::warn!(
             tasks = abandoned.join(", "),
@@ -1850,10 +1854,14 @@ impl Running {
     /// bound instead. Nothing on the path awaits an object-store operation
     /// without a bound above it.
     ///
-    /// The scheduled fold, maintenance and scrub tasks are joined until one
-    /// shared deadline inside the drain ([`unit_task_join_budget`]), and are
-    /// abandoned with a warning when a cycle outlasts it. A process that ran the
-    /// maintenance loop then stops its heartbeats and overwrites its registry
+    /// The background tasks with a cycle that can wait on the store or the
+    /// network are signalled together and joined until one shared deadline
+    /// inside the drain ([`task_join_budget`]): scheduled fold, maintenance,
+    /// scrub, alert evaluation, JWKS refresh, store probe, both admission
+    /// reconciles and lifecycle refresh. A join that a cycle outlasts is
+    /// abandoned with a warning. As soon as the fold, maintenance and scrub
+    /// joins have ended, and without waiting for the others, a process that ran
+    /// the maintenance loop stops its heartbeats and overwrites its registry
     /// record with a drained stamp ([`write_drained_stamp`]).
     ///
     /// A process with a gateway record does the same with it once the ingest
@@ -1866,7 +1874,10 @@ impl Running {
     /// drain runs, never in place of it; a drain that overruns the timeout
     /// returns an error so the process exits non-zero rather than reporting a
     /// clean shutdown it did not achieve. The query-audit pipeline is drained
-    /// last of all, inside that same budget.
+    /// after the background-task joins, inside that same budget. The metadata
+    /// sink's final flush starts with those joins and runs beside them and the
+    /// audit drain. It has no bound but `--shutdown-timeout`, and one that is
+    /// still running then is an overrun.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let Running {
             http_shutdown,
@@ -1903,6 +1914,7 @@ impl Running {
             runtime_heartbeat_task: _runtime_heartbeat_task,
             compat_refresh_task: _compat_refresh_task,
             ingest_hold_detector_task,
+            ingest_buffer_watch_task,
             shard_actors_joined,
             #[cfg(feature = "sql")]
                 sql_spill_owner: _sql_spill_owner,
@@ -2002,7 +2014,7 @@ impl Running {
         // the later ones instead of moving them past `--shutdown-timeout`.
         let drain_started = tokio::time::Instant::now();
         let drain_deadline = drain_started + shutdown_timeout;
-        let unit_task_deadline = drain_started + unit_task_join_budget(shutdown_timeout);
+        let task_join_deadline = drain_started + task_join_budget(shutdown_timeout);
 
         // The drained stamp runs beside the drain and not in it: the steps after
         // the joins do not wait for its PUT, and a stamp cut off is a warning
@@ -2030,6 +2042,27 @@ impl Running {
             if ingest_done.await.is_ok() {
                 let bound = tokio::time::Instant::now() + heartbeat_stop_budget(shutdown_timeout);
                 heartbeat.drain(bound.min(drain_deadline)).await;
+            }
+        };
+
+        // The metadata sink's final flush runs beside the background-task joins
+        // and the audit drain and not between them, so a slow one takes no time
+        // from the audit drain. Only `--shutdown-timeout` bounds it: under the
+        // deadline of the joins, a drain that is late there would lose metadata
+        // that a healthy store takes.
+        //
+        // It writes whatever the in-progress window observed, so it starts after
+        // the ingest surfaces that feed it have been signalled and the shard
+        // actors drained. On the normal path those surfaces are also joined by
+        // then and nothing can feed it after that point. When the listener join
+        // was abandoned, a listener may still be accepting, so the ordering is a
+        // preference rather than a guarantee: metadata observed after this flush
+        // is not persisted by this process, and the next process to see the
+        // series writes it on its own window.
+        let (sink_fed, sink_ready) = oneshot::channel::<()>();
+        let metadata_flush = async move {
+            if sink_ready.await.is_ok() {
+                metadata_sink_task.shutdown().await;
             }
         };
 
@@ -2100,6 +2133,9 @@ impl Running {
             if let Some(task) = ingest_hold_detector_task {
                 task.stop().await;
             }
+            if let Some(task) = ingest_buffer_watch_task {
+                task.stop().await;
+            }
 
             // Flush again (idempotent; catches anything buffered while the
             // listeners closed) and best-effort join each router's shard actors,
@@ -2115,43 +2151,76 @@ impl Running {
             );
             // Refused only when no stamp is due.
             let _ = ingest_drained.send(());
+            let _ = sink_fed.send(());
 
-            // The drained stamp may be written once the tasks that pick units
-            // are stopped. The other tasks stop beside them, so none is
-            // signalled later for a cycle that takes long to end.
-            tokio::join!(
+            // All signalled in the first poll of this join, so a task whose
+            // cycle takes long to end delays no other one's signal. None depends
+            // on another having stopped first: they run side by side until now.
+            let (unit_tasks, alert, jwks, probe, admission, query_admission, lifecycle) = tokio::join!(
                 async {
-                    join_unit_tasks(
-                        fold_tasks,
-                        maintenance_tasks,
-                        scrub_task,
-                        unit_task_deadline,
-                    )
-                    .await;
-                    // Refused only when no stamp is due.
+                    let abandoned = tokio::join!(
+                        join_until(task_join_deadline, "scheduled fold", fold_tasks.shutdown()),
+                        join_until(
+                            task_join_deadline,
+                            "maintenance",
+                            maintenance_tasks.shutdown()
+                        ),
+                        join_until(task_join_deadline, "scrub", scrub_task.shutdown()),
+                    );
+                    // The drained stamp may be written once the tasks that pick
+                    // units are stopped. Refused only when no stamp is due.
                     let _ = unit_tasks_joined.send(());
+                    abandoned
                 },
-                async {
-                    alert_tasks.shutdown().await;
-                    jwks_refresh_task.shutdown().await;
-                    store_probe_task.shutdown().await;
-                    admission_reconcile_task.shutdown().await;
-                    query_admission_reconcile_task.shutdown().await;
-                },
+                join_until(
+                    task_join_deadline,
+                    "alert evaluation",
+                    alert_tasks.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "JWKS refresh",
+                    jwks_refresh_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "store probe",
+                    store_probe_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "admission reconcile",
+                    admission_reconcile_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "query admission reconcile",
+                    query_admission_reconcile_task.shutdown()
+                ),
+                join_until(
+                    task_join_deadline,
+                    "lifecycle refresh",
+                    lifecycle_refresh_task.shutdown()
+                ),
             );
-            lifecycle_refresh_task.shutdown().await;
-            // Last among the task shutdowns: its final flush writes whatever the
-            // in-progress window observed, so it runs after the ingest surfaces
-            // that feed it have been signalled and the shard actors drained. On
-            // the normal path those surfaces are also joined by now and nothing
-            // can feed it after this point. On the abandoned-join path above a
-            // listener may still be accepting, so the ordering is a preference
-            // rather than a guarantee: metadata observed after this flush is not
-            // persisted by this process, and the next process to see the series
-            // writes it on its own window.
-            metadata_sink_task.shutdown().await;
+            let (fold, maintenance, scrub) = unit_tasks;
+            let abandoned: Vec<&str> = [
+                fold,
+                maintenance,
+                scrub,
+                alert,
+                jwks,
+                probe,
+                admission,
+                query_admission,
+                lifecycle,
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            warn_abandoned_joins(&abandoned);
 
-            // The query-audit pipeline is the last step of this block, so
+            // The query-audit pipeline is drained inside this block, so
             // `--shutdown-timeout` bounds it too and an audit drain that hangs
             // cannot outlive the grace period. Every query surface that could
             // submit to it has been signalled to stop, and on the normal path
@@ -2163,7 +2232,8 @@ impl Running {
             // `AuditPipeline::submit` has a stopped fast path that returns an
             // error rather than panicking, and in the required audit mode the
             // late query fails closed on that error instead of answering
-            // unaudited.
+            // unaudited. So does a rule of an alert tick whose join was given
+            // up: refused on that error, it writes no transition.
             //
             // Doubly bounded: the drain awaits a flush that ends in object-store
             // calls, and an unreachable store would otherwise hold the process
@@ -2174,7 +2244,14 @@ impl Running {
             // still complete the write.
             if let Some(pipeline) = audit_pipeline {
                 match tokio::time::timeout(audit_drain_timeout, pipeline.shutdown()).await {
-                    Ok(result) => result?,
+                    // Logged here too: an overrun of the metadata flush beside
+                    // this drain discards the returned error.
+                    Ok(result) => result.inspect_err(|error| {
+                        tracing::error!(
+                            %error,
+                            "query-audit drain failed; records still buffered may not be durable"
+                        );
+                    })?,
                     Err(_) => tracing::warn!(
                         timeout_ms = audit_drain_timeout.as_millis(),
                         "query-audit drain did not finish within its bound; shutting down without \
@@ -2185,6 +2262,9 @@ impl Running {
 
             Ok(())
         };
+        // `join!` and not `try_join!`: an error of the audit drain does not
+        // cancel a metadata flush in progress, and is returned once that ends.
+        let drain = async move { tokio::join!(drain, metadata_flush).0 };
 
         let (outcome, (), ()): (
             Result<anyhow::Result<()>, tokio::time::error::Elapsed>,
@@ -2232,10 +2312,11 @@ impl Running {
 ///
 /// Three failures can be live at once, so they are ranked rather than raced. An
 /// overrun outranks both others: the drain was cut off, so nothing after that
-/// point ran at all. Below it, a `drain_err` (today only the query-audit
-/// pipeline's own drain, the last step in the block) outranks a captured
-/// listener error, because a listener error is deliberately parked and surfaced
-/// only after the drain has run, never in place of it.
+/// point ran at all. `shutdown` has no `drain_err` to pass then, and logs the
+/// error of an audit drain that failed before the overrun where it occurs. Below
+/// it, a `drain_err` (today only the query-audit pipeline's own drain) outranks
+/// a captured listener error, because a listener error is deliberately parked
+/// and surfaced only after the drain has run, never in place of it.
 ///
 /// The lower-ranked error is not dropped, and the ranking has to survive into
 /// the rendering an operator actually reads. anyhow's `Display` for a context
@@ -2447,6 +2528,15 @@ fn mcp_settings(
     })
 }
 
+/// When a router's request charges come back: the rule
+/// `--ingest-budget-refund` names, and `Request` when it is unset.
+fn budget_refund_rule(config: &ServerConfig) -> IngestBudgetRefund {
+    config
+        .ingest_hold
+        .budget_refund
+        .unwrap_or(IngestBudgetRefund::Request)
+}
+
 /// The `IngestConfig` [`start`] builds the metrics router with, before it
 /// sets the fold seal margin.
 fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
@@ -2462,6 +2552,7 @@ fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
+        budget_refund: budget_refund_rule(config),
         // ADR-0076 decision 4: follows the actually-configured
         // max_flush_delay, not just its default, so the adaptive
         // corridor never contradicts the operator's chosen budget.
@@ -2492,6 +2583,7 @@ fn log_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
+        budget_refund: budget_refund_rule(config),
         emit_declared_stat_aggregates: config.emit_declared_stat_aggregates,
         ..IngestConfig::default()
     }
@@ -2511,6 +2603,7 @@ fn span_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
+        budget_refund: budget_refund_rule(config),
         ..IngestConfig::default()
     }
 }
@@ -3218,6 +3311,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // `/metrics` exporter reads its gauge and shed counter regardless of mode).
     let ingest_buffer_budget =
         ravel_ingest::IngestByteBudget::shared(config.ingest_buffer_budget_limit);
+    let ingest_buffer_peaks = Arc::new(ingest_buffer_watch::BufferPeaks::default());
 
     // The process-wide pending strict-ack ceiling (ADR-2793 decision 4), the
     // same sharing shape: one budget across the three routers, so a single
@@ -4143,6 +4237,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         metrics_tenant_allowlist: metrics_tenant_allowlist.clone(),
         ingest_concurrency: ingest_concurrency.clone(),
         ingest_buffer_budget: ingest_buffer_budget.clone(),
+        ingest_buffer_peaks: ingest_buffer_peaks.clone(),
         distrib: distrib_metrics.clone(),
         // Filled in below, once the query-serving block has decided whether
         // the Flight service is built.
@@ -5787,6 +5882,20 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // (every metadata failure is counted and logged inside the sink).
     let metadata_sink_task = metadata_sink_task::spawn(metadata_sink.clone());
 
+    // The watch on the ingest byte budget (ADR-5567 decision 4), where
+    // something charges it.
+    let ingest_buffer_watch_task = config.mode.holds_ingest_buffer().then(|| {
+        ingest_buffer_watch::WatchTask::spawn(
+            ingest_buffer_budget.clone(),
+            ingest_buffer_peaks,
+            ingest_buffer_watch::Routers::new(
+                ingest_router.as_ref(),
+                log_ingest_router.as_ref(),
+                span_ingest_router.as_ref(),
+            ),
+        )
+    });
+
     // Idle-tenant state eviction sweep (ADR-0069 decision 2): one
     // task per process that evicts re-derivable per-tenant state idle past
     // `--idle-tenant-state-ttl`. The evictor set is built from whatever
@@ -5889,6 +5998,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         compat_refresh_task,
         compat_view,
         ingest_hold_detector_task,
+        ingest_buffer_watch_task,
         shard_actors_joined: Arc::new(AtomicBool::new(false)),
         process_memory_budget,
         #[cfg(feature = "sql")]
@@ -6008,6 +6118,39 @@ mod pipeline_ingest_config_tests {
             }
         }
     }
+
+    /// `--ingest-budget-refund` reaches the `IngestConfig` of all three
+    /// pipelines, unset it leaves each on the refund by request, and the
+    /// parser refuses any other value.
+    #[test]
+    fn ingest_budget_refund_flag_sets_all_three_routers() {
+        let parse = |value: Option<&str>| {
+            let flag = value.map(|value| format!("--ingest-budget-refund={value}"));
+            <Cli as clap::Parser>::try_parse_from(
+                std::iter::once("ravel-server".to_string()).chain(flag),
+            )
+        };
+        for (value, expected) in [
+            (None, IngestBudgetRefund::Request),
+            (Some("request"), IngestBudgetRefund::Request),
+            (Some("piece"), IngestBudgetRefund::ShardPiece),
+        ] {
+            let config = ServerConfig {
+                ingest_hold: parse(value).expect("args parse").resolve_ingest_hold(),
+                ..startup_test_support::server_config(Mode::All)
+            };
+            for (signal, ingest) in [
+                ("metrics", metrics_ingest_config(&config)),
+                ("logs", log_ingest_config(&config)),
+                ("spans", span_ingest_config(&config)),
+            ] {
+                assert_eq!(ingest.budget_refund, expected, "{value:?} on {signal}");
+            }
+        }
+        for value in ["", "shard", "shard-piece", "Piece"] {
+            assert!(parse(Some(value)).is_err(), "{value:?} is refused");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6110,20 +6253,20 @@ mod shutdown_drain_tests {
         }
     }
 
-    /// The joins of the tasks that pick units end one stamp budget before the
+    /// The joins of the background tasks end one stamp budget before the
     /// drain does, so the drained stamp adds nothing to `--shutdown-timeout`,
     /// and later than the listener sub-budget. A listener abandoned at that
     /// sub-budget leaves them time when the flush before it took less than the
     /// difference.
     #[test]
-    fn unit_task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
+    fn task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
         for timeout in [1, 5, 25, 300].map(Duration::from_secs) {
-            let joins = unit_task_join_budget(timeout);
+            let joins = task_join_budget(timeout);
             assert_eq!(joins + heartbeat_stop_budget(timeout), timeout);
             assert!(listener_join_budget(timeout) < joins);
         }
         assert_eq!(
-            unit_task_join_budget(DEFAULT_SHUTDOWN_TIMEOUT),
+            task_join_budget(DEFAULT_SHUTDOWN_TIMEOUT),
             Duration::from_millis(22_500),
             "the figure docs/architecture.md gives"
         );
@@ -6371,8 +6514,8 @@ mod shutdown_drain_tests {
     }
 
     /// An error raised INSIDE the drain (today the query-audit pipeline's own
-    /// drain, the last step in the block) reaches `shutdown`'s return value
-    /// rather than being swallowed with the drain's `()`.
+    /// drain) reaches `shutdown`'s return value rather than being swallowed with
+    /// the drain's `()`.
     #[test]
     fn shutdown_outcome_surfaces_a_drain_error() {
         let err = shutdown_outcome(

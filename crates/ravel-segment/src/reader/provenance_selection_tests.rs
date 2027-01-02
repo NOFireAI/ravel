@@ -14,10 +14,11 @@ use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId};
 
 use super::{
     RunProvenance, SampleProvenance, SeriesEntryV4, check_provenance_live_budget,
-    decode_catalog_matching_v4, decode_catalog_matching_v4_charged, decode_catalog_v4,
-    decode_catalog_v4_charged, decode_counter, decode_section_bytes, find_section,
-    index_label_dict, open_from_full, parse_provenance_extension, parse_schema_list_v2, take_block,
-    take_encoded_i64_block, take_series_provenance, take_u32_le,
+    decode_catalog_filtered_v4_charged, decode_catalog_matching_v4,
+    decode_catalog_matching_v4_charged, decode_catalog_v4, decode_catalog_v4_charged,
+    decode_counter, decode_section_bytes, find_section, index_label_dict, open_from_full,
+    parse_provenance_extension, parse_schema_list_v2, take_block, take_encoded_i64_block,
+    take_series_provenance, take_u32_le,
 };
 use crate::catalog_charge::{CatalogCharge, Uncharged, provenance_bytes};
 use crate::error::SegmentError;
@@ -269,6 +270,26 @@ impl Catalog {
         )
     }
 
+    /// The entries and the label sets built of a decode by `equals` and
+    /// `accepts`.
+    fn filtered(
+        &self,
+        equals: &[(&str, &str)],
+        accepts: &dyn Fn(&LabelSet) -> bool,
+    ) -> Result<(Vec<SeriesEntryV4>, usize), SegmentError> {
+        decode_catalog_filtered_v4_charged(
+            &self.footer(),
+            self.version,
+            &self.dict,
+            &self.ids,
+            &self.meta,
+            equals,
+            accepts,
+            ReaderLimits::default(),
+            &mut Uncharged,
+        )
+    }
+
     fn whole(&self) -> Result<Vec<SeriesEntryV4>, SegmentError> {
         decode_catalog_v4(
             &self.footer(),
@@ -506,11 +527,26 @@ fn array_decode_of(catalog: &Catalog) -> Result<Vec<Option<Vec<SampleProvenance>
     )
 }
 
-/// Every selector, and the whole decode, fails with `want`.
+/// Zones a predicate of the tests accepts: all of them, one with flagged runs,
+/// the one without, and none.
+const ACCEPTED_ZONES: [&[&str]; 4] = [&["a", "b", "c", "d"], &["c"], &["b"], &[]];
+
+fn zone_is_one_of(labels: &LabelSet, zones: &[&str]) -> bool {
+    labels.get("zone").is_some_and(|zone| zones.contains(&zone))
+}
+
+/// Every selector, alone and with a predicate, and the whole decode, fails with
+/// `want`.
 fn assert_error_whatever_matches(catalog: &Catalog, want: &SegmentError, what: &str) {
     for equals in SELECTORS {
         let got = catalog.matching(equals).expect_err(what);
         assert_eq!(&got, want, "{what}: {equals:?}");
+        for zones in ACCEPTED_ZONES {
+            let got = catalog
+                .filtered(equals, &|labels| zone_is_one_of(labels, zones))
+                .expect_err(what);
+            assert_eq!(&got, want, "{what}: {equals:?} and {zones:?}");
+        }
     }
     assert_eq!(&catalog.whole().expect_err(what), want, "{what}: whole");
 }
@@ -595,6 +631,72 @@ fn a_corrupt_provenance_column_fails_whatever_matches() {
         &SegmentError::EmptyProvenanceExtension,
         "no run flagged",
     );
+}
+
+/// A selector of a pair and a predicate reads and checks every provenance
+/// column, whichever series the predicate accepts, none included.
+///
+/// FLIP: a decoder that returns no entries without parsing the tail when the
+/// predicate accepts nothing accepts a damaged part for the empty zone list.
+#[test]
+fn a_corrupt_provenance_column_fails_a_mixed_selector() {
+    let metric: &[(&str, &str)] = &[(METRIC_NAME_LABEL, "m")];
+    let (undamaged, _) = fixture();
+    let accepted = ACCEPTED_ZONES.map(|zones| {
+        undamaged
+            .filtered(metric, &|labels| zone_is_one_of(labels, zones))
+            .expect("valid")
+            .0
+            .len()
+    });
+    assert_eq!(accepted, [3, 1, 1, 0]);
+
+    for at in 0..5 {
+        for defect in defects_of(at) {
+            if at == 0 && defect == Defect::Missing {
+                // Without its presence column the section has no extension.
+                continue;
+            }
+            let what = format!("block {} {defect:?}", 17 + at);
+            let catalog = damaged(&[(at, defect)]);
+            let want = array_decode_of(&catalog).expect_err(&what);
+            for zones in ACCEPTED_ZONES {
+                let got = catalog
+                    .filtered(metric, &|labels| zone_is_one_of(labels, zones))
+                    .expect_err(&what);
+                assert_eq!(got, want, "{what}: {zones:?}");
+            }
+        }
+    }
+}
+
+/// The predicate is asked once about each series the pairs leave, in order,
+/// and the count returned is how many that is.
+#[test]
+fn a_predicate_is_asked_once_about_each_series_the_pairs_leave() {
+    let (catalog, _) = fixture();
+    let whole = catalog.whole().expect("valid");
+    for (equals, left) in SELECTORS.iter().zip([1, 1, 1, 1, 3, 4, 0, 0, 0]) {
+        for zones in ACCEPTED_ZONES {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let (entries, built) = catalog
+                .filtered(equals, &|labels| {
+                    asked.borrow_mut().push(labels.clone());
+                    zone_is_one_of(labels, zones)
+                })
+                .expect("valid");
+            assert_eq!(built, left, "{equals:?}");
+            let matching = catalog.matching(equals).expect("valid");
+            let want: Vec<LabelSet> = matching.iter().map(|e| e.entry.labels.clone()).collect();
+            assert_eq!(asked.into_inner(), want, "{equals:?}");
+            let want: Vec<SeriesEntryV4> = whole
+                .iter()
+                .filter(|e| matching.contains(e) && zone_is_one_of(&e.entry.labels, zones))
+                .cloned()
+                .collect();
+            assert_eq!(entries, want, "{equals:?} and {zones:?}");
+        }
+    }
 }
 
 /// Every pair of defects in two different blocks gives the array decode's
@@ -683,6 +785,19 @@ fn two_defects_report_the_first_as_before() {
     assert_eq!(
         only_label.matching(&[("zone", "a")]).expect("valid").len(),
         1
+    );
+    // With a predicate it is found for a series the pairs leave, whether or not
+    // the predicate would accept it.
+    let none = |_: &LabelSet| false;
+    assert_eq!(only_label.whole(), Err(SegmentError::BadUtf8));
+    assert_eq!(only_label.filtered(&[], &none), Err(SegmentError::BadUtf8));
+    assert_eq!(
+        only_label.filtered(last_series, &none),
+        Err(SegmentError::BadUtf8)
+    );
+    assert_eq!(
+        only_label.filtered(&[("zone", "a")], &none),
+        Ok((Vec::new(), 1))
     );
     let both = spoil(damaged(&[negative(0)]));
     assert_error_whatever_matches(&both, &SegmentError::FieldOverflow, "label and index");

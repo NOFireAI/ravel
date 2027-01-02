@@ -1,0 +1,1133 @@
+# The pre-registered bands of the store fault drill: the cell table of
+# docs/adrs/5567-ingest-budget-refunds-by-shard-piece.md, "Measured first", as
+# a file that scripts/drill/check-store-fault-drill.py reads. The SHA-256 of
+# this file goes on the tracking issue before the first cell runs, and the
+# checker refuses a file with another hash.
+#
+# Every number here is copied from that table. Where its text leaves a figure
+# open, the stricter reading is taken and a comment that starts with "Choice:"
+# says so beside it.
+#
+# Cells M and K are not here. Each searches for a state (M runs a void leg
+# again until the ceiling is shown full, K looks for the rate at which a node
+# is loaded), so their figures are fixed with the runner.
+#
+# Arms: today = --ingest-budget-refund request and 8 logs permits; after =
+# piece and 16; piece_at_8 = piece and 8. A cell with one step has the step
+# "only".
+#
+# [[fault]]   what the proxy is told to do in a cell, arm and step. These
+#             entries are also the list of all cells, arms and steps.
+# [[common]]  a figure that every cell, arm and step has.
+# [[figure]]  a figure of one cell. It replaces a [[common]] one of its name.
+#
+# arm and step are lists: an entry stands for every pair of them. A band is
+# `min` and `max`, both inside it, or `below`, which is outside it. `servers`
+# is on how many of the 3 servers the band must hold. `report = true` is
+# "reported, no band". `computed = true` is a figure the checker works out and
+# refuses as an input. `never = true` allows the value -1 for an event that did
+# not happen. `seconds = [1, 8]` makes one figure for each second, NAME@1 to
+# NAME@8, and `shards` one for each shard, NAME/0@1.
+#
+# Units: MB is 1,000,000 bytes, as in the ADR (its ceiling of 512 MiB is 536.9
+# MB). The gauge is ravel_ingest_buffer_bytes, read every second. A rise is
+# after minus before over the cell, summed over every label that the name here
+# does not fix. Second k of a cell S window is the scrape k seconds after the
+# window opened, and a rate at second k is the rise from scrape k-1 to k.
+#
+# Choice: "a to b" includes a and b, because the table's header calls a figure
+# outside the band a miss. "Under" excludes the edge, "at most" includes it.
+# Choice: a band with no server count beside it must hold on 3 of 3.
+
+# A server is clean when each of these is 0.
+[clean]
+zero = [
+  "ravel_ingest_buffer_shed_total",
+  "ravel_ingest_concurrency_shed_total",
+  "ravel_ingest_deferral_cap_refused_total",
+  "ravel_ingest_pending_ack_shed_total",
+  'ravel_ingest_head_hold_total{outcome="admitted"}',
+  'ravel_ingest_head_hold_total{outcome="refused"}',
+  "ravel_ingest_acknowledged_rows_lost_total",
+  "client_answers_other_than_2xx",
+  "client_dropped_lines",
+]
+
+# Choice: a server refuses when one of these rises. The admitted outcome of the
+# hold is a wait and not a refusal, and a line the client dropped is not one
+# either, so a server can be not clean and still miss a band of "refuses". The
+# ADR says "by the byte budget" where it means the first counter alone.
+[refuses]
+any_above_zero = [
+  "ravel_ingest_buffer_shed_total",
+  "ravel_ingest_concurrency_shed_total",
+  "ravel_ingest_deferral_cap_refused_total",
+  "ravel_ingest_pending_ack_shed_total",
+  'ravel_ingest_head_hold_total{outcome="refused"}',
+]
+
+# A rise of this one stops the run, in any cell, void or not.
+[stop]
+figure = "ravel_ingest_acknowledged_rows_lost_total"
+
+# --- Figures of every cell ---------------------------------------------------
+
+[[common]]
+figure = "ravel_ingest_buffer_shed_total"
+unit = "requests, rise"
+report = true
+source = "definition of clean"
+
+[[common]]
+figure = "ravel_ingest_concurrency_shed_total"
+unit = "requests, rise"
+report = true
+source = "definition of clean"
+
+[[common]]
+figure = "ravel_ingest_deferral_cap_refused_total"
+unit = "writes, rise"
+report = true
+source = "definition of clean"
+
+[[common]]
+figure = "ravel_ingest_pending_ack_shed_total"
+unit = "requests, rise"
+report = true
+source = "definition of clean"
+
+[[common]]
+figure = 'ravel_ingest_head_hold_total{outcome="admitted"}'
+unit = "requests, rise"
+report = true
+source = "definition of clean; cells O, N4, R2 and SS name it as reported"
+
+[[common]]
+figure = 'ravel_ingest_head_hold_total{outcome="refused"}'
+unit = "requests, rise"
+report = true
+source = "definition of clean; cells O, N4 and R2 name it as reported"
+
+[[common]]
+figure = "ravel_ingest_acknowledged_rows_lost_total"
+unit = "rows, rise over every signal and cause"
+max = 0
+servers = 3
+source = "definition of clean, 'does not rise under any cause'; a rise 'in any cell stops the run'; cell FF, 'exactly 0 on 3 of 3 servers in every step'"
+
+[[common]]
+figure = "client_answers_other_than_2xx"
+unit = "answers"
+report = true
+source = "definition of clean, 'the load generator reports 0 answers other than 2xx'"
+
+[[common]]
+figure = "client_dropped_lines"
+unit = "lines"
+report = true
+source = "definition of clean, '0 dropped lines'"
+
+[[common]]
+figure = "clean"
+unit = "1 when clean, else 0"
+computed = true
+report = true
+source = "definition of clean"
+
+[[common]]
+figure = "refuses"
+unit = "1 when a request was refused, else 0"
+computed = true
+report = true
+source = "the [refuses] table above"
+
+# --- A: no fault, 15 min -----------------------------------------------------
+
+[[fault]]
+cell = "A"
+arm = ["today", "after"]
+step = ["only"]
+rules = []
+source = "cell A, 'none, 15 min'"
+
+[[figure]]
+cell = "A"
+arm = ["today", "after"]
+step = ["only"]
+figure = "clean"
+unit = "1 when clean, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell A, 'clean on 3 of 3'; measured 2026-12-27 for today, predicted for after"
+
+[[figure]]
+cell = "A"
+arm = ["today"]
+step = ["only"]
+figure = "gauge_mean"
+unit = "MB"
+min = 40
+max = 50
+servers = 3
+source = "cell A, 'today 40 to 50 MB'; measured 2026-12-27 (44.5 MB)"
+
+[[figure]]
+cell = "A"
+arm = ["after"]
+step = ["only"]
+figure = "gauge_mean"
+unit = "MB"
+min = 28
+max = 42
+servers = 3
+source = "cell A, 'after 28 to 42 MB'; predicted: rebuild by shard of 37 quiet scrapes (36.5 MB)"
+
+[[figure]]
+cell = "A"
+arm = ["after"]
+step = ["only"]
+figure = "ravel_ingest_flush_trigger_deferred_total"
+unit = "triggers, rise"
+max = 0
+servers = 3
+source = "cell A, 'exactly 0 deferred'; predicted: rebuild by shard"
+
+# The one void rule that is not read from the proxy's files: 4.8 or more makes
+# the server void.
+[[figure]]
+cell = "A"
+arm = ["today", "after"]
+step = ["only"]
+figure = "longest_time_a_shard_completed_no_upload"
+unit = "s"
+report = true
+void_from = 4.8
+source = "cell A, 'completes no upload for 4.8 s or longer ... makes the cell void for that server'; predicted: arithmetic, 15 x 0.321 s"
+
+# --- B: no fault, charged bytes ----------------------------------------------
+
+[[fault]]
+cell = "B"
+arm = ["today", "after"]
+step = ["only"]
+rules = []
+source = "cell B, 'none'"
+
+[[figure]]
+cell = "B"
+arm = ["today", "after"]
+step = ["only"]
+figure = "charged_bytes_a_line"
+unit = "bytes"
+min = 600
+max = 700
+servers = 3
+source = "cell B, '600 to 700', 'the same' for after; measured 2026-12-27 (649.8)"
+
+# --- S: one shard stalled for 8 s --------------------------------------------
+
+# Choice: the ADR gives the length of a window and not when it opens. Time zero
+# is the arming of the proxy, so the first window of every fault opens at 0.
+[[fault]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "one_shard_data", window = { start_ms = 0, end_ms = 8000 }, ordinal = "any", held = 1, block = 1, action = { hold = "to_window_end", then = "forward" }, planned = "7 or 8 today, 15 or 16 after" },
+]
+source = "cell S, 'every PUT under one shard's data prefix that starts in an 8 s window is held to its end, then forwarded'"
+
+[[figure]]
+cell = "S"
+arm = ["today"]
+step = ["only"]
+figure = "outcome"
+unit = "one of two outcomes"
+computed = true
+first_refusal = { min = 4.5, max = 6.5 }
+servers = 3
+source = "cell S, 'a first refusal at 4.5 to 6.5 s; or no refusal, with the lines admitted a second ... at zero for 1 s or more inside the window'; predicted: chosen"
+
+[[figure]]
+cell = "S"
+arm = ["after"]
+step = ["only"]
+figure = "outcome"
+unit = "one of two outcomes"
+computed = true
+peak = { min = 160, max = 300 }
+servers = 3
+source = "cell S, 'clean, with a peak of 160 to 300 MB and no second with zero lines admitted; or no refusal, a second with zero lines admitted'; predicted: chosen (218 MB by arithmetic)"
+
+# The after arm's gauge over the today arm's on the same server, both at the
+# last second before the first refusal or the first zero second of either arm.
+[[figure]]
+cell = "S"
+arm = ["after"]
+step = ["only"]
+figure = "gauge_ratio"
+unit = "after / today"
+computed = true
+against = "today"
+max = 0.5
+servers = 3
+source = "cell S, 'at most 0.5 of the gauge of the today arm on the same server'; predicted: chosen (0.31 by arithmetic)"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "first_refusal"
+unit = "s from the opening of the window, -1 for none"
+never = true
+follows = "refuses"
+report = true
+source = "cell S, 'a first refusal', 'both read at the last second before the first refusal'"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+report = true
+source = "cell S, 'the peak gauge reported'; the band of the peak is in the after arm's outcome"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "gauge"
+unit = "MB"
+seconds = [0, 8]
+report = true
+source = "cell S, the gauge 'read at the last second before the first refusal or the first zero second'"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "lines_admitted"
+unit = "lines in the second, ravel_ingest_buffered_items_total of logs"
+seconds = [1, 8]
+report = true
+source = "cell S, 'reported for both arms, by second: the lines admitted'"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "hold_admitted"
+unit = "requests in the second"
+seconds = [1, 8]
+report = true
+source = "cell S, by second, 'both outcomes of ravel_ingest_head_hold_total'"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "hold_refused"
+unit = "requests in the second"
+seconds = [1, 8]
+report = true
+source = "cell S, by second, 'both outcomes of ravel_ingest_head_hold_total'"
+
+# The shards are the four of a default start.
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "shard_queue_depth"
+unit = "messages, ravel_ingest_shard_queue_depth of logs"
+shards = [0, 1, 2, 3]
+seconds = [1, 8]
+report = true
+source = "cell S, by second, 'ravel_ingest_shard_queue_depth by shard'"
+
+# Choice: the ADR says "by shard" for the depth alone; the two rates are taken
+# by shard too.
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "shard_messages_enqueued"
+unit = "messages in the second, ravel_ingest_shard_messages_enqueued_total of logs"
+shards = [0, 1, 2, 3]
+seconds = [1, 8]
+report = true
+source = "cell S, by second, 'the rates of ravel_ingest_shard_messages_enqueued_total'"
+
+[[figure]]
+cell = "S"
+arm = ["today", "after"]
+step = ["only"]
+figure = "shard_messages_processed"
+unit = "messages in the second, ravel_ingest_shard_messages_processed_total of logs"
+shards = [0, 1, 2, 3]
+seconds = [1, 8]
+report = true
+source = "cell S, by second, 'and ravel_ingest_shard_messages_processed_total'"
+
+# --- O: full outage of 3, 4, 5, 6 and 8 s ------------------------------------
+
+[[fault]]
+cell = "O"
+arm = ["today", "after", "piece_at_8"]
+step = ["3s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 3000 }, ordinal = "any", held = 1, block = 1, action = { hold = "to_window_end", then = "forward" }, planned = "28 to 31 today, 36 to 40 after, none given at piece_at_8" },
+]
+source = "cell O, 'every PUT that starts in a window of 3 ... s is held to the window's end, then forwarded'"
+
+[[fault]]
+cell = "O"
+arm = ["today", "after", "piece_at_8"]
+step = ["4s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 4000 }, ordinal = "any", held = 1, block = 1, action = { hold = "to_window_end", then = "forward" }, planned = "28 to 31 today, 48 to 52 after, none given at piece_at_8" },
+]
+source = "cell O, a window of 4 s"
+
+[[fault]]
+cell = "O"
+arm = ["today", "after", "piece_at_8"]
+step = ["5s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 5000 }, ordinal = "any", held = 1, block = 1, action = { hold = "to_window_end", then = "forward" }, planned = "28 to 31 today, 60 to 63 after, none given at piece_at_8" },
+]
+source = "cell O, a window of 5 s"
+
+[[fault]]
+cell = "O"
+arm = ["today", "after", "piece_at_8"]
+step = ["6s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 6000 }, ordinal = "any", held = 1, block = 1, action = { hold = "to_window_end", then = "forward" }, planned = "28 to 31 today, 60 to 63 after, none given at piece_at_8" },
+]
+source = "cell O, a window of 6 s"
+
+[[fault]]
+cell = "O"
+arm = ["today", "after", "piece_at_8"]
+step = ["8s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 8000 }, ordinal = "any", held = 1, block = 1, action = { hold = "to_window_end", then = "forward" }, planned = "28 to 31 today, 60 to 63 after, none given at piece_at_8" },
+]
+source = "cell O, a window of 8 s"
+
+# Choice: the band is judged on each server, and a server that is not clean at
+# a step shorter than its largest clean one is a miss, whatever that largest
+# one is. "The two differ by at most one step" needs no entry: 4 and 5 are
+# adjacent steps, so two arms inside the band cannot differ by more.
+[[figure]]
+cell = "O"
+arm = ["today", "after", "piece_at_8"]
+step = ["every"]
+figure = "largest_clean_step"
+unit = "s, 0 for none"
+computed = true
+min = 4
+max = 5
+servers = 3
+source = "cell O, 'the largest clean step is 4 or 5 s under each rule', 'piece at 8, has the same band'; predicted: arithmetic"
+
+# --- N1: 0.05 of the PUT requests held 5 s and failed ------------------------
+
+# Choice: cells N1 to N4 say "held 5 s and failed" with no status. It is the
+# 503 of cell R1, which has the same hold.
+[[fault]]
+cell = "N1"
+arm = ["today", "after", "piece_at_8"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "any", held = 1, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "24 of 472" },
+]
+source = "cell N1, 'each PUT request held 5 s and failed, share 0.05 (1 in every 20), 18 s'"
+
+[[figure]]
+cell = "N1"
+arm = ["today", "after", "piece_at_8"]
+step = ["only"]
+figure = "clean"
+unit = "1 when clean, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell N1, 'clean on 3 of 3 in all three arms'; predicted: flush-rule model, 400 seeds"
+
+[[figure]]
+cell = "N1"
+arm = ["today"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+min = 150
+max = 470
+servers = 3
+source = "cell N1, 'today 150 to 470 MB'; predicted: flush-rule model, 400 seeds (287 MB, 168 to 438), edges chosen"
+
+[[figure]]
+cell = "N1"
+arm = ["after", "piece_at_8"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+below = 200
+servers = 3
+source = "cell N1, 'after under 200 MB; piece at 8 under 200 MB'; predicted: flush-rule model, 400 seeds (117 MB, 85 to 168), edge chosen"
+
+# --- N2: 0.20 ----------------------------------------------------------------
+
+[[fault]]
+cell = "N2"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "any", held = 4, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "112 of 561" },
+]
+source = "cell N2, 'the same at 0.20 (4 in every 20)'"
+
+[[figure]]
+cell = "N2"
+arm = ["today"]
+step = ["only"]
+figure = "refuses"
+unit = "1 when a request was refused, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell N2, 'today refuses on 3 of 3'; predicted: flush-rule model, 400 of 400 runs"
+
+[[figure]]
+cell = "N2"
+arm = ["after"]
+step = ["only"]
+figure = "clean"
+unit = "1 when clean, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell N2, 'after clean on 3 of 3'; predicted: flush-rule model, 400 seeds"
+
+[[figure]]
+cell = "N2"
+arm = ["after"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+below = 470
+servers = 3
+source = "cell N2, 'peak under 470 MB'; predicted: flush-rule model, 400 seeds (303 MB, 228 to 386), edge chosen"
+
+[[figure]]
+cell = "N2"
+arm = ["after"]
+step = ["only"]
+figure = "queued_flushes_highest"
+unit = 'flushes, ravel_ingest_queued_flushes{signal="logs"}'
+max = 64
+servers = 3
+source = "cell N2, 'ravel_ingest_queued_flushes{signal=\"logs\"} at most 64'; predicted: flush-rule model"
+
+# --- N3: 0.30 ----------------------------------------------------------------
+
+[[fault]]
+cell = "N3"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "any", held = 6, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "192 of 641" },
+]
+source = "cell N3, 'the same at 0.30 (6 in every 20)'"
+
+# Choice: the band column has "none for after; reported" and is silent about
+# today, for which the table expects "refuses". An expectation is not a band, so
+# `refuses` is reported for today and not judged.
+[[figure]]
+cell = "N3"
+arm = ["after"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+report = true
+source = "cell N3, 'none for after; reported', expected 461 MB at the median; predicted: flush-rule model, 400 seeds"
+
+# --- N4: 0.05, 0.10 and 0.20 for 180 s ---------------------------------------
+
+[[fault]]
+cell = "N4"
+arm = ["today", "after", "piece_at_8"]
+step = ["0.05"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 180000 }, ordinal = "any", held = 1, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "236 of 4,722" },
+]
+source = "cell N4, '0.05 ... for 180 s (1 ... in every 20)'"
+
+[[fault]]
+cell = "N4"
+arm = ["today", "after", "piece_at_8"]
+step = ["0.10"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 180000 }, ordinal = "any", held = 2, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "498 of 4,984" },
+]
+source = "cell N4, '0.10 ... for 180 s (... 2 ... in every 20)'"
+
+[[fault]]
+cell = "N4"
+arm = ["today", "after", "piece_at_8"]
+step = ["0.20"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 180000 }, ordinal = "any", held = 4, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "1,121 of 5,607" },
+]
+source = "cell N4, '0.20 for 180 s (... 4 in every 20)'"
+
+# Choice: the band column has no band for today at 0.05 and is silent at 0.10 and
+# 0.20, for which the table expects 90 and 100 of 100 runs to refuse. An
+# expectation is not a band, so `refuses` is reported for today at all three
+# steps. At 0.10 a band of 3 on 3 would miss by chance in about 27 runs of 100.
+[[figure]]
+cell = "N4"
+arm = ["after"]
+step = ["0.05", "0.10", "0.20"]
+figure = "clean"
+unit = "1 when clean, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell N4, 'after: clean on 3 of 3 at all three'; predicted: flush-rule model, 100 seeds"
+
+[[figure]]
+cell = "N4"
+arm = ["after"]
+step = ["0.05", "0.10", "0.20"]
+figure = "gauge_peak"
+unit = "MB"
+below = 480
+servers = 3
+source = "cell N4, 'peak under 480 MB'; predicted: flush-rule model, 100 seeds (highest 423 MB), edge chosen"
+
+[[figure]]
+cell = "N4"
+arm = ["piece_at_8"]
+step = ["0.05"]
+figure = "ravel_ingest_buffer_shed_total"
+unit = "requests, rise"
+max = 0
+servers = 3
+source = "cell N4, piece at 8 at 0.05, 'ravel_ingest_buffer_shed_total does not rise on 3 of 3'; predicted: flush-rule model, 100 seeds"
+
+[[figure]]
+cell = "N4"
+arm = ["piece_at_8"]
+step = ["0.05"]
+figure = "gauge_peak"
+unit = "MB"
+below = 280
+servers = 3
+source = "cell N4, piece at 8 at 0.05, 'the peak is under 280 MB'; predicted: flush-rule model, 100 seeds (highest 220 MB), edge chosen"
+
+[[figure]]
+cell = "N4"
+arm = ["piece_at_8"]
+step = ["0.10", "0.20"]
+figure = "gauge_peak"
+unit = "MB"
+report = true
+source = "cell N4, piece at 8, 'at 0.10 and 0.20 the arm is reported with no band'"
+
+[[figure]]
+cell = "N4"
+arm = ["today"]
+step = ["0.05", "0.10", "0.20"]
+figure = "gauge_peak"
+unit = "MB"
+report = true
+source = "cell N4, 'today at 0.05: reported with no band', expected 377 MB (317 to 536); no peak is given for 0.10 and 0.20"
+
+# Choice: the ADR names the three steps and no arm for this figure, so it is
+# reported in all three arms.
+[[figure]]
+cell = "N4"
+arm = ["today", "after", "piece_at_8"]
+step = ["0.05", "0.10", "0.20"]
+figure = "queued_flushes_highest"
+unit = 'flushes, ravel_ingest_queued_flushes{signal="logs"}'
+report = true
+source = "cell N4, 'the highest ravel_ingest_queued_flushes{signal=\"logs\"} are reported at all three steps'"
+
+[[figure]]
+cell = "N4"
+arm = ["after"]
+step = ["0.05", "0.10", "0.20"]
+figure = "scrape_intervals_of_20_s_with_deferred_triggers"
+unit = "intervals"
+report = true
+source = "'Which result changes the design', 'deferred triggers in more than one 20 s scrape interval'"
+
+[[figure]]
+cell = "N4"
+arm = ["after"]
+step = ["0.05", "0.10", "0.20"]
+figure = "objects_over_1.2_MB"
+unit = "objects"
+report = true
+source = "'Which result changes the design', 'or objects over 1.2 MB'"
+
+# --- R1: the shares measured on C --------------------------------------------
+
+[[fault]]
+cell = "R1"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "first", held = 4, block = 25, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "72 of 449" },
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "retry", held = 3, block = 13, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "21 to 23 of 93" },
+]
+source = "cell R1, 'first request is held with share 0.16 (4 in every 25) and a retry with 0.23 (3 in every 13); 5 s, then 503; 18 s'; measured 2026-12-27 for the shares"
+
+[[figure]]
+cell = "R1"
+arm = ["today"]
+step = ["only"]
+figure = "refuses"
+unit = "1 when a request was refused, else 0"
+computed = true
+min = 1
+servers = 2
+source = "cell R1, 'today refuses on at least 2 of 3'; predicted: generative replay, 198 of 200 runs"
+
+[[figure]]
+cell = "R1"
+arm = ["today"]
+step = ["only"]
+figure = "refused_requests"
+unit = "requests, sum of the counters of [refuses]"
+computed = true
+report = true
+source = "cell SS, 'the refused requests ... are reported beside those of cell R1's today arm'"
+
+[[figure]]
+cell = "R1"
+arm = ["today"]
+step = ["only"]
+figure = "client_dropped_lines"
+unit = "lines"
+report = true
+note_when_all_below = 289144
+note = "all three today servers dropped fewer lines than half of C's 578,288: the after result is reported as \"a fault at the shares measured on C\" and not as the event"
+source = "cell R1, 'when all three today servers dropped under 289,144 lines'; predicted: chosen"
+
+[[figure]]
+cell = "R1"
+arm = ["after"]
+step = ["only"]
+figure = "clean"
+unit = "1 when clean, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell R1, 'after clean on 3 of 3'; predicted: generative replay, 200 seeds"
+
+[[figure]]
+cell = "R1"
+arm = ["after"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+below = 445
+servers = 3
+source = "cell R1, 'peak under 445 MB'; predicted: generative replay, 200 seeds (highest 381 MB), plus a sixth, chosen"
+
+[[figure]]
+cell = "R1"
+arm = ["after"]
+step = ["only"]
+figure = "ravel_ingest_flush_trigger_deferred_total"
+unit = "triggers, rise"
+max = 0
+servers = 2
+other_servers_max = 102
+source = "cell R1, '0 deferred triggers on at least 2 of 3 servers and at most 102 on the third'; predicted: generative replay, 200 seeds"
+
+# --- R1c: the same held count in 8 s -----------------------------------------
+
+# Choice: "a retry with 0.23" has no block beside it here. It is the 3 in every
+# 13 of cell R1.
+[[fault]]
+cell = "R1c"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 8000 }, ordinal = "first", held = 9, block = 25, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "72 of about 200" },
+  { key = "every", window = { start_ms = 0, end_ms = 8000 }, ordinal = "retry", held = 3, block = 13, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "not planned" },
+]
+source = "cell R1c, 'share 0.36 (9 in every 25) and a retry with 0.23, in an 8 s window; 5 s, then 503'; measured 2026-12-27 for the 8 s"
+
+[[figure]]
+cell = "R1c"
+arm = ["today", "after"]
+step = ["only"]
+figure = "refused_requests"
+unit = "requests, sum of the counters of [refuses]"
+computed = true
+report = true
+source = "cell R1c, band 'none', 'the refused requests ... are reported'"
+
+[[figure]]
+cell = "R1c"
+arm = ["today", "after"]
+step = ["only"]
+figure = "client_dropped_lines"
+unit = "lines"
+report = true
+source = "cell R1c, band 'none', 'the lines dropped beside 578,288'"
+
+[[figure]]
+cell = "R1c"
+arm = ["today", "after"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+report = true
+source = "cell R1c, band 'none', 'the peak'"
+
+[[figure]]
+cell = "R1c"
+arm = ["today", "after"]
+step = ["only"]
+figure = "ravel_ingest_flush_trigger_deferred_total"
+unit = "triggers, rise"
+report = true
+source = "cell R1c, band 'none', 'the deferred triggers'"
+
+# --- R2: heavier shares ------------------------------------------------------
+
+[[fault]]
+cell = "R2"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "first", held = 5, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "112 of 449" },
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "retry", held = 7, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "60 of 172" },
+]
+source = "cell R2, 'first request 0.25 (5 in every 20), retry 0.35 (7 in every 20); 5 s, then 503; 18 s'"
+
+[[figure]]
+cell = "R2"
+arm = ["today"]
+step = ["only"]
+figure = "refuses"
+unit = "1 when a request was refused, else 0"
+computed = true
+min = 1
+servers = 3
+source = "cell R2, 'today refuses on 3 of 3'; predicted: generative replay, 20 seeds"
+
+# Choice: "after: reported" names no figure. These are the ones the table gives
+# an expected value for. The flushes open are ravel_ingest_queued_flushes, the
+# series the hold's limit is compared with.
+[[figure]]
+cell = "R2"
+arm = ["after"]
+step = ["only"]
+figure = "gauge_peak"
+unit = "MB"
+report = true
+source = "cell R2, 'after: reported', expected 393 (326 to 502) MB; predicted: generative replay, 20 seeds"
+
+[[figure]]
+cell = "R2"
+arm = ["after"]
+step = ["only"]
+figure = "ravel_ingest_flush_trigger_deferred_total"
+unit = "triggers, rise"
+report = true
+source = "cell R2, 'after: reported', expected 52 (0 to 270) deferred; predicted: generative replay, 20 seeds"
+
+[[figure]]
+cell = "R2"
+arm = ["after"]
+step = ["only"]
+figure = "queued_flushes_highest"
+unit = 'flushes, ravel_ingest_queued_flushes{signal="logs"}'
+report = true
+source = "cell R2, 'after: reported', expected 50 (44 to 59) flushes open; predicted: generative replay, 20 seeds"
+
+# --- T: shares for 13 s, then a stall of 5 s ---------------------------------
+
+# Choice: the ADR gives cell T no end of a held request in the first 13 s, and
+# "held 5 s" for the last 5 s. Both are held 5 s and answered 503, as in R2,
+# whose retry share this is.
+[[fault]]
+cell = "T"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 13000 }, ordinal = "first", held = 4, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "65 of 324" },
+  { key = "every", window = { start_ms = 0, end_ms = 13000 }, ordinal = "retry", held = 7, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "35 of 100" },
+  { key = "every", window = { start_ms = 13000, end_ms = 18000 }, ordinal = "any", held = 1, block = 1, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "every PUT request of 5 s" },
+]
+source = "cell T, 'first request 0.20 (4 in every 20) and retry 0.35 for 13 s, then every PUT held 5 s'; the 7 in every 20 from 'When a cell is void'"
+
+[[figure]]
+cell = "T"
+arm = ["today", "after"]
+step = ["only"]
+figure = "refused_input_lines"
+unit = "lines in the requests the server refused"
+report = true
+source = "cell T, band 'none', 'the refused input ... reported for both'"
+
+[[figure]]
+cell = "T"
+arm = ["today", "after"]
+step = ["only"]
+figure = "client_dropped_lines"
+unit = "lines"
+report = true
+source = "cell T, band 'none', 'the lines the client dropped are reported for both'"
+
+# --- FF: every PUT fails -----------------------------------------------------
+
+# The arms are "refund by piece at 8 and at 16 permits", so there is no today
+# arm here.
+[[fault]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 8000 }, ordinal = "any", held = 1, block = 1, action = { hold = { hold_ms = 20 }, then = { status = 503 } }, planned = "every PUT request in the window" },
+]
+source = "cell FF, 'every PUT request is answered 503 after 20 ms, for 8 ... s'"
+
+[[fault]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["20s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 20000 }, ordinal = "any", held = 1, block = 1, action = { hold = { hold_ms = 20 }, then = { status = 503 } }, planned = "every PUT request in the window" },
+]
+source = "cell FF, the 20 s step"
+
+[[fault]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["40s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 40000 }, ordinal = "any", held = 1, block = 1, action = { hold = { hold_ms = 20 }, then = { status = 503 } }, planned = "every PUT request in the window" },
+]
+source = "cell FF, the 40 s step"
+
+[[fault]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["120s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 120000 }, ordinal = "any", held = 1, block = 1, action = { hold = { hold_ms = 20 }, then = { status = 503 } }, planned = "every PUT request in the window, about 69 a second at piece_at_8 and 148 after" },
+]
+source = "cell FF, the 120 s step"
+
+[[fault]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["no_answer_90s"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 90000 }, ordinal = "any", held = 1, block = 1, action = { hold = { hold_ms = 25000 }, then = "close" }, planned = "every PUT request in the window" },
+]
+source = "cell FF, 'every PUT request that starts in a window of 90 s is held 25 s and closed with no answer'"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s", "no_answer_90s"]
+figure = "flushes_abandoned"
+unit = "flushes, rise of the ravel_ingest_abandoned_*_total counters"
+max = 0
+servers = 3
+source = "cell FF, 'flushes abandoned ... exactly 0 on 3 of 3 servers in every step'; predicted: the code's rule"
+
+# Choice: "requests sent to the store" are PUT requests, as in the planned
+# column, over the last 60 s of the window.
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8"]
+step = ["120s"]
+figure = "put_requests_a_second_after_60_s"
+unit = "PUT requests a second"
+min = 50
+max = 90
+servers = 3
+source = "cell FF, 'after the first 60 s of the 120 s step: 50 to 90 at 8 permits'; predicted: models/ff_time.py, band chosen"
+
+[[figure]]
+cell = "FF"
+arm = ["after"]
+step = ["120s"]
+figure = "put_requests_a_second_after_60_s"
+unit = "PUT requests a second"
+min = 110
+max = 190
+servers = 3
+source = "cell FF, 'after the first 60 s of the 120 s step: ... 110 to 190 at 16'; predicted: models/ff_time.py, band chosen"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s", "no_answer_90s"]
+figure = "refused_requests"
+unit = "requests, sum of the counters of [refuses]"
+computed = true
+report = true
+source = "cell FF, 'reported, no band: refused requests'"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s", "no_answer_90s"]
+figure = "first_refusal_by_the_byte_budget"
+unit = "s from the opening of the window, -1 for none"
+never = true
+follows = "ravel_ingest_buffer_shed_total"
+report = true
+source = "cell FF, 'reported, no band ... which limit refused first (byte budget or hold)'"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s", "no_answer_90s"]
+figure = "first_refusal_by_the_hold"
+unit = "s from the opening of the window, -1 for none"
+never = true
+follows = 'ravel_ingest_head_hold_total{outcome="refused"}'
+report = true
+source = "cell FF, 'reported, no band ... which limit refused first (byte budget or hold)'"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s", "no_answer_90s"]
+figure = "recovery_to_last_commit"
+unit = "s"
+report = true
+source = "cell FF, 'the time from the store's recovery to the last commit of a flush that was open in the fault'"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s"]
+figure = "window_end_to_last_data_put"
+unit = "s"
+report = true
+source = "'Which result changes the design', FF, 'from the end of the step's window to the first successful data PUT of the last flush that was open in the window', 'in any fast step'"
+
+[[figure]]
+cell = "FF"
+arm = ["piece_at_8", "after"]
+step = ["8s", "20s", "40s", "120s", "no_answer_90s"]
+figure = "queued_flushes_highest"
+unit = 'flushes, ravel_ingest_queued_flushes{signal="logs"}'
+report = true
+source = "cell FF, 'the highest ravel_ingest_queued_flushes'"
+
+# --- H: one of two tenants stalled -------------------------------------------
+
+# Choice: the ADR names no arm and has an expectation column for both, so both
+# run. "Hang" has no length or end there: a held request is held to the end of
+# the 60 s window and then forwarded, as in cells S and O.
+[[fault]]
+cell = "H"
+arm = ["today", "after"]
+step = ["only"]
+rules = [
+  { key = "one_tenant", window = { start_ms = 0, end_ms = 60000 }, ordinal = "any", held = 10, block = 20, action = { hold = "to_window_end", then = "forward" }, planned = "half of the stalled tenant's PUT requests, no count" },
+]
+source = "cell H, 'only one tenant's keys hang with share 0.50 (10 in every 20), 60 s'"
+
+[[figure]]
+cell = "H"
+arm = ["today", "after"]
+step = ["only"]
+figure = "healthy_tenant_refused_requests"
+unit = "requests"
+report = true
+source = "cell H, band 'none', 'the healthy tenant's refusals'"
+
+[[figure]]
+cell = "H"
+arm = ["today", "after"]
+step = ["only"]
+figure = "stalled_tenant_unwritten_highest"
+unit = "MB charged"
+report = true
+source = "cell H, band 'none', 'the stalled tenant's unwritten rows', compared with half the ceiling in 'Which result changes the design'"
+
+# --- SS: the faults of R1 and R2 with piece at 8 -----------------------------
+
+[[fault]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r1", "r1_store_scheduling"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "first", held = 4, block = 25, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "72 of 449" },
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "retry", held = 3, block = 13, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "21 to 23 of 93" },
+]
+source = "cell SS, 'cell R1's fault ... once without and once with --store-scheduling'"
+
+[[fault]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r2", "r2_store_scheduling"]
+rules = [
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "first", held = 5, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "112 of 449" },
+  { key = "every", window = { start_ms = 0, end_ms = 18000 }, ordinal = "retry", held = 7, block = 20, action = { hold = { hold_ms = 5000 }, then = { status = 503 } }, planned = "60 of 172" },
+]
+source = "cell SS, 'cell R2's fault is run the same way and reported'"
+
+[[figure]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r1", "r1_store_scheduling"]
+figure = 'ravel_ingest_head_hold_total{outcome="refused"}'
+unit = "requests, rise"
+max = 0
+servers = 3
+source = "cell SS, 'the refused outcome ... does not rise on 3 of 3 servers in both R1 arms'; predicted: generative replay, 200 seeds"
+
+[[figure]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r1", "r1_store_scheduling", "r2", "r2_store_scheduling"]
+figure = "hold_held_seconds"
+unit = "s, rise of ravel_ingest_head_hold_seconds_sum"
+report = true
+source = "cell SS, 'the held seconds ... are reported'"
+
+[[figure]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r1", "r1_store_scheduling", "r2", "r2_store_scheduling"]
+figure = "queued_flushes_highest"
+unit = 'flushes, ravel_ingest_queued_flushes{signal="logs"}'
+report = true
+source = "cell SS, 'the highest ravel_ingest_queued_flushes{signal=\"logs\"} are reported'"
+
+[[figure]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r1", "r1_store_scheduling", "r2", "r2_store_scheduling"]
+figure = "refused_requests"
+unit = "requests, sum of the counters of [refuses]"
+computed = true
+report = true
+source = "cell SS, 'the refused requests ... are reported beside those of cell R1's today arm'"
+
+[[figure]]
+cell = "SS"
+arm = ["piece_at_8"]
+step = ["r1", "r1_store_scheduling", "r2", "r2_store_scheduling"]
+figure = "client_dropped_lines"
+unit = "lines"
+report = true
+source = "cell SS, 'the client's dropped lines are reported beside those of cell R1's today arm'"

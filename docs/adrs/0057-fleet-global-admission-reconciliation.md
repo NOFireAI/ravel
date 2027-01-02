@@ -129,7 +129,8 @@ lets a prior snapshot expire, see §5) rather than writing an empty
 snapshot for every tenant it has never seen -- most processes see most
 tenants never, and this avoids an all-processes-times-all-tenants object
 count. (ADR-0069 reversed the premise this rests on; see the 2026-09-23
-amendment at the end of this ADR.)
+amendment at the end of this ADR. The 2027-01-01 amendment stops the write for
+a tenant that a process has seen and that has been idle for an hour.)
 
 ### 2. Reconciliation read and the local soft threshold
 
@@ -198,7 +199,8 @@ rather than being reallocated to a busy sibling; making the split
 demand-aware is left to a future ADR if that waste is ever shown to
 matter in practice, and nothing here blocks it -- this is a private
 helper internal to reconciliation, not a wire-format or hot-path
-commitment.
+commitment. (The 2027-01-01 amendment takes a process out of `N` for a tenant
+that has been idle on it for an hour.)
 
 ### 3. Staleness: fail closed on caps, not on flow
 
@@ -271,6 +273,9 @@ operator sizing a hard business cap does not need to pad it materially to
 absorb reconciliation lag. An operator who needs a tighter bound can
 configure a shorter `R`; this trades reconciliation request volume for a
 smaller overshoot window, a knob this ADR exposes rather than hard-codes.
+
+(The 2027-01-01 amendment adds a second case to the rate-cap bound: a process
+that resumes an idle tenant.)
 
 (This sizing is expressed purely in fleet size `N` and omits the per-cycle
 `2 * T * S` term the loop actually pays; see the 2026-09-23 amendment at the
@@ -458,3 +463,142 @@ justification, so the next person to size this loop starts from what it costs
 rather than from an argument that has not been true since ADR-0069 landed.
 Bounding the loop is issue #1922's remaining half and belongs with the
 ADR-0069 follow-up, not here.
+
+## Amendment (2027-01-01): a process sends nothing for a tenant that is idle on it
+
+<!-- amendment-applies: sections="1. Per-process usage snapshot|2. Reconciliation read and the local soft threshold|4. The reconciliation interval `R` and the overshoot bound" pointer="2027-01-01 amendment" -->
+
+Built in #5890. The tests are in `crates/ravel-ingest/src/reconcile.rs`:
+`an_idle_tenant_sends_no_request_with_and_without_a_sibling`,
+`the_idle_hour_ends_exactly_one_hour_after_the_first_quiet_cycle`,
+`a_clock_that_steps_back_does_not_make_a_tenant_idle_early`,
+`a_traces_only_tenant_with_gaps_stays_in_its_siblings_n`,
+`a_failed_last_put_restarts_the_idle_hour`,
+`a_failed_sibling_read_does_not_restart_the_idle_hour`,
+`a_quiet_signal_is_reconciled_while_its_tenant_sends_another`,
+`a_process_idle_under_a_full_fleet_admits_a_new_series_on_resume`,
+`one_process_that_resumes_beside_an_active_one_stays_within_twice_the_cap`,
+`two_processes_idle_since_the_same_cycle_resume_with_equal_shares`,
+`a_tenant_with_only_rejected_requests_becomes_idle`,
+`a_tenant_with_a_rate_share_of_zero_does_not_become_idle`,
+`a_tenant_with_a_creation_share_of_zero_does_not_become_idle` and
+`the_first_cycle_after_a_resume_reports_each_byte_once`.
+
+### Why
+
+A process reconciles each (tenant, signal) it has ever served until it
+restarts, one PUT and one LIST per cycle. For a tenant that stopped sending,
+that is 8,640 of each a day per signal and process: $0.0864 a day at the
+reference prices of the cost guide, modeled, plus one GET per cycle for each
+live sibling. The interval is jittered upward, so the counts are upper bounds.
+It buys nothing for the count caps, where a zero snapshot and no snapshot are
+the same to a reader. For the rate caps it costs the active processes a share,
+because `N` counts the idle one.
+
+### Decision
+
+A tenant is **idle on a process** when all of these held at each reconcile
+cycle of the last hour:
+
+- its active series and active streams are zero;
+- no byte was admitted and no identity created since the cycle before;
+- the last snapshot PUT of each of its signals succeeded, and carried zeros;
+- none of its rate shares is zero. A cap below `N` per second gives a share of
+  zero, which refills nothing. Only a cycle can raise it, and a rejected
+  request does not start one.
+
+For such a tenant the cycle sends no PUT and no LIST. The first cycle after an
+admitted byte reconciles it again. The process keeps the tenant's state, so
+ADR-0069's exclusion from eviction stands.
+
+When a tenant becomes idle, its thresholds are set as follows:
+
+- **Rate caps** keep the share that the last cycle set.
+- **Count caps** go back to the configured caps, which is what a process that
+  starts enforces. The last cycle's value must not be kept: while the siblings
+  hold the tenant at its cap, the threshold of a process with no active series
+  is zero. Hours later the siblings' series have aged out, and the process
+  would still reject each new series until its next cycle. A client does not
+  send rejected items again, so those samples would be lost.
+
+The rule is per tenant and not per signal, because `N` and the rate buckets
+are per tenant. The hour is `ACTIVE_EPOCH_NS`. It is there for a tenant that
+sends only traces: spans have no count cap, so its only sign of life is
+admitted bytes, and without a hold each gap longer than one cycle would take
+the process out of `N` and put it back, and every sibling's share with it.
+
+For metrics and logs the requests stop 2 to 3 hours after the last sample: an
+identity stays active for 1 to 2 hours, and the idle hour follows. For a tenant
+that sends only traces they stop after one hour.
+
+### What it gives up
+
+The reverse of section 2's cost: an idle process's share is used by its
+siblings, so for a short time after it resumes the fleet can exceed a cap. The
+bounds below are on the sustained rate; burst tokens come on top, as they do
+today.
+
+- **Some processes resume, others are active.** The active ones already share
+  the whole cap, and each that resumes starts with the rate it kept, which is
+  at most the configured cap. So with `k` processes resuming the fleet's rate
+  is at most `1 + k` times the cap: twice the cap for one. It lasts until each
+  has seen the others' snapshots, two cycles at most.
+- **Every process resumes at once.** Each starts with the rate it kept.
+  When they went idle within the same `2 * R`, those are the equal shares and
+  add up to the cap. The first to cycle then sees only stale snapshots and
+  takes the whole cap until its next cycle: 1.5 times the cap for two
+  processes. When they went idle one after another, a later one kept
+  a larger share, and the sum is at most `N` times the cap. It lasts until
+  each has seen the others' snapshots, two cycles at most.
+- **Count caps.** The process enforces the configured cap, which the siblings
+  may have filled. What it admits before its next cycle is bounded by that cap
+  and by the series-creation rate and burst it holds, and stays counted until
+  the epochs rotate it out.
+
+None of these is a new worst case. A process that starts enforces the full
+configured caps until its first cycle, so a restart of the whole fleet has the
+`N`-times case today.
+
+Three smaller effects:
+
+- `ravel_admission_reconciliation_siblings_observed` counts the siblings that
+  are not idle on a tenant that this process reconciles. It can read 0 on a
+  healthy fleet: when every tenant is idle, and when each tenant's traffic
+  stays on one process. So zero alone is no longer a sign of a fault. The
+  observability guide tells operators to alert on it, and the implementation
+  changes that text in the same commit. It also adds the resume case to the
+  list in the admission guide of when a fleet can exceed a cap.
+- The snapshots of dead processes are reaped by a process that lists the
+  prefix. Under an idle tenant they stay until the tenant resumes.
+- During a rolling upgrade an older process still sends its zero snapshots and
+  is counted in `N`. That is today's behaviour, and no format changes.
+
+### What it does not do
+
+It saves nothing for a tenant that sends all day, so the admission row of the
+cost guide's worked example stays as it is. The cost still grows with the
+active tenants and the processes.
+
+### Rejected
+
+- **Send the PUT and skip only the LIST.** It keeps `N` as it is, so
+  there is no overshoot, and it removes half the cost. It also leaves the idle
+  process's share unused. This is the fallback if the overshoot under "What it
+  gives up" is not acceptable.
+- **Send zero snapshots on a slower cadence.** A reader drops a snapshot older
+  than `2 * R`, so a slow writer would go in and out of `N`.
+- **Drop the thresholds to zero, or to an `N`-th of the cap, on resume.** Zero
+  refuses a tenant's first write after a pause. An `N`-th needs an `N` the
+  process no longer knows.
+- **Apply the rule without the hour.** See above, the tenant that sends only
+  traces.
+
+### Proof the implementation owes
+
+Exact request counts per cycle on `MemoryStore`: an active tenant, one idle
+for less than an hour and one idle for longer, with and without siblings. A
+traces-only tenant with a request every 30 seconds stays in `N` throughout. A
+failed last PUT keeps the tenant reconciling. A process that became idle while
+its siblings held the tenant at its cap admits a new series on resume, before
+its next cycle. And the rate the fleet admits in the two resume cases above,
+with both numbers pinned.

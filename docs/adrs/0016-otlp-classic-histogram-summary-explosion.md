@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-2708, ADR-5698 (when implemented)
+Amended-by: ADR-2708, ADR-5698
 
 ## Context
 
@@ -165,8 +165,9 @@ of one data point, and it applies to a delta point as well: `le` buckets are
 cumulative in `le`, not in time. Nothing is added from one data point to the
 next.
 
-The gate is closed by default, and no server opens it before #5721. While it is
-closed a delta point is rejected with `UnsupportedTemporality`, as the Decision
+The gate is closed by default, and no server opens it before #5721. (Since #5721
+`ravel-server` opens it while `rseg` 8 is active; see the server gate amendment in
+ADR-5698.) While it is closed a delta point is rejected with `UnsupportedTemporality`, as the Decision
 says, and the rejection names the reason. Unspecified temporality is rejected
 with the gate open or closed. Summaries carry no temporality and do not change.
 

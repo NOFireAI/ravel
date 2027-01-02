@@ -191,15 +191,15 @@ landed on a healthy Pi, the timing tripwire cleared it at 0.001s, and an
 arch stanza in the same spec killed it 24 seconds in, turning a slow build
 into a lost one and a redispatch.
 
-Name the fallback pool, whatever hosts the scheduler falls back to, as
-"will fail the floor": the spec cannot see which host it gets or how much
-of its disk is free, so plan for a task that lands there to end with the
-EXECUTOR BELOW FLOOR report below and a redispatch, not a result. A
-fallback host with room passes the guard and runs the task; the plan just
-does not count on it. That stays the rule until claude-fleet ships a hard
-`label_selector` with no fallback, or executor-published `disk_gb` and
-`mem_gb` labels the selector can bound on (ADR-4034 D2). The floor, not an
-arch stanza, is what stops a task on a host it cannot finish on.
+The floors are what keep a task off a host it cannot finish on, not an arch
+stanza. `bin/agent-cli dispatch` passes `disk_floor_gb` and a memory floor
+to the fleet as `min_disk_gb` and `min_mem_gb`. Only a host that last
+reported that much free claims the task, with no fallback, and the task
+stays queued until one does. The memory floor is 12 GiB for the executor
+and merge tiers and 0 for script-only; a spec that needs another value
+carries a `mem_floor_gb: <N>` line in its head. The headroom guard below
+stays, because another task can fill the disk between the host's report and
+the first build.
 
 Keep the DEGRADED-BOX tripwire, which tests a different proposition: it
 fires on a box where `git config` takes 30 seconds or more, the one that
@@ -244,8 +244,8 @@ directory:
     <the output of `nproc`>
 
 `bin/agent-cli task` classifies that report as `below-floor`, which the
-orchestrator redispatches to a larger host instead of reading it as a
-failure. The reason for the floor: a cold merge-tier gate (`scripts/gates.sh
+orchestrator redispatches as-is instead of reading it as a failure: the
+host had the room when it claimed the task. The reason for the floor: a cold merge-tier gate (`scripts/gates.sh
 -p`, the executor's gate before ADR-4034) writes 54 to 70 GB of target
 when its closure runs no feature lane, and from about 93 GB to more than
 188 GB when it reaches the sql, flight-sql, esql and ravel-bench lanes
@@ -261,9 +261,9 @@ for the closure: 70 when the merge `--dry-run` reaches no feature lane,
 200 when it reaches the sql, flight-sql, esql or ravel-bench lanes. For a
 script-only task whose gate builds nothing, 10. The executor's 40 and 60
 are the ADR's predicted floors, not a measurement.
-The floor is the hard stop because the spec does
-not choose the host, and a higher floor would turn a smaller healthy host
-into a lost dispatch. So the floor does not prove a feature-lane gate will fit,
+The floor picks the host, so a higher one costs waiting: the task stays
+queued until a host with that much free reports. Keep it at what the gate
+needs. It does not prove a feature-lane gate will fit,
 and short of the headroom the run needs, it dies mid-link with a fake
 compiler error. A spec whose `--dry-run` lists those lanes therefore tells
 the executor to run `df -h .` right after any link failure, before

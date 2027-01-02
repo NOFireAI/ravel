@@ -42,8 +42,8 @@ The renderer can attach only these label keys: `tenant_hash`, `signal`,
 `mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `shard`,
 `cache`, `tier`, `intent`, `kind`, `outcome`, `allocator`, `stat`,
 `component`, `class`, `carrier`, `gate`, `site`, `worker`, `family`,
-`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, `task`, and
-`sent`, thirty-one in all; a build with the `agents` feature adds `list` and
+`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, `task`, `sent`,
+and `put`, thirty-two in all; a build with the `agents` feature adds `list` and
 `cap`, which the [Ravel Agents capacity](#ravel-agents-capacity) section names.
 Some keys split more than one family:
 
@@ -66,6 +66,7 @@ Some keys split more than one family:
 | `worker` | The tokio runtime's per-worker busy counter, bounded by the runtime's fixed worker count. |
 | `level` | The scrub counters by which part of the commit lineage a target came from (`l0`, `l1` or `rewrite`). |
 | `cause` | `ravel_ingest_acknowledged_rows_lost_total` by why the rows were lost, eleven values listed under [the acknowledged-loss alert](#the-acknowledged-loss-alert). `ravel_ingest_provisioning_read_failures_total` by `store` or `decode`. |
+| `put` | `ravel_ingest_flush_store_requests_total` only, by which of a flush's two store calls sent the request: `data` or `commit`. |
 | `shard` | The per-shard ingest skew family only, beside `mode` and `signal` and never beside `tenant_hash`. |
 | `family` | The [format-floor families](#format-floors-ravel_format_floor_) only, by format family: `rseg`, `rlog` or `rspan`. |
 
@@ -248,6 +249,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_data_puts_manual_total` | Data objects put by flushes opened by an explicit, shutdown, or drop-path drain. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
 | `ravel_ingest_data_put_bytes_manual_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_manual_total`: each object's size, once. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
+| `ravel_ingest_flush_store_requests_total` | HTTP requests sent inside the flushes' two store calls, by `put`: `data` is the PUT of the data object, `commit` the publish of the commit record. Both render for every signal, from 0. It counts requests, not calls and not retries: a call the store client sent three times adds 3, where `ravel_ingest_put_retries_total` counts only the calls ingest itself made again. `commit` includes the GET that reads the stored record back when the commit PUT finds its key taken. On S3 and Azure a create that settles a conflict with a HEAD counts that HEAD too, under either `put`, so a second request is not always a retry. Left out are the other requests a flush can cause, such as a read of the provisioning record, and the requests of every other writer. A call is added when it ends, whether it succeeded, failed or was cut off at the flush deadline, so a call still waiting for its answer is not in the figure yet. |
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned because a PUT did not land before the flush's deadline, because the store refused it for good, or because the retries `--flush-put-retry-max-attempts` allows ran out. |
 | `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
@@ -258,10 +260,11 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header), `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ) or `required` (`--required-ingest-mode strict` made strict a write that named `buffered`, or that named nothing under a buffered default). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`, or `source="required"` under the requirement. Every combination renders, from 0: ten series per signal, three of which (`buffered` with `idempotency_key`, `unknown_value` or `required`) never move. Remote Write is not counted. |
 | `ravel_ingest_acknowledged_rows_lost_total` | Rows (metric points, log records or spans) acknowledged in buffered mode and then dropped before their commit was confirmed, by `cause`. A strict row whose client got an error is not counted, and rows lost in a crash are not either. An upper bound in the cases [the acknowledged-loss alert](#the-acknowledged-loss-alert) lists. Alert on any increase. |
 | `ravel_ingest_acknowledged_rows_unwritten` | Rows of buffered writes held in memory, neither in a published commit nor counted as lost (a gauge): the size of the crash window in rows. It rises just before the enqueue that acknowledges the write. It keeps the rows a dead shard actor held until the process exits. |
+| `ravel_ingest_unwritten_oldest_seconds` | Age of the oldest row that a shard holds in an open buffer or in a flush that has not ended, for buffered and strict writes (a gauge). `0` when there is none, or when the clock went back behind that row's arrival. [Find a stalled shard](#find-a-stalled-shard) says how far it can be from the true age. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision, or because one series had points of two value kinds in one shard buffer (`signal="metrics"` only). The kinds are scalar and native histogram, each cumulative or delta. The second cause is what a producer that migrates a series between a scalar and a native histogram can hit, and is not a hash collision; the counter does not tell the two apart. The error a strict writer gets names the cause (`series id collision` or `series value-kind mismatch`) when that error is the one that answers; when another shard failed retryably, or the acknowledgement timed out, the writer sees that failure and the counter still rises, once for each resend. |
-| `ravel_ingest_delta_timestamp_collisions_total` | Delta-temporality points written at a timestamp where the same shard buffer already held a different value for the series (`signal="metrics"` only). Both values are stored and a query serves one of them, so look for two writers that share one series identity when it rises. An identical point, such as a retry, does not count. The counter sees one shard buffer: it cannot see a collision across two flushes, so 0 does not prove there is none. No wire protocol sends delta points yet, so it stays at 0. |
+| `ravel_ingest_delta_timestamp_collisions_total` | Delta-temporality points written at a timestamp where the same shard buffer already held a different value for the series (`signal="metrics"` only). Both values are stored and a query serves one of them, so look for two writers that share one series identity when it rises. An identical point, such as a retry, does not count. The counter sees one shard buffer: it cannot see a collision across two flushes, so 0 does not prove there is none. It stays at 0 on a server that [accepts no delta metrics](ingest.md#delta-temporality-metrics). |
 | `ravel_ingest_lines_refused_without_waiter_total` | Log lines a shard buffer refused at merge with no waiting request to answer (a buffered-mode write, or records another shard handed back), by `reason`: `stream_collision_within_rows`, `stream_collision_across_shapes` or `conversion_limit`. Those lines are dropped. A strict write refused the same way is answered with the error and not counted here. |
 | `ravel_ingest_log_piece_merges_total` | Merges a log shard buffer made of a run of small columnar pieces once the run reached a mark, 4,096 rows or 4 MiB of buffered estimate. Stays at 0 while no run reaches a mark or a rule refuses every run that does. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
 | `ravel_ingest_log_piece_merge_inputs_total` | Columnar pieces folded into those merges. Divided by `ravel_ingest_log_piece_merges_total`, it is pieces per merge. |
@@ -293,6 +296,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_in_flight_flushes` | Flush tasks spawned but not yet acked, summed across shards (a gauge). A sustained high value means flushes are not keeping up with the load. |
 | `ravel_ingest_flush_permit_wait_seconds_total` | Total seconds every flush has spent waiting for a permit, summed across shards: its tenant's `--max-inflight-flushes-per-tenant` permit, then the shard's `--max-inflight-flushes` permit. It grows when a shard runs more flushes at once than it has permits, and also when one tenant has more flushes than its share while shard permits are free. A rising figure means `max_inflight_flushes` is the binding window. |
 | `ravel_ingest_queued_flushes` | Flush tasks spawned and not yet reaped, summed across shards (a gauge): the per-shard queue `--max-queued-flushes` caps. It can exceed the shard count times that cap for three reasons, none of which is a queue that lost its bound: a tenant with no flush in flight on its shard is never refused by the cap (at most one extra window per such tenant), a tenant buffer over its memory backstop spawns whatever the queue depth, and so does one whose object estimate has reached 4x the object-size target. This gauge rising while `ravel_ingest_flush_trigger_deferred_total` stays flat is one of those exemptions. |
+| `ravel_ingest_flush_permits` | Flushes that one shard of this signal's router can run at the same time: the configured `--max-inflight-flushes` (a gauge). It is the limit for each shard, not for the signal. |
 | `ravel_ingest_flush_trigger_deferred_total` | Size and age flush triggers refused because their shard was already holding `--max-queued-flushes` spawned flush tasks, or because their tenant already held its `--max-inflight-flushes-per-tenant` share of flushes on the shard, summed across shards. A refusal is a deferral, not a shed: the buffer rides back untouched and the next tick re-fires once a flush has been reaped, so a rising figure means flush latency slipped past `--max-flush-delay` while nothing was dropped. Once a shard's oldest deferred flush has waited the flush deferral cap (3,559.8 s at the defaults), the shard also refuses new writes, counted on `ravel_ingest_deferral_cap_refused_total`, while the deferred flush keeps waiting for a slot. |
 | `ravel_ingest_head_hold_total` | Ingest requests held at the request head while the node was congested, by `outcome`: `admitted` when the congestion cleared within `--ingest-hold-max-wait`, `refused` when it did not and the request was answered 429 (gRPC `RESOURCE_EXHAUSTED`). On OTLP HTTP, OTLP gRPC and Remote Write the hold runs before the tenant is resolved, once per request; on OTAP it runs once per batch, after the tenant was resolved at stream open, and a refused batch is NACKed and ends the stream. A request that is not held is not counted. Unlike the rest of this table, carries `mode` and `outcome`, never `signal`: the hold is process-wide across every OTLP, OTAP and Remote Write surface and is not split by signal (metrics, logs or traces). A rising `refused` figure means the backlog outlasts the max wait and the node is refusing load to protect itself; see [the ingest design doc](../ingest.md) for the detector and the hold. |
 | `ravel_ingest_head_hold_seconds` | Time each held request spent held, one observation per held request (a histogram, `mode` label only), admitted or refused. Observations bunch at `--ingest-hold-max-wait` when held requests are mostly refused. |
@@ -309,6 +313,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_pending_strict_acks` | Gauge. Strict ingest requests holding a pending-ack permit until their durability acknowledgement, process-wide (`mode` label only). |
 | `ravel_ingest_pending_ack_shed_total` | Strict ingest writes refused by the process-wide pending strict-acknowledgement ceiling (`--max-pending-strict-acks`), `mode` label only. |
 | `ravel_ingest_buffer_bytes` | Gauge. Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state, plus the [declared body-path](operations/configuration.md#declared-log-body-paths) columns of the log flushes being encoded. That last part is never refused, so it can take the gauge past `ravel_ingest_buffer_bytes_limit`; new writes are then shed until the encode ends (`mode` label only). |
+| `ravel_ingest_buffer_bytes_peak_1m` | Gauge. The highest value of `ravel_ingest_buffer_bytes` in the last 60 s (`mode` label only). It includes a charge that came and went between two scrapes, which the gauge does not show. Once a second the server takes the highest value since it last did so and keeps the last 60. In the first 60 s of the process this is the highest value since start. |
 | `ravel_ingest_buffer_bytes_limit` | Gauge. Configured ingest buffer byte budget ceiling (`--max-ingest-buffer-bytes`), where `0` means unlimited (`mode` label only). |
 | `ravel_ingest_buffer_shed_total` | Ingest requests shed before buffering by the process-wide ingest byte budget ceiling (`--max-ingest-buffer-bytes`), `mode` label only. |
 
@@ -337,9 +342,11 @@ process still renders a real (possibly zero) sample for each:
 - `ravel_ingest_in_flight_flushes`
 - `ravel_ingest_flush_permit_wait_seconds_total`
 - `ravel_ingest_queued_flushes`
+- `ravel_ingest_flush_permits`
 - `ravel_ingest_flush_trigger_deferred_total`
 - `ravel_ingest_acknowledged_rows_lost_total`, every cause
 - `ravel_ingest_acknowledged_rows_unwritten`
+- `ravel_ingest_unwritten_oldest_seconds`
 - The twelve `ravel_ingest_data_put*` families, the adaptive one included
 - `ravel_ingest_abandoned_hour_bound_total`
 - `ravel_ingest_abandoned_stale_provisioning_total`
@@ -378,6 +385,86 @@ counted here.
   under an age trigger with that counter flat: a buffer left pending behind a
   strict write's flush that the age tick reaches first, and a size trigger put
   back because the clock lagged.
+
+#### Flush log lines
+
+An ingest flush writes two log lines about its two store calls, the PUT of the
+data object and the publish of the commit record. Both have the `tracing`
+target `ravel_ingest::flush_log`, so
+`RUST_LOG=info,ravel_ingest::flush_log=debug` shows both, and the default level
+`info` shows the first.
+
+`flush upload slow`, at `INFO`, says that one store call was open for 1 s or
+more. Each attempt of ingest's own retry loop is a call of its own.
+
+| Field | Meaning |
+|---|---|
+| `signal`, `shard`, `tenant_hash`, `writer_seq` | The flush. |
+| `put` | `data` or `commit`, as on `ravel_ingest_flush_store_requests_total`. |
+| `open_ms` | How long the call was open. |
+| `requests` | HTTP requests the call sent, the same count that it added to that counter. |
+| `outcome` | `ok`, `error`, or `deadline` when the flush deadline cut the call off. |
+| `left_out` | Lines dropped since the last one written. An ingest process writes at most 20 of these lines for each signal in any one second, over all its shards. |
+
+`flush committed`, at `DEBUG`, is written once for each flush whose publish of
+the commit record succeeded. An abandoned flush does not write it, not even one
+whose commit record landed with the reply lost.
+
+| Field | Meaning |
+|---|---|
+| `signal`, `shard`, `writer_seq` | The flush. |
+| `rows` | The `sample_count` of the commit record. |
+| `input_bytes` | The estimated size of the buffer that was flushed. It is not the size of the object. |
+| `trigger` | What opened the flush: `size`, `age`, `age_adaptive`, `age_floor`, `arrival` or `manual`. |
+| `deferred_ms` | How long before the flush opened it was first refused a slot (`ravel_ingest_flush_trigger_deferred_total`), or 0 when it was not refused. |
+| `seal_to_commit_ms` | From the moment the flush took the buffer to the published commit record. It is too short, down to 0, when the clock went back. It includes the wait for a permit, the encode and every retry. |
+| `data_requests`, `commit_requests` | HTTP requests of each store call, summed over the attempts of this flush. |
+
+#### Refused writes in the log
+
+When an ingest request does not fit in the ingest buffer
+(`--max-ingest-buffer-bytes`), the server refuses it with HTTP 429 (gRPC
+`RESOURCE_EXHAUSTED`) and adds 1 to `ravel_ingest_buffer_shed_total`. On OTAP,
+where one stream carries many batches, each refused batch adds 1. The log has
+one pair of lines for each period of refusals, and not a line for each request.
+Both have the `tracing` target `ravel_server::ingest_buffer_watch` and show at
+the default level `info`. Neither names a tenant or an object key.
+
+`ingest buffer refusing requests`, at `WARN`, starts a period. A task that
+reads the counter once a second writes it when it sees a new refusal and saw
+none in the 10 s before.
+
+| Field | Meaning |
+|---|---|
+| `refused` | Requests refused since the tick before. |
+| `buffer_bytes`, `limit_bytes` | `ravel_ingest_buffer_bytes` at this tick, and its limit. |
+| `buffer_peak_bytes` | The highest value of `ravel_ingest_buffer_bytes` since the tick before. |
+| `metrics_unwritten_rows`, `logs_unwritten_rows`, `spans_unwritten_rows` | `ravel_ingest_acknowledged_rows_unwritten` of that signal. |
+| `metrics_open_flushes`, `logs_open_flushes`, `spans_open_flushes` | `ravel_ingest_shard_open_flushes` of that signal, as `shard:flushes` with commas between: `0:1,2:9` is one on shard 0 and nine on shard 2. Shards with none are left out, and `none` says that no shard has one. |
+| `metrics_oldest_unwritten_ms`, `logs_oldest_unwritten_ms`, `spans_oldest_unwritten_ms` | `ravel_ingest_unwritten_oldest_seconds` of that signal, in milliseconds. |
+
+`ingest buffer refusals ended`, at `INFO`, ends the period, at the first tick
+that comes 10 s or more after the last tick that saw a refusal.
+
+| Field | Meaning |
+|---|---|
+| `refused` | Requests refused in the whole period. |
+| `duration_ms` | From the first tick that saw a refusal to the last one that did. It is 0 when one tick saw them all. |
+
+How to read them:
+
+- The times are those of a tick and not of a refusal. The start of a period and
+  `duration_ms` are right to within one tick, 1 s, unless the process itself
+  stalls and the tick comes late.
+- Refusals less than 10 s apart are one period, so a buffer that fills again
+  every few seconds writes one pair.
+- The buffer can have drained between the refusal and the tick. Then
+  `buffer_bytes` is low and `buffer_peak_bytes` is near `limit_bytes`. When both
+  are well under the limit, a request was refused because it is large itself.
+- One shard with many more open flushes than the others, and a high age for that
+  signal, is a shard whose flushes do not end: see
+  [Find a stalled shard](#find-a-stalled-shard).
+- A process that stops inside a period does not write the second line.
 
 #### The writer clock-lag alert
 
@@ -529,6 +616,7 @@ Labels: `mode`, `signal`, `shard`. No sample combines `shard` with
 | `ravel_ingest_shard_messages_enqueued_total` | Write messages the router sent into this shard's channel (`Write` on every signal, plus `WriteColumnar` on logs). |
 | `ravel_ingest_shard_messages_processed_total` | Write messages this shard's actor pulled and handled. |
 | `ravel_ingest_shard_queue_depth` | Gauge. `messages_enqueued - messages_processed` at read time, saturating at zero: write messages still in the channel. Flush and shutdown requests are not counted. |
+| `ravel_ingest_shard_open_flushes` | Gauge. Flushes this shard has spawned that have not ended, waiting for a permit or running. `ravel_ingest_queued_flushes` is the sum over the shards. |
 | `ravel_ingest_shard_on_actor_seconds_total` | Merge-and-pin work the single-threaded shard actor genuinely serialises, nanoseconds rendered as seconds. |
 | `ravel_ingest_shard_flush_permit_wait_seconds_total` | This shard's flush backpressure: a sum over concurrently waiting tasks, so it can exceed wall time. |
 | `ravel_ingest_shard_off_actor_seconds_total` | The whole of this shard's flushes once their permit is granted: encode, the data-object PUT, and the commit-record publish on every signal, plus exemplar admission on the metrics pipeline only. |
@@ -545,14 +633,15 @@ How the family renders:
   above the default does not render.
 - The accumulator is keyed by shard index alone. During a reshard, or when
   tenants run different shard counts, one `shard` value sums the actor of
-  every generation at that index.
-- Each gateway or `all` process adds `6 * signals * shards` series to its
+  every generation at that index. `ravel_ingest_shard_open_flushes` is the
+  exception: it shows the count of the actor that wrote it last.
+- Each gateway or `all` process adds `7 * signals * shards` series to its
   scrape when no tenant's shard count differs from the configured one. Three
-  signals and the `--shards` default of 4 <!-- pin: server:--shards --> make 72. The count grows when a
+  signals and the `--shards` default of 4 <!-- pin: server:--shards --> make 84. The count grows when a
   tenant resharded above the default records activity on a higher index.
 
 See [the per-shard skew section of the ingest
-reference](../ingest.md#per-shard-skew) for the meaning of the six underlying
+reference](../ingest.md#per-shard-skew) for the meaning of the seven underlying
 `ShardSkewStats` fields and the ordering guarantees that a single read does
 and does not carry.
 
@@ -563,6 +652,36 @@ resource attribute set lands entirely on one series. Raising `--shards` does
 not spread that load. See [the ingest
 guide](ingest.md#per-pod-resource-attributes-and-shard-spread) for the
 collector-side fix.
+
+#### Find a stalled shard
+
+Read three series together, for one `signal`. In a quiet tenant a row waits in
+its buffer for up to `--max-flush-delay-idle`, or about an hour when
+`--idle-flush-byte-floor` is set. When `ravel_ingest_unwritten_oldest_seconds`
+keeps rising past that, a row is overdue. The `shard` whose
+`ravel_ingest_shard_open_flushes` stands above the others, close to
+`ravel_ingest_flush_permits` or over it, is the one whose flushes do not end.
+One tenant alone stops at its `--max-inflight-flushes-per-tenant`, which is one
+less than the permits by default, until a buffer passes a backstop. When every
+shard stands there, suspect the object store and not one shard.
+
+The age is taken at the scrape, from an arrival that each shard publishes:
+
+- Unless the clock steps back, it can be too old but not too young. A shard
+  looks for its oldest row again at each flush tick (200 ms, or a quarter of
+  `--max-flush-delay` when that is shorter, but not under 25 ms), so a row
+  written since the last tick can still be the one it names. A shard that is
+  busy ticks late. On metrics, a flush that checks an earlier abandoned commit
+  after its own counts until that check ends.
+- A row that waits in a shard's channel is not in the age yet.
+  `ravel_ingest_shard_queue_depth` shows those writes.
+- When a flush task panics, its shard actor dies. The age then keeps the oldest
+  arrival among the buffers and flushes with buffered-mode rows that the actor
+  held, until the process exits, as `ravel_ingest_acknowledged_rows_unwritten`
+  keeps their rows. This is the same on all three signals, and
+  `ravel_ingest_shard_deaths_total` shows the death. On logs and spans, whose
+  dead shards are not started again, `ravel_ingest_shard_open_flushes` keeps the
+  shard's last count too.
 
 ### Log postings and dynamic columns
 
@@ -1265,9 +1384,9 @@ omits the whole family. `family` is one of `rseg`, `rlog`, `rspan`,
 
 | Metric | Meaning |
 |---|---|
-| `ravel_compat_publish_refused_total` | Counter, by `family` and `reason`. Publishes a writer refused under the write policy. `reason` is `view_stale` (the last successful read of `sys/compat` is 10 minutes old, or none has succeeded and either the view is not blind, because a record was seen or the latest failed read was not an `AccessDenied`, or the bucket carries an activation fence; see `ravel_compat_view_age_seconds` below), `active_version_not_writable` (the record names a version this build does not write), or `compat_record_missing` (the record is absent although this process has seen an activation). Every known family renders every ingest reason at 0 before the first refusal: those three, `fence_failed` (the bucket fence a write above the baseline needs was not established: CAS retries exhausted, deadline, or store error), `publish_lifetime_above_compat` (the writer's flush or publish lifetime is above the record's `max_publish_lifetime_ns`), `active_version_moved` (ingest only: the active version moved off the one a flush was granted, or a flush holding delta points was granted an `rseg` version below 8) and `no_bucket_view` (reserved; no ingest path raises it). A maintenance run that refuses adds its own reasons once counted: `target_not_active`, `compaction_record_not_active`, `publish_lifetime_expired`, or `other` for a reason this build does not name. On a keyed bucket `ravel-server` installs the policy on every writer: the metrics, log and span ingest routers (refused at admission with a retryable 503, gRPC `UNAVAILABLE`, or at a flush's grant or PUT attempt, which drops acknowledged buffered rows as docs/consistency-model.md describes), the query audit pipeline, the maintenance compactor, the alert evaluator, the catalog fold and a first touch of a new bucket by ingest. Ingest and first-touch refusals count under the data family of their signal (`rseg`, `rlog` or `rspan`). Alert on any increase. |
-| `ravel_compat_refresh_failures_total` | Counter. Reads of `sys/compat` that failed. The view keeps its last successful read, so writers keep going until that read is 10 minutes old. Before the first successful read, failures stop no writer while the latest one was refused with `AccessDenied` and no record was seen (a role without the grant on a store that was never activated): each writer then keeps its built-in version on a bucket with no activation fence. While the latest failure before the first successful read is any other error, every writer that follows the policy refuses, until a read succeeds or is refused with `AccessDenied` again. A record written by a newer release fails every read and is logged at error with both format versions. |
-| `ravel_compat_view_age_seconds` | Gauge. Seconds since the last successful read started; `+Inf` before the first one. Writers refuse at 600, and at `+Inf` unless the view is blind: no record was seen and the latest failed read, if any, was refused with `AccessDenied`, in which case they still write to a bucket with no activation fence. |
+| `ravel_compat_publish_refused_total` | Counter, by `family` and `reason`. Publishes a writer refused under the write policy. `reason` is `view_stale` (the last successful read of `sys/compat` is 10 minutes old, or none has succeeded and either the view is not blind, because a record was seen or the latest failed read was not an `AccessDenied`, or the bucket carries an activation fence; see `ravel_compat_view_age_seconds` below; a metrics request that holds delta points is refused also by a blind view), `active_version_not_writable` (the record names a version this build does not write), or `compat_record_missing` (the record is absent although this process has seen an activation). Every known family renders every ingest reason at 0 before the first refusal: those three, `fence_failed` (the bucket fence a write above the baseline needs was not established: CAS retries exhausted, deadline, or store error), `publish_lifetime_above_compat` (the writer's flush or publish lifetime is above the record's `max_publish_lifetime_ns`), `active_version_moved` (ingest only: the active version moved off the one a flush was granted, or a flush holding delta points was granted an `rseg` version below 8) and `no_bucket_view` (reserved; no ingest path raises it). A maintenance run that refuses adds its own reasons once counted: `target_not_active`, `compaction_record_not_active`, `publish_lifetime_expired`, or `other` for a reason this build does not name. On a keyed bucket `ravel-server` installs the policy on every writer: the metrics, log and span ingest routers (refused at admission with a retryable 503, gRPC `UNAVAILABLE`, or at a flush's grant or PUT attempt, which drops acknowledged buffered rows as docs/consistency-model.md describes), the query audit pipeline, the maintenance compactor, the alert evaluator, the catalog fold and a first touch of a new bucket by ingest. Ingest and first-touch refusals count under the data family of their signal (`rseg`, `rlog` or `rspan`). Alert on any increase. |
+| `ravel_compat_refresh_failures_total` | Counter. Reads of `sys/compat` that failed. The view keeps its last successful read, so writers keep going until that read is 10 minutes old. Before the first successful read, failures stop no writer while the latest one was refused with `AccessDenied` and no record was seen (a role without the grant on a store that was never activated): each writer then keeps its built-in version on a bucket with no activation fence, and ingest refuses only the metrics requests that hold delta points. While the latest failure before the first successful read is any other error, every writer that follows the policy refuses, until a read succeeds or is refused with `AccessDenied` again. A record written by a newer release fails every read and is logged at error with both format versions. |
+| `ravel_compat_view_age_seconds` | Gauge. Seconds since the last successful read started; `+Inf` before the first one. Writers refuse at 600, and at `+Inf` unless the view is blind: no record was seen and the latest failed read, if any, was refused with `AccessDenied`, in which case they still write to a bucket with no activation fence, except that ingest refuses the metrics requests that hold delta points. |
 | `ravel_compat_epoch` | Gauge. The highest store-wide `compat_epoch` this process has seen; 0 before any activation. |
 | `ravel_compat_active_write_version` | Gauge, by `family`. The active write version this process has seen for each family the record names. |
 | `ravel_compat_late_write_watermark_seconds` | Gauge, by `family`; only where the maintenance loop runs (`--mode maintain`, and `--mode all` without `--disable-maintenance`), one series per `rseg`, `rlog` or `rspan` entry that carries a certificate. Unix time in seconds through which the daily late-write pass has found no record below the certified version (`late_writes_verified_through_unix_ns`). The pass runs when the watermark is a day old, checked on an hourly tick, so more than 25 hours behind the clock means passes are not completing. A value at or below the certificate's certified time means no pass that started after certify has completed. See [compat maintenance units](operations/maintenance.md#compat-maintenance-units). |
@@ -2650,12 +2769,12 @@ operational depth.
 
 Four more series report the reconciliation cycle. They carry `mode` alone,
 with no `tenant_hash` or `signal`, because one cycle reconciles every tenant
-that the process tracks.
+that the process tracks and that is not idle on it.
 
 | Metric | Meaning |
 |---|---|
 | `ravel_admission_reconciliation_cycle_duration_seconds` | Gauge. Duration of the last completed reconciliation cycle. |
-| `ravel_admission_reconciliation_siblings_observed` | Gauge. Distinct non-stale sibling processes the last cycle saw, the live fleet size this process reconciled against. |
+| `ravel_admission_reconciliation_siblings_observed` | Gauge. Distinct non-stale sibling processes the last cycle saw on the tenants that this process reconciled. A sibling that is idle on all of those tenants is not counted. |
 | `ravel_admission_reconciliation_stale_keys_skipped` | Gauge. Snapshot keys the last cycle skipped reading because the listing already showed them past the staleness window. |
 | `ravel_admission_reconciliation_keys_reaped_total` | Snapshot keys past the reap horizon deleted by reconciliation cycles since process start. |
 
@@ -2667,14 +2786,23 @@ shows as a failure, because the listings and reads all succeed.
   window before it is read. Each process then reads the fleet as empty and
   starts to enforce the whole tenant cap alone. Alert on the duration against
   your configured interval.
-- **Siblings observed.** Alert on
-  `ravel_admission_reconciliation_siblings_observed` falling to zero while
-  replicas are up.
+- **Siblings observed.** Do not alert on
+  `ravel_admission_reconciliation_siblings_observed` at zero alone. It reads 0
+  on a healthy fleet when every tenant is idle, and when each tenant's traffic
+  stays on one process. Alert on
+  `ravel_admission_reconciliation_cycle_duration_seconds` approaching twice the
+  reconciliation interval, and on a sustained nonzero
+  `rate(ravel_admission_reconciliation_failures_total[5m])`. Use the siblings
+  gauge to diagnose either alert.
+- **Failed snapshot writes.** Neither alert covers them. When a process cannot
+  write its snapshots but can still list and read, no failure is counted and
+  the duration stays normal, and the processes that do not see it enforce a
+  larger share than they should. Look for the log line `admission
+  reconciliation: snapshot write failed`.
 - **Alert scope.** Scope both alerts to `mode="all"` and `mode="gateway"`.
-  The four series render on every replica, but only those two modes run the
-  reconciliation loop. A `query` or `maintain` replica reports
-  `ravel_admission_reconciliation_siblings_observed` as zero for its whole
-  life.
+  The series render on every replica, but only those two modes run the
+  reconciliation loop. On a `query` or `maintain` replica they stay at zero for
+  its whole life.
 - **Stale keys.** Growth in
   `ravel_admission_reconciliation_stale_keys_skipped` while the siblings
   gauge is flat means that the control-plane prefix fills with the keys of
@@ -2703,7 +2831,7 @@ unit, so a rate summed across reasons means nothing. Read them separately.
 | `series_rate` | Series | New series or log streams appeared faster than the creation-rate limit allows. |
 | `series_cap` | Series | The tenant is at its active series or stream cap, so points for series past the cap were dropped. |
 | `skew` | Points, records, or spans | The event timestamp sat too far ahead of, or behind, ingest time. A sender clock problem, or a backfill wider than the accepted lag. |
-| `structural` | Points, records, or spans | The data itself cannot be represented: a delta-temporality metric, an over-long label, a body kind with no stored form. Retrying the same payload always fails the same way. |
+| `structural` | Points, records, or spans | The data itself cannot be stored: a delta metric while `rseg` 8 is not active, an over-long label, a body kind with no stored form. Retrying the same payload fails the same way, except a delta metric after [the activation](ingest.md#delta-temporality-metrics). |
 | `resolved_label_bytes` | Points, records, or spans | The whole request was rejected because the labels normalization would build for it exceeded `max_resolved_label_bytes_per_request` (256 MiB): many histogram buckets, summary quantiles, log records or spans each copying large attributes. Every unit in the request is counted. Splitting the batch clears it; retrying it unchanged does not. |
 
 `skew`, `structural` and `resolved_label_bytes` count individual points, log
@@ -2718,9 +2846,10 @@ The two reasons need different alerts:
 
 - `skew` is usually a fleet-wide clock or backfill problem. It clears when
   the sender is fixed.
-- `structural` never clears without a change to what the sender emits. Page a
-  human on any sustained rate. See
-  [the ingest guide's temporality recipe](ingest.md#delta-temporality-metrics).
+- `structural` does not clear by itself. Page a human on any sustained rate. For
+  delta metrics the change is an activation or a conversion: see
+  [the ingest guide's temporality section](ingest.md#delta-temporality-metrics).
+  For the other causes it is in what the sender emits.
 
 `resolved_label_bytes` gets no shipped alert. Only the three OTLP surfaces
 (HTTP and gRPC for metrics, logs and spans) count it, and a real exporter does
@@ -3347,8 +3476,13 @@ returns.
 
 | Gate | Serves | Sized by |
 |---|---|---|
-| Read | Query, catalog and maintenance decode. | `--cpu-gate-read-permits` (default `max(1, cores - 1)`<!-- pin-allow: derived: max(1, cores - 1) -->) |
+| Read | Query, catalog and maintenance decode. | `--cpu-gate-read-permits` (default 2 on a server with 2 usable cores, otherwise `max(1, cores - 1)`<!-- pin-allow: derived: 2 on a server with 2 usable cores, otherwise max(1, cores - 1) -->) |
 | Write | Flush encode and ingest payload decode. | `--cpu-gate-write-permits` (default `max(1, cores / 2)`<!-- pin-allow: derived: max(1, cores / 2) -->) |
+
+Without the flag, the read gate of a server with 2 usable cores runs up to
+two decodes at once. Measured against one permit, queries over compacted
+metrics are faster, and a buffered write acknowledgement can take a few ms
+longer at the p99. `--cpu-gate-read-permits 1` restores the earlier behaviour.
 
 A job below the gate's inline floor runs on the calling thread and takes no
 permit. On the write gate the floor is 1 MiB: an ingest payload decode sized

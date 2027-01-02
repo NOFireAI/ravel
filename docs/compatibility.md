@@ -237,8 +237,11 @@ writer writes 7. From the activation on, the ingest flush, compaction, `migrate`
 with its part re-encode, and the erasure rewrite write 8 in a process that reads
 `sys/compat`, and a bucket that holds objects at both versions reads and compacts
 as one. Nothing needs a rewrite: a version 7 object stays valid. Activating it
-changes no answer today, because no writer in this build produces the two new
-kinds.
+makes ingest accept delta metrics, which it rejects at 7, and changes no answer
+over data that is already stored. Every process that reads the bucket has to read
+RSEG 8 before the activation, and a rollback after it can only go to a release
+that does
+([the operator's steps](guides/ingest.md#accept-delta-metrics)).
 
 An unkeyed deployment has no `sys/compat`, cannot activate, and stays at 7. The
 `ravel-cli` load and maintenance commands install no policy for metrics, so they
@@ -343,7 +346,9 @@ reach; the gate is closed there as well. No command lowers `rollup` to 0 again.
   if any, was refused with `AccessDenied`. A blind view writing to a bucket
   whose provisioning record carries no `compat_epoch` answers the baseline
   with no time bound, so a credential without the grant does not stop
-  writers on a store that was never activated. A refresh that fails any
+  writers on a store that was never activated. The exemption does not cover a
+  metrics request that holds delta points: ingest refuses it as `view_stale`,
+  because the baseline cannot store them (ADR-5698). A refresh that fails any
   other way before the first success suspends the exemption until a later
   refresh succeeds or is refused with `AccessDenied` again. A role without
   the grant never observes an activation: on a fenced bucket its writers

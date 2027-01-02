@@ -1120,6 +1120,9 @@ one batch.
 flat is this exemption, not a queue that lost its bound. Both are exported:
 `/metrics` renders them as `ravel_ingest_queued_flushes` (gauge) and
 `ravel_ingest_flush_trigger_deferred_total` (counter), by `{mode, signal}`.
+The queue of each shard is `ravel_ingest_shard_open_flushes` by
+`{mode, signal, shard}`, and the permits a shard has are
+`ravel_ingest_flush_permits` by `{mode, signal}` (both gauges).
 
 An arrival flush (`FlushTrigger::Arrival`, "Shard actor" above) takes the
 same shard permit inside its spawned task as every other flush. It is exempt
@@ -1346,15 +1349,24 @@ checks, byte for byte as before.
 
 `IngestValue` has four variants: `Scalar`, `Histogram`, `DeltaScalar` and
 `DeltaHistogram`. A delta point holds the change over its own interval, and is
-stored with the value and timestamp it carries. No wire protocol sends one yet:
-the OTLP and OTAP normalizers reject delta metrics while the `delta` gate of
-`IngestLimits` is closed, which is its default and which no server opens yet,
-and Remote Write carries no temporality. A normalized point carries its
-temporality, and its conversion into an `IngestPoint` picks the variant. So what
-follows is reached only by a direct caller of the router that passes a delta
-`IngestPoint` (`write_values`, `submit_values` and their siblings) or a
-normalized point marked delta (`write`, `submit`).
+stored with the value and timestamp it carries. A normalized point carries its
+temporality, and its conversion into an `IngestPoint` picks the variant. The
+OTLP and OTAP normalizers produce a delta point only while the `delta` gate of
+`IngestLimits` is open. Remote Write carries no temporality, and `ravel-cli load`
+builds cumulative points.
 
+- **The gate of a request.** The default of `IngestLimits` is a closed gate.
+  `ravel-server` decides it for each request (`IngestState::request_limits`): a
+  request that holds a delta metric asks `IngestRouter::check_delta`, which
+  answers from the policy view that the write itself asks. `Ok` opens the gate,
+  `DeltaRefused` closes it with the cause, and any other error ends the request
+  with that error, before it is normalized. The label-byte projection and the
+  normalizer of the request get the same limits. An OTLP metric with no data
+  points does not ask, and an OTAP one does.
+- **A view that never read.** `check_delta`, and the router's check of a write
+  with delta points, treat it as stale. A write of cumulative points keeps the
+  blind-view exemption above, because every version stores them. For delta points
+  the baseline would be a permanent refusal on a store where 8 may be active.
 - **Buffer and flush.** The shard buffer keeps the four kinds apart, and the
   flush writes each series under its own RSEG `value_kind`, 2 for a delta
   scalar and 3 for a delta histogram. A delta histogram is written with
@@ -1372,9 +1384,10 @@ normalized point marked delta (`write`, `submit`).
   `DeltaRefusal::NoActivationPolicy` when the router has no policy and writes
   its built-in version 7. The activation-policy checks above come first, so a
   stale view still answers with the retryable `CompatRefused`. The transports
-  map `DeltaRefused` to HTTP 400 or `INVALID_ARGUMENT`. After an operator
-  activates `rseg` 8, a process keeps refusing until its next refresh of
-  `sys/compat`, and a sender drops what is refused in that window.
+  map `DeltaRefused` to HTTP 400 or `INVALID_ARGUMENT`. Only a direct caller of
+  the router that skips the gate above gets it. After an operator activates
+  `rseg` 8, a process keeps refusing until its next refresh of `sys/compat`, and a
+  sender drops what is refused in that window.
 - **A flush granted a lower version.** The flush takes its version at permit
   grant, so rows admitted under 8 can meet a grant of 7. One `CompatView` does
   not go back to a lower version; a second policy installed on the router, whose
@@ -2141,6 +2154,18 @@ until their PUTs complete, so pipelining depth is automatically accounted
 for. The gauge, its configured ceiling, and the shed counter render on
 `/metrics` as `ravel_ingest_buffer_bytes`, `ravel_ingest_buffer_bytes_limit`,
 and `ravel_ingest_buffer_shed_total`.
+
+A scrape sees the gauge only at that moment, so the budget also keeps a
+high-water mark that every charge raises
+(`IngestByteBudget::take_recent_peak`). Once a second a task of the server
+(`services/ravel-server/src/ingest_buffer_watch.rs`) takes the mark, which
+starts again from what is held then, and
+`ravel_ingest_buffer_bytes_peak_1m` is the largest of the last 60 marks and of
+the one not taken yet. The same task reads the shed counter and writes one WARN
+line when refusals start and one INFO line when 10 s have passed with none. Both
+times are right to within one tick. The
+[observability guide](guides/observability.md#refused-writes-in-the-log) has
+their fields.
 
 One charge is taken by a flush rather than a request. A log flush that extracts
 declared body paths charges the cells it builds while it encodes, on top of the
@@ -2919,6 +2944,23 @@ Counters recorded today:
   that trigger. Exported as `ravel_ingest_data_puts_by_size_total` and
   `ravel_ingest_data_put_bytes_by_size_total`, and the same two names for each
   other trigger, by `{mode, signal}`.
+- `flush_store_requests`: HTTP requests sent inside a flush's two store calls,
+  one count for the PUT of the data object and one for the publish of the commit
+  record (ADR-5567, task 1b). Each attempt of ingest's own retry loop runs its
+  store call under a request tally of its own, and the tally is added when the
+  race of that call against the flush deadline ends, so a call that failed or
+  was cut off is counted too. The store client's retries inside a call are in
+  it, and so is the read of the stored record after an `AlreadyExists` on the
+  commit PUT. On S3 and Azure a create that settles a conflict with a HEAD
+  counts that HEAD too, under either put, so a second request is not always a
+  retry. The activation check before an attempt and the backoff after it
+  are outside the tally. A store that sends no HTTP request leaves both counts
+  at 0. Exported as `ravel_ingest_flush_store_requests_total` by
+  `{mode, signal, put}`, with `put` `data` or `commit`. The flush writes the
+  same tallies to two log lines: INFO `flush upload slow`, for one call that
+  was open 1 s or more, and DEBUG `flush committed`, for a flush whose commit
+  record is published
+  ([fields](guides/observability.md#flush-log-lines)).
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
   result for: the job, or one of a log flush's page jobs, panicked, or the
   runtime cancelled it while shutting down. Nothing is stored and the buffered rows are dropped. Such a flush is
@@ -2940,7 +2982,11 @@ Counters recorded today:
   counters count flushes of either mode. Exported as
   `ravel_ingest_acknowledged_rows_lost_total` by `{mode, signal, cause}` and
   `ravel_ingest_acknowledged_rows_unwritten` by `{mode, signal}` (ADR-5479
-  decision 5).
+  decision 5). The age of the oldest row a shard holds, of a buffered or a
+  strict write, is not in the snapshot: each router computes it on request
+  (`unwritten_oldest_age_ns()`) from its clock and the arrival each shard actor
+  publishes. Exported as `ravel_ingest_unwritten_oldest_seconds` by
+  `{mode, signal}` (ADR-5567).
 - `arrival_coalesced`: strict-arrival writes that merged while their tenant
   already had a flush in flight on the shard, so they marked the buffer
   arrival-pending instead of opening a flush. Reported on the metrics, log,
@@ -3158,11 +3204,11 @@ zero-fills shards 0 to `shard_count - 1` of the configured default
 (`IngestConfig::shard_count`, each router's `shard_count()`), not any tenant's
 live shard count: a tenant resharded above the default renders its extra
 shards only once they have recorded something, and the family is exactly
-`6 * signals * shards` series only when no tenant's shard count differs from
+`7 * signals * shards` series only when no tenant's shard count differs from
 the configured one. The accumulator is keyed by shard index alone, so during a
 reshard, or when tenants run different shard counts, one index sums every
-generation's actor at that index. Per shard
-(`ShardSkewStats`):
+generation's actor at that index (`flushes_queued` below is the exception). Per
+shard (`ShardSkewStats`):
 
 - `messages_enqueued`: write messages (`Write` on every signal, plus
   `WriteColumnar` on logs) the router sent into the shard's channel, counted
@@ -3177,15 +3223,17 @@ generation's actor at that index. Per shard
   nanoseconds, split three ways. See "The three time spans" below; reading any
   two of them as if they were the whole split misattributes backpressure.
 - `flushes_queued`: gauge, the shard's spawned-but-unreaped flush tasks as of
-  the last time that set changed length. This is the quantity
-  `max_queued_flushes` caps (the ADR-1642 amendment), and it is the per-shard
-  version of what `in_flight_flushes_total` sums: waiting and executing flushes
-  both count, since both hold a flush window. It can read above the cap: a
-  tenant buffer past its memory backstop spawns whatever the queue depth, and
-  no count bounds how many such windows a stall accumulates. See "One trigger
-  is exempt" under "Pipelined flushes (ADR-0067)" above for what does bound
-  them; a reading above the cap while `flush_trigger_deferred` stays flat is
-  that exemption rather than a lost bound.
+  the last time that set changed length, exported as
+  `ravel_ingest_shard_open_flushes`. An actor overwrites it, so where several
+  generations share an index it is the count of the one that wrote last. This
+  is the quantity `max_queued_flushes` caps (the ADR-1642 amendment), and it is
+  the per-shard version of what `in_flight_flushes_total` sums: waiting and
+  executing flushes both count, since both hold a flush window. It can read
+  above the cap: a tenant buffer past its memory backstop spawns whatever the
+  queue depth, and no count bounds how many such windows a stall accumulates.
+  See "One trigger is exempt" under "Pipelined flushes (ADR-0067)" above for
+  what does bound them; a reading above the cap while `flush_trigger_deferred`
+  stays flat is that exemption rather than a lost bound.
 - `flush_trigger_deferred`: counter, size or age triggers the shard refused
   because it was already at `max_queued_flushes`, or because the tenant
   already held its `max_inflight_flushes_per_tenant` share of the shard's

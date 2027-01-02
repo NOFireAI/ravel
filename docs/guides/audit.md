@@ -119,13 +119,31 @@ during the write of another record waits for that write, then for a full
 
 On shutdown, the server stops every listener first. Then it drains the
 buffered records in one last group write. After that write, no query surface
-can submit again. The drain is bounded at `--audit-max-age` plus five seconds.
+can submit again. The drain is bounded at `--audit-max-age` plus five seconds,
+and it also ends when `--shutdown-timeout` ends.
 
-- A slow store finishes well inside the bound. The write is one object PUT
-  plus one commit record, and each retries a few times before the pipeline
-  stops.
-- If the store never answers, the bound elapses. A warning says that the
-  buffered records are possibly not durable, and shutdown completes.
+A query or an alert evaluation tick that did not stop in time can still try to
+submit a record after that write. The record is refused. [Graceful
+shutdown](operations/deployment.md#graceful-shutdown) says what an alert rule
+does then.
+
+- The write is one object PUT plus one commit record for each tenant in the
+  batch, one tenant after the other. The server tries each PUT at most three
+  times. Retries that the object-store client makes inside a try come on top.
+- If `--audit-max-age` plus five seconds passes first, the drain is given up. A
+  warning says that the buffered records are possibly not durable, and the
+  shutdown goes on without them.
+- If `--shutdown-timeout` ends first, the drain is cut off there. The buffered
+  records are possibly not durable, and no warning names them. The shutdown
+  counts as an overrun: `ravel_shutdown_drain_overrun_total` goes up, and the
+  process logs an ERROR and exits with a non-zero code.
+- The drain starts when the background tasks have stopped. The server waits for
+  a task that runs long until nine tenths of `--shutdown-timeout` have passed. At
+  most a tenth is then left for the drain. That is 2.5 s at the default of
+  25 s<!-- pin: server:--shutdown-timeout -->, which is less than the five
+  seconds, so a store that does not answer then causes an overrun.
+- The final flush of metric metadata runs beside the drain and takes no time
+  from it.
 
 Records already written are unaffected. In `required` mode, no response was
 released for the buffered records.

@@ -1,0 +1,257 @@
+{
+  "profiles": [
+    "s3-intra-region-2026",
+    "s3-eu-central-1-2026-12"
+  ],
+  "tasks": [
+    {
+      "task": "ingest",
+      "attempts": [
+        51,
+        4,
+        9
+      ],
+      "request_nanodollars": [
+        [
+          278600
+        ],
+        [
+          300870
+        ]
+      ]
+    },
+    {
+      "task": "compaction",
+      "attempts": [
+        0,
+        4,
+        4
+      ],
+      "request_nanodollars": [
+        [
+          21600
+        ],
+        [
+          23320
+        ]
+      ]
+    },
+    {
+      "task": "maintenance",
+      "attempts": [
+        0,
+        328,
+        196
+      ],
+      "request_nanodollars": [
+        [
+          1718400
+        ],
+        [
+          1855480
+        ]
+      ]
+    },
+    {
+      "task": "fold",
+      "attempts": [
+        9,
+        35,
+        539
+      ],
+      "request_nanodollars": [
+        [
+          435600
+        ],
+        [
+          469370
+        ]
+      ]
+    },
+    {
+      "task": "resolve",
+      "attempts": [
+        0,
+        200,
+        71
+      ],
+      "request_nanodollars": [
+        [
+          1028400
+        ],
+        [
+          1110530
+        ]
+      ]
+    },
+    {
+      "task": "plan",
+      "attempts": [
+        0,
+        0,
+        24
+      ],
+      "request_nanodollars": [
+        [
+          9600
+        ],
+        [
+          10320
+        ]
+      ]
+    },
+    {
+      "task": "control",
+      "attempts": [
+        16,
+        16,
+        2
+      ],
+      "request_nanodollars": [
+        [
+          160800
+        ],
+        [
+          173660
+        ]
+      ]
+    },
+    {
+      "task": "all",
+      "attempts": [
+        76,
+        587,
+        845
+      ],
+      "request_nanodollars": [
+        [
+          3653000
+        ],
+        [
+          3943550
+        ]
+      ]
+    }
+  ],
+  "unit_costs": {
+    "per_billion_rows": [
+      [
+        2443859649
+      ],
+      [
+        2639210526
+      ]
+    ],
+    "per_thousand_queries": [
+      [
+        25950000
+      ],
+      [
+        28021250
+      ]
+    ],
+    "per_gib_month": [
+      [
+        23000000
+      ],
+      [
+        24500000
+      ]
+    ]
+  },
+  "recorded": {
+    "cost of all requests, s3-intra-region-2026": "$0.003653000",
+    "cost of the background tasks": "$0.002336400",
+    "background percent of all requests": "64.0",
+    "cost of all requests, s3-eu-central-1-2026-12": "$0.003943550",
+    "region profile percent over the first": "8.0",
+    "retries": "0",
+    "calls answered not found": "680",
+    "tier 1 attempts of the server before the first scrape": "1014",
+    "tier 2 attempts of the server before the first scrape": "1052",
+    "their cost, a start of the server": "$0.005490800"
+  },
+  "figures": [
+    {
+      "figure": "request_rows_repeated",
+      "low": 0,
+      "high": 0,
+      "measured": [
+        0
+      ],
+      "verdict": "pass",
+      "formula": "none: the ledger has one row for each task and op"
+    },
+    {
+      "figure": "resolve_lists_per_query",
+      "low": 5,
+      "high": 5,
+      "measured": [
+        5.0
+      ],
+      "verdict": "pass",
+      "formula": "--shards + 1: resolve lists each shard's hours that are not folded, and the tenant's pending erasures; attempts less retries"
+    },
+    {
+      "figure": "query_nanodollars_per_1000",
+      "low": 25000000,
+      "high": 27000000,
+      "measured": [
+        25950000
+      ],
+      "verdict": "pass",
+      "formula": "1,000 x (--shards + 1) listings at the profile's price, to that plus 1,000 x 5 GETs (predicted)"
+    },
+    {
+      "figure": "list_percent_of_query_cost",
+      "low": 90,
+      "high": 100,
+      "measured": [
+        96.33911368015414
+      ],
+      "verdict": "pass",
+      "formula": "the listings of resolve over the request cost of resolve, plan, probe and scan (predicted)"
+    },
+    {
+      "figure": "ingest_attempts_per_data_put",
+      "low": 2,
+      "high": 4,
+      "measured": [
+        2.6666666666666665
+      ],
+      "verdict": "pass",
+      "formula": "attempts of the ingest task over data objects written (predicted)"
+    },
+    {
+      "figure": "ledger_exit_region_json",
+      "low": 0,
+      "high": 0,
+      "measured": [
+        0.0
+      ],
+      "verdict": "pass",
+      "formula": "ravel-cli cost ledger exits 0"
+    },
+    {
+      "figure": "ledger_exit_region_markdown",
+      "low": 0,
+      "high": 0,
+      "measured": [
+        0.0
+      ],
+      "verdict": "pass",
+      "formula": "ravel-cli cost ledger exits 0"
+    },
+    {
+      "figure": "region_attempts_less_profile_attempts",
+      "low": 0,
+      "high": 0,
+      "measured": [
+        0
+      ],
+      "verdict": "pass",
+      "formula": "none: both ledgers price the same two scrapes"
+    }
+  ],
+  "passed": 8
+}

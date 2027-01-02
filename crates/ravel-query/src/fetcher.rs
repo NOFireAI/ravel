@@ -12,8 +12,8 @@ use ravel_promql::{LabelMatcher, MatchOp, matches_series};
 use ravel_segment::{
     CatalogCharge, ExpectedIdentity, Footer, FooterLocation, FooterOutcome, HistogramValue,
     ReaderLimits, RunEntry, SampleProvenance, SeriesEntry, SeriesEntryV4, ValPageKind, ValueKind,
-    check_identity, decode_catalog_matching_v4_charged, decode_catalog_v4_charged,
-    decode_catalog_v5_charged, decode_catalog_v5_chunked_charged,
+    check_identity, decode_catalog_filtered_v4_charged, decode_catalog_matching_v4_charged,
+    decode_catalog_v4_charged, decode_catalog_v5_charged, decode_catalog_v5_chunked_charged,
     decode_catalog_v5_chunked_matching_charged, decode_run_histogram_pages, decode_run_pages_soa,
     hist_page_heap_bound, label_dict_holds_all, open_from_suffix, page_payload_len, plan_ranges_v4,
 };
@@ -341,29 +341,26 @@ fn section_range(footer: &Footer, kind: u32) -> Option<(u64, u64)> {
 }
 
 /// If every matcher is a non-empty positive equality (`label = "value"`),
-/// returns the `(name, value)` pairs for the dictionary-ordinal catalog decodes
-/// ([`decode_catalog_matching_v4`] on the SERIES_META path,
-/// [`decode_catalog_v5_chunked_matching`] on the sparse catalog-probe path);
-/// otherwise `None`, and the caller keeps the materialize-then-filter path
-/// (issues #1076, #3511).
+/// returns the `(name, value)` pairs, which then say everything the matchers
+/// do: [`decode_catalog_matching_v4`] on the SERIES_META path answers the
+/// selector by dictionary ordinal alone (issue #1076). Otherwise `None`, and
+/// [`matches_series`] has to see a label set before a series is known to
+/// match.
 ///
-/// Excluded shapes, each of which must materialize:
+/// Excluded shapes:
 /// - A regex or negated matcher (`=~`, `!~`, `!=`). The ordinal decoder only
-///   resolves positive equality by dictionary ordinal, so any other operator in
-///   the set falls back.
+///   resolves positive equality by dictionary ordinal.
 /// - An empty-value equality (`label = ""`). Prometheus reads this as "the
 ///   label is absent or empty", which `matches_series` honors by treating a
 ///   missing label as `""`. The ordinal decoder resolves the operand against
 ///   the LABEL_DICT, where the empty string is not an entry, so it would return
-///   zero series where the materializing path returns every series lacking the
-///   label. Falling back keeps the two paths identical.
+///   zero series where `matches_series` accepts every series lacking the label.
 ///
 /// A non-empty value simply absent from the dictionary needs no special case:
-/// both ordinal decoders fail to resolve it and return zero series,
+/// the ordinal decoder fails to resolve it and returns zero series,
 /// which is exactly what an equality on a value no series carries must yield.
 /// An empty matcher set also returns `None`: it matches every series, so there
-/// is nothing to prune and the ordinal path would materialize all of them
-/// anyway.
+/// is nothing to prune.
 fn ordinal_equals(matchers: &[LabelMatcher]) -> Option<Vec<(&str, &str)>> {
     if matchers.is_empty() {
         return None;
@@ -463,10 +460,13 @@ pub const FETCH_BATCH_FLOOR_BYTES: u64 = 8 * 1024 * 1024;
 pub const SPARSE_PROBE_MIN_OBJECT_SIZE: u64 = 256 * 1024;
 
 /// The non-empty positive equality pairs among `matchers`, which the
-/// dictionary-first probe checks against LABEL_DICT. Unlike
-/// [`ordinal_equals`] this ignores every other matcher instead of giving up:
-/// a series must satisfy each of these pairs whatever else the set holds, so
-/// a pair absent from the dictionary rules the whole object out.
+/// dictionary-first probe checks against LABEL_DICT and the catalog decodes
+/// narrow the series by. Unlike [`ordinal_equals`] this ignores every other
+/// matcher instead of giving up: a series must satisfy each of these pairs
+/// whatever else the set holds, so a pair absent from the dictionary rules the
+/// whole object out, and what the pairs leave still has to pass
+/// [`matches_series`]. An empty-value equality is not a pair: a series without
+/// the label satisfies it.
 fn positive_equals(matchers: &[LabelMatcher]) -> Vec<(&str, &str)> {
     matchers
         .iter()
@@ -737,7 +737,7 @@ pub enum FetchError {
     /// cumulative ([`DeltaSeries::Refuse`], ADR-5698). Not corruption: the
     /// series is returned as this error rather than read as cumulative.
     #[error(
-        "series {} in segment {key} has value kind {kind}, which queries do not support",
+        "series {} in segment {key} has value kind {kind}, which this read does not support",
         series_id.to_hex()
     )]
     UnsupportedValueKind {
@@ -1437,14 +1437,11 @@ pub struct SegmentFetcher {
     /// `crates/ravel-ingest/src/shard.rs` and every compaction part), so a
     /// nonzero count flags a ref built without one.
     suffix_fallbacks: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Count of catalog label sets materialized during `decode_selected`
-    /// (issue #1076). The materializing path builds one `LabelSet` per
-    /// candidate series before `matches_series` filters, so it adds the whole
-    /// decoded series count; the dictionary-ordinal paths
-    /// (`decode_catalog_matching_v4`, `decode_catalog_v5_chunked_matching`)
-    /// build one only for a series that already matched, so they add just the
-    /// selected count. This is the counter that
-    /// makes the ordinal path's saving observable: same fetched bytes, fewer
+    /// Count of catalog label sets built during `decode_selected` (issue
+    /// #1076), described at
+    /// [`label_sets_materialized`](Self::label_sets_materialized). This is the
+    /// counter that makes the saving of a decode that narrows by dictionary
+    /// ordinal observable: same fetched bytes, fewer
     /// materializations. Shared across clones (an `Arc`), never reset, read the
     /// same way as [`suffix_fallbacks`](Self::suffix_fallbacks).
     label_sets_materialized: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1572,12 +1569,16 @@ impl SegmentFetcher {
         .with_buffer_reservations()
     }
 
-    /// Number of catalog label sets materialized across every
-    /// `decode_selected` this fetcher (or a clone) has run (issue #1076).
-    /// A materializing decode adds its whole candidate-series count; a
-    /// dictionary-ordinal decode adds only the matched count. Exposed so a
-    /// test can pin the ordinal path's materialization saving exactly, and so
-    /// the saving is observable rather than silent.
+    /// Number of catalog label sets built across every `decode_selected` this
+    /// fetcher (or a clone) has run (issue #1076), whether or not the series
+    /// then matched. A decode adds the series the selector's non-empty
+    /// equalities leave: for a selector of those alone they are the matching
+    /// series, for one that holds another matcher too they are the series that
+    /// matcher is then asked about, and for a selector without such an equality
+    /// they are every series of the segment. A sparse object that does not
+    /// qualify for the catalog probe is decoded whole and adds every series
+    /// whatever the selector. Exposed so a test can pin the saving exactly, and
+    /// so the saving is observable rather than silent.
     #[must_use]
     pub fn label_sets_materialized(&self) -> u64 {
         self.label_sets_materialized
@@ -2435,16 +2436,18 @@ impl SegmentFetcher {
     /// - **Below the sparse threshold** a v5 object carries the whole
     ///   SERIES_META (kind 6): fetch LABEL_DICT + SERIES_IDS + SERIES_META and
     ///   decode the run-major catalog, so a label-pruned read fetches no page
-    ///   bytes it will not return.
+    ///   bytes it will not return. Unless `matchers` is empty, the decode finds
+    ///   the matching series before it builds any per-sample provenance, and
+    ///   builds theirs only.
     /// - **At or above the threshold** (SERIES_META absent) the catalog is the
     ///   chunked SERIES_META_CHUNKS plus the SERIES_IDX directory. When the
     ///   object qualifies for the sparse catalog-probe path, fetch
     ///   just its four catalog sections (LABEL_DICT, SERIES_IDS, SERIES_IDX, and
     ///   SERIES_META_CHUNKS, contiguous at the object front) and decode via
-    ///   [`decode_catalog_v5_chunked_matching`] when every matcher is a
-    ///   non-empty positive equality, else [`decode_catalog_v5_chunked`],
-    ///   skipping the TS/VAL/HIST page bytes the whole-object GET would pull
-    ///   in.
+    ///   [`decode_catalog_v5_chunked_matching`] when a matcher is a non-empty
+    ///   positive equality, else [`decode_catalog_v5_chunked`], skipping the
+    ///   TS/VAL/HIST page bytes the whole-object GET would pull in. Every
+    ///   matcher then filters what the decode returned.
     ///   [`Self::sparse_probe_qualifies`] gives the crossover.
     /// - **Otherwise** (a non-qualifying sparse object) fall back to the
     ///   whole-object decode, unchanged.
@@ -2552,12 +2555,8 @@ impl SegmentFetcher {
                 let meta = regions
                     .slice(sm_off, sm_len)
                     .ok_or_else(|| corrupt(key, ravel_segment::SegmentError::SectionOutOfBounds))?;
-                // Whole SERIES_META present (below the sparse threshold). When
-                // every matcher is a non-empty positive equality, resolve them
-                // to dictionary ordinals and let the catalog decoder skip the
-                // label-set materialization of every non-matching series
-                // (issue #1076); otherwise materialize the whole catalog and
-                // filter it.
+                // Whole SERIES_META present (below the sparse threshold):
+                // `decode_series_meta_catalog` returns the matching series.
                 let reservation = self.reserve_catalog_decode(footer, regions)?;
                 let limits = self.limits;
                 let mut charge = BudgetCatalogCharge::new(&self.memory_budget, catalog_use);
@@ -2620,8 +2619,8 @@ impl SegmentFetcher {
                     .await?
                     .into_parts();
                 self.record_materialized(entries.len());
-                // The pruned decode already holds only the matching series;
-                // the filter keeps the result correct whichever decode ran.
+                // The pruned decode applied the equalities only, and the
+                // unpruned one no matcher at all.
                 DecodedCatalog {
                     entries: filter_matching(entries, matchers),
                     reservations: reservation,
@@ -2770,13 +2769,13 @@ impl SegmentFetcher {
     /// crc-verified, so a mis-ranged or corrupt fetch is a typed error, never
     /// wrong data.
     ///
-    /// When [`ordinal_equals`] accepts `matchers` the decode is
+    /// When [`positive_equals`] finds a pair in `matchers` the decode is
     /// [`decode_catalog_v5_chunked_matching`], which returns only the series
     /// holding every pair, and returns none without decompressing a chunk
-    /// when a name or value is absent from LABEL_DICT. Otherwise (a regex or
-    /// negated matcher, an empty-value equality, no matchers) it is
-    /// [`decode_catalog_v5_chunked`], which returns every series. The caller
-    /// filters the result by `matchers` either way.
+    /// when a name or value is absent from LABEL_DICT. Otherwise (only regex,
+    /// negated or empty-value matchers) it is [`decode_catalog_v5_chunked`],
+    /// which returns every series. Neither applies the other matchers: the
+    /// caller filters the result by `matchers`.
     ///
     /// When `matchers` hold a non-empty positive equality and the gate
     /// `probe_gates` keeps for `matchers` grants a two-step probe, LABEL_DICT
@@ -4886,10 +4885,15 @@ fn expected_identity(tenant_hash: TenantHash, seg_ref: &SegmentRef) -> ExpectedI
     }
 }
 
-/// The SERIES_META branch's catalog decode: resolve positive equalities to
-/// dictionary ordinals when every matcher is one (issue #1076), otherwise
-/// materialize the whole catalog and filter it. Returns the matched entries
-/// and how many were materialized.
+/// The SERIES_META branch's catalog decode. Returns the entries matching
+/// `matchers` and how many label sets were built.
+///
+/// A selector of non-empty positive equalities is answered by dictionary
+/// ordinal (issue #1076). Any other non-empty selector narrows by the
+/// equalities it holds the same way and asks [`matches_series`] about the
+/// label set of each series they leave, before the decode builds any
+/// per-sample provenance (issue #5943). An empty selector matches every
+/// series and decodes the whole catalog.
 fn decode_series_meta_catalog(
     loc: &FooterLocation,
     dict: &[u8],
@@ -4899,7 +4903,14 @@ fn decode_series_meta_catalog(
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<(Vec<SeriesEntryV4>, usize), ravel_segment::SegmentError> {
-    if let Some(equals) = ordinal_equals(matchers) {
+    if matchers.is_empty() {
+        decode_catalog_v4_charged(&loc.footer, loc.version, dict, ids, meta, limits, charge).map(
+            |entries| {
+                let materialized = entries.len();
+                (entries, materialized)
+            },
+        )
+    } else if let Some(equals) = ordinal_equals(matchers) {
         decode_catalog_matching_v4_charged(
             &loc.footer,
             loc.version,
@@ -4915,19 +4926,25 @@ fn decode_series_meta_catalog(
             (matched, materialized)
         })
     } else {
-        decode_catalog_v4_charged(&loc.footer, loc.version, dict, ids, meta, limits, charge).map(
-            |entries| {
-                let materialized = entries.len();
-                (filter_matching(entries, matchers), materialized)
-            },
+        decode_catalog_filtered_v4_charged(
+            &loc.footer,
+            loc.version,
+            dict,
+            ids,
+            meta,
+            &positive_equals(matchers),
+            &|labels| matches_series(matchers, labels),
+            limits,
+            charge,
         )
     }
 }
 
 /// The sparse branch's chunked catalog decode: the pruned
-/// [`decode_catalog_v5_chunked_matching`] when every matcher is a non-empty
+/// [`decode_catalog_v5_chunked_matching`] when `matchers` holds a non-empty
 /// positive equality, otherwise the unpruned [`decode_catalog_v5_chunked`].
-/// Unfiltered either way; the caller runs `filter_matching`.
+/// The result is not filtered by the other matchers; the caller runs
+/// `filter_matching`.
 #[allow(clippy::too_many_arguments)]
 fn decode_chunked_catalog(
     loc: &FooterLocation,
@@ -4939,8 +4956,20 @@ fn decode_chunked_catalog(
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, ravel_segment::SegmentError> {
-    match ordinal_equals(matchers) {
-        Some(equals) => decode_catalog_v5_chunked_matching_charged(
+    let equals = positive_equals(matchers);
+    if equals.is_empty() {
+        decode_catalog_v5_chunked_charged(
+            &loc.footer,
+            loc.version,
+            dict,
+            ids,
+            idx,
+            chunks,
+            limits,
+            charge,
+        )
+    } else {
+        decode_catalog_v5_chunked_matching_charged(
             &loc.footer,
             loc.version,
             dict,
@@ -4950,17 +4979,7 @@ fn decode_chunked_catalog(
             &equals,
             limits,
             charge,
-        ),
-        None => decode_catalog_v5_chunked_charged(
-            &loc.footer,
-            loc.version,
-            dict,
-            ids,
-            idx,
-            chunks,
-            limits,
-            charge,
-        ),
+        )
     }
 }
 
@@ -5072,7 +5091,7 @@ pub fn unsupported_version_message(version: u32) -> String {
 /// evaluate. Carries the kind only: the object key and the series stay in the
 /// server log.
 pub fn unsupported_value_kind_message(kind: ValueKind) -> String {
-    format!("a matched series has value kind {kind}, which queries do not support")
+    format!("a matched series has value kind {kind}, which this read does not support")
 }
 
 /// The `Corrupted` detail for an object whose trailer declared an out-of-window
@@ -5417,6 +5436,8 @@ mod tests {
     use crate::engine::merge_soa_runs;
 
     use super::*;
+
+    mod matcher_decode_tests;
 
     fn labels(metric: &str) -> LabelSet {
         LabelSet::new(vec![Label {
@@ -7130,6 +7151,81 @@ mod tests {
         assert_eq!(bits(&soa_eq[0].values), bits(&soa_re[0].values));
         assert_eq!(soa_eq[0].timestamps.len(), 32);
         assert!(soa_absent.is_empty(), "an absent value selects no series");
+    }
+
+    /// A selector holding an equality prunes the chunked decode by it whatever
+    /// else it holds, and the matchers left over are applied afterwards: each
+    /// selector below returns the series and samples it returns with its
+    /// equalities written as regexes, which keeps the unpruned decode.
+    ///
+    /// FLIPS: pruning only when every matcher is an equality materializes
+    /// 4,096 label sets for the first selector instead of one; returning the
+    /// decode unfiltered gives every series of the part to a selector without
+    /// an equality.
+    #[tokio::test]
+    async fn a_mixed_selector_prunes_a_chunked_catalog_to_the_same_answer() {
+        const JOB: (&str, &str) = ("job", "api");
+        let (bytes, tenant_hash, seg_ref) = write_sparse_labelled_segment(4096, 32, &[JOB]).await;
+        let eq = LabelMatcher::equal;
+        let re = |name: &str, pattern: &str| LabelMatcher::regex(name, pattern).expect("regex");
+        let one = "sparse_metric_2000";
+        // The selector, its series, and the series its equalities leave.
+        let cases = [
+            (vec![eq("__name__", one), re("job", "a.*")], 1, 1),
+            (vec![eq("__name__", one), eq("absent", "")], 1, 1),
+            (
+                vec![eq("__name__", one), LabelMatcher::not_equal("job", "api")],
+                0,
+                1,
+            ),
+            (
+                vec![eq("job", "api"), re("__name__", "sparse_metric_200.")],
+                10,
+                4096,
+            ),
+            (vec![eq("__name__", "ghost"), re("job", "a.*")], 0, 0),
+        ];
+        for (mixed, series, left) in cases {
+            let no_equality: Vec<LabelMatcher> = mixed
+                .iter()
+                .map(|m| match m.op {
+                    MatchOp::Eq if !m.value.is_empty() => re(&m.name, &m.value),
+                    _ => m.clone(),
+                })
+                .collect();
+            let mut answers = Vec::new();
+            for (matchers, built) in [(&mixed, left), (&no_equality, 4096)] {
+                let (fetcher, _metrics) =
+                    metered_fetcher(&seg_ref.data_object_key, bytes.clone()).await;
+                let fetcher = fetcher.with_whole_object_threshold(0);
+                let accounting = QueryAccounting::new();
+                let (loc, total, _etag, _regions) = fetcher
+                    .open_segment(tenant_hash, &seg_ref, &accounting)
+                    .await
+                    .expect("open segment");
+                assert!(
+                    fetcher
+                        .sparse_probe_qualifies(&loc.footer, total, matchers)
+                        .is_some(),
+                    "{matchers:?} takes the sparse catalog-probe path"
+                );
+                let (soa, _stats) = fetcher
+                    .fetch_soa(tenant_hash, &seg_ref, matchers)
+                    .await
+                    .expect("fetch_soa");
+                assert_eq!(soa.len(), series, "{matchers:?}");
+                assert_eq!(fetcher.label_sets_materialized(), built, "{matchers:?}");
+                answers.push(
+                    soa.into_iter()
+                        .map(|s| {
+                            let bits: Vec<u64> = s.values.iter().map(|v| v.to_bits()).collect();
+                            (s.series_id, s.labels, s.timestamps, bits)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert_eq!(answers[0], answers[1], "{mixed:?}");
+        }
     }
 
     /// Every GET the RSEG fetcher issues is timed under the phase its
@@ -10424,8 +10520,8 @@ mod tests {
     }
 
     /// An equality-only matcher set takes the ordinal path and materializes
-    /// exactly the selected series; a same-result regex or negated set takes
-    /// the materializing path and materializes the whole catalog. Both return
+    /// exactly the selected series; a same-result regex holds no equality to
+    /// narrow by, so a label set is built for every series. Both return
     /// the identical series set and move the identical fetched bytes: the
     /// ordinal path's only difference is the materialization count.
     #[tokio::test]
@@ -10445,7 +10541,7 @@ mod tests {
             .await
             .expect("ordinal fetch");
 
-        // Materializing path: an anchored regex selecting exactly l0="hot".
+        // No equality: an anchored regex selecting exactly l0="hot".
         let (fetcher_mat, metrics_mat) =
             metered_fetcher(&seg_ref.data_object_key, bytes.clone()).await;
         let fetcher_mat = fetcher_mat.with_whole_object_threshold(0);
@@ -10463,7 +10559,7 @@ mod tests {
         assert_eq!(ids_ord, ids_mat, "both paths select the identical series");
 
         // Materialization counts, exact: ordinal builds only the matched label
-        // sets, the materializing path builds one per candidate series.
+        // sets, the predicate path builds one per series of the segment.
         assert_eq!(
             fetcher_ord.label_sets_materialized(),
             MATCHED as u64,
@@ -10472,7 +10568,7 @@ mod tests {
         assert_eq!(
             fetcher_mat.label_sets_materialized(),
             N as u64,
-            "materializing path materializes every candidate series"
+            "predicate path materializes every series without an equality"
         );
 
         // Fetched bytes are identical: same catalog sections, same matched
@@ -10485,8 +10581,7 @@ mod tests {
     }
 
     /// An equality on a value no series carries (absent from the LABEL_DICT)
-    /// selects zero series on the ordinal path, matching the materializing
-    /// path, and materializes nothing.
+    /// selects zero series on the ordinal path, and materializes nothing.
     #[tokio::test]
     async fn ordinal_equality_on_absent_value_selects_zero() {
         let (bytes, tenant_hash, seg_ref) = write_ordinal_fixture(500, 4, 50);
@@ -10507,9 +10602,9 @@ mod tests {
 
     /// `__name__` is an ordinary dictionary label on the ordinal path (the
     /// writer stores it at ordinal 0), so an equality on it selects exactly the
-    /// one series carrying that metric name, the same series the materializing
+    /// one series carrying that metric name, the same series the predicate
     /// path selects for the anchored regex `__name__=~"m7"`, and materializes
-    /// exactly one label set where the materializing path builds all 500.
+    /// exactly one label set where the predicate path builds all 500.
     #[tokio::test]
     async fn ordinal_equality_on_metric_name_selects_one_series() {
         const N: usize = 500;
@@ -10535,7 +10630,7 @@ mod tests {
         assert_eq!(soa_mat.len(), 1, "the anchored regex selects the same one");
         assert_eq!(
             soa_ord[0].series_id, soa_mat[0].series_id,
-            "the ordinal path selects the series the materializing path selects"
+            "the ordinal path selects the series the predicate path selects"
         );
         assert_eq!(
             fetcher_ord.label_sets_materialized(),
@@ -10545,12 +10640,12 @@ mod tests {
         assert_eq!(
             fetcher_mat.label_sets_materialized(),
             N as u64,
-            "the materializing path materializes every candidate series"
+            "the predicate path materializes every series without an equality"
         );
     }
 
-    /// A negated equality falls back to the materializing path (it materializes
-    /// the whole catalog) and returns the correct complement; an equality on the
+    /// A negated equality is not answered by ordinal: a label set is built for
+    /// every series, and the result is the correct complement. An equality on the
     /// same label takes the ordinal path over the same fixture.
     #[tokio::test]
     async fn negated_equality_falls_back_and_stays_correct() {
@@ -10573,7 +10668,7 @@ mod tests {
         assert_eq!(
             fetcher_ne.label_sets_materialized(),
             N as u64,
-            "negated equality materializes the whole catalog (fallback)"
+            "negated equality builds a label set for every series"
         );
 
         let (fetcher_eq, _m2) = metered_fetcher(&seg_ref.data_object_key, bytes).await;

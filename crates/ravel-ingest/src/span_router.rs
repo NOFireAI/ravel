@@ -18,7 +18,7 @@ use ravel_otlp::traces_normalize::NormalizedSpan;
 use ravel_types::CommitToken;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::budget::{BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit};
+use crate::budget::{BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit, ShardCharges};
 use crate::clock::Clock;
 use crate::compat::{CompatSlot, IngestCompatPolicy, PublishLifetimeAboveCompat};
 use crate::config::IngestConfig;
@@ -71,6 +71,14 @@ pub fn shard_for_span(trace_id: &[u8; 16], shard_count: u32) -> u32 {
     let mut prefix = [0u8; 8];
     prefix.copy_from_slice(&hash.as_bytes()[..8]);
     (u64::from_le_bytes(prefix) % u64::from(shard_count.max(1))) as u32
+}
+
+/// The byte budget's charge for `spans` together.
+fn est_spans_bytes(spans: &[NormalizedSpan]) -> u64 {
+    spans
+        .iter()
+        .map(|span| est_span_bytes(span) as u64)
+        .fold(0u64, u64::saturating_add)
 }
 
 /// One token per shard the request's spans flushed through. Empty in buffered
@@ -454,6 +462,23 @@ impl SpanIngestRouter {
         }
     }
 
+    /// Nanoseconds since the arrival of the oldest row this router's shards
+    /// hold in an open buffer or an unreaped flush, by the router's clock at
+    /// this call; 0 when there is none, or when the clock went back (ADR-5567
+    /// task 7a). It can read too old until the shard's next flush tick. A row
+    /// still in a shard's mailbox is not in it.
+    pub fn unwritten_oldest_age_ns(&self) -> u64 {
+        self.metrics
+            .unwritten_arrivals()
+            .oldest_age_ns(self.clock.as_ref())
+    }
+
+    /// The flush permits each shard of this router has: the size of the
+    /// semaphore its flushes wait on.
+    pub fn flush_permits(&self) -> u32 {
+        self.config.max_inflight_flushes
+    }
+
     /// The pending strict-ack budget this router's strict submits draw on,
     /// for an admission layer that takes the permit before the request body
     /// is read and hands it back through [`Self::submit_admitted`].
@@ -593,19 +618,14 @@ impl SpanIngestRouter {
 
         // Global ingest byte budget (ADR-0069 decision 1): charge the estimated
         // buffered bytes and shed at the ceiling before routing, so a shed
-        // request touches no shard and mints no commit token. The charge is
-        // cloned into every shard message below and refunded when the flush(es)
-        // holding these bytes complete or fail; any early return from here on
-        // drops the not-yet-handed-off clones, so nothing leaks.
-        let estimate: u64 = spans
-            .iter()
-            .map(|s| est_span_bytes(s) as u64)
-            .fold(0u64, u64::saturating_add);
-        let charge = Arc::new(
-            self.budget
-                .try_charge(estimate)
-                .map_err(|_| SpanWriteError::BufferBudgetExceeded)?,
-        );
+        // request touches no shard and mints no commit token. `ShardCharges`
+        // gives every shard message below its guard by the router's refund
+        // rule; any early return from here on drops what was not handed off,
+        // so nothing leaks.
+        let charge = self
+            .budget
+            .try_charge(est_spans_bytes(&spans))
+            .map_err(|_| SpanWriteError::BufferBudgetExceeded)?;
 
         // Route against the tenant's current generation view. On a cached view
         // older than `C` this can wait for a provisioning read
@@ -660,6 +680,16 @@ impl SpanIngestRouter {
                 .note_refusal(ravel_types::Signal::Spans, capped);
             return Err(SpanWriteError::DeferralCapReached);
         }
+        let mut charges = ShardCharges::new(self.config.budget_refund, charge, || {
+            shard_ids
+                .iter()
+                .map(|shard| {
+                    by_shard
+                        .get(shard)
+                        .map_or(0, |spans| est_spans_bytes(spans))
+                })
+                .collect()
+        });
 
         // Parallel to `ack_rxs`: the shard each receiver belongs to, so a
         // closed ack channel is attributed to the right shard and counted as
@@ -686,7 +716,7 @@ impl SpanIngestRouter {
                 tenant: tenant.clone(),
                 spans,
                 ack,
-                charge: Some(Arc::clone(&charge)),
+                charge: charges.take_next(),
                 arrival,
             };
             if set[shard as usize].tx.send(msg).await.is_err() {
@@ -723,6 +753,18 @@ impl SpanIngestRouter {
                 _permit: permit,
             },
         })
+    }
+
+    /// As [`crate::IngestRouter`]'s `queue_shutdown`.
+    #[cfg(test)]
+    pub(crate) fn queue_shutdown(&self, shard: usize) {
+        let tx = &self.switch.all_sets()[0][shard].tx;
+        let (done, _) = oneshot::channel();
+        let mut msg = SpanShardMsg::Shutdown { done };
+        while tx.try_send(msg).is_ok() {
+            let (done, _) = oneshot::channel();
+            msg = SpanShardMsg::FlushNow { done };
+        }
     }
 
     /// Records the first observation of a shard actor's death, deduped so a

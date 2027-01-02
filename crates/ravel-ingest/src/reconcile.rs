@@ -120,6 +120,16 @@
 //!
 //! A backend that reports no usable modification time (`<= 0`) gets neither
 //! treatment: its keys are read, as before, and never reaped.
+//!
+//! ## Idle tenants (ADR-0057, 2027-01-01 amendment)
+//!
+//! A tenant that was quiet in every cycle of the last hour (no active series or
+//! stream, no admitted byte, no created identity, no rate share of zero, every
+//! snapshot PUT succeeded) is idle on this process, and a cycle sends no request
+//! for it. Its siblings then drop this process from `N` once its last snapshot is
+//! stale. The first cycle after an admitted byte reconciles the tenant again.
+//! The decision is per tenant and not per signal, because `N` and the rate
+//! buckets are per tenant.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -402,7 +412,9 @@ pub struct ReconcileCycleStats {
     pub cycle_duration_ns: i64,
     /// `ravel_admission_reconciliation_siblings_observed` (gauge): distinct
     /// non-stale sibling processes seen across every (tenant, signal) this
-    /// cycle, which is the live fleet size this process reconciled against.
+    /// cycle reconciled. A sibling that is idle on all of those tenants is not
+    /// counted, so zero is normal when every tenant is idle or when each
+    /// tenant's traffic stays on one process.
     pub siblings_observed: u64,
     /// `ravel_admission_reconciliation_stale_keys_skipped` (gauge): listed keys
     /// whose GET was skipped because the LIST already showed them past the
@@ -420,7 +432,8 @@ pub struct ReconcileCycleStats {
 }
 
 /// Run exactly one reconciliation cycle for every (tenant, signal) the process
-/// currently tracks (ADR-0057 sections 1-3). This is the whole mechanism; the
+/// currently tracks, except for tenants that are idle on it (ADR-0057 sections
+/// 1-3 and the 2027-01-01 amendment). This is the whole mechanism; the
 /// server wraps it in a periodic loop with clean shutdown (like the fold and
 /// maintenance tasks), so the interval/lifecycle lives there and the cycle
 /// itself stays unit-testable.
@@ -450,8 +463,9 @@ pub async fn reconcile_once(
     let states = controller.snapshot_for_reconciliation(now_ns);
     for state in states {
         // 1. Write this process's own per-signal snapshots (Overwrite: single
-        //    writer, no CAS). A write failure is logged and self-corrects next
-        //    interval; it is NOT the counted read failure.
+        //    writer, no CAS). A write failure is logged, ends the tenant's run
+        //    of quiet cycles and self-corrects next interval; it is NOT the
+        //    counted read failure.
         for &signal in &state.signals {
             let snapshot = AdmissionUsageSnapshot {
                 format_version: SNAPSHOT_FORMAT_VERSION,
@@ -482,6 +496,7 @@ pub async fn reconcile_once(
                 )
                 .await
             {
+                controller.record_snapshot_write_failure(&state.tenant);
                 tracing::warn!(
                     key = %key,
                     error = %err,
@@ -618,7 +633,9 @@ mod tests {
     use ravel_object_store::fault::{
         FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
     };
+    use ravel_object_store::instrument::InstrumentedStore;
     use ravel_object_store::memory::MemoryStore;
+    use ravel_types::logstream::LogStreamId;
     use ravel_types::{SeriesId, TenantId};
 
     use super::*;
@@ -1324,5 +1341,575 @@ mod tests {
             stats,
             "the cycle publishes the same figures it returned, for the exporter to read"
         );
+    }
+
+    // ----- Idle tenants (ADR-0057, 2027-01-01 amendment) -----
+
+    const HOUR_NS: i64 = 3_600 * 1_000_000_000;
+    /// The start of an activity epoch, so a series admitted here is active for
+    /// exactly two hours.
+    const T0: i64 = 500_000 * HOUR_NS;
+
+    type CountingStore = InstrumentedStore<FaultStore<MemoryStore>>;
+
+    fn counting_store(plan: FaultPlan) -> CountingStore {
+        InstrumentedStore::new(FaultStore::new(MemoryStore::new(), plan))
+    }
+
+    /// The store requests of one cycle. `other` is every operation that is not
+    /// a PUT, LIST or GET.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Requests {
+        put: u64,
+        list: u64,
+        get: u64,
+        other: u64,
+    }
+
+    const NOTHING: Requests = requests(0, 0, 0);
+
+    const fn requests(put: u64, list: u64, get: u64) -> Requests {
+        Requests {
+            put,
+            list,
+            get,
+            other: 0,
+        }
+    }
+
+    fn requests_so_far(store: &CountingStore) -> Requests {
+        let s = store.metrics().snapshot();
+        Requests {
+            put: s.put.calls,
+            list: s.list.calls,
+            get: s.get.calls,
+            other: s.head.calls + s.list_delimited.calls + s.delete.calls,
+        }
+    }
+
+    /// Run one cycle and return the requests it sent.
+    async fn cycle(
+        controller: &AdmissionController,
+        store: &CountingStore,
+        now_ns: i64,
+    ) -> Requests {
+        let before = requests_so_far(store);
+        reconcile_once(controller, store, R, now_ns).await;
+        let after = requests_so_far(store);
+        Requests {
+            put: after.put - before.put,
+            list: after.list - before.list,
+            get: after.get - before.get,
+            other: after.other - before.other,
+        }
+    }
+
+    fn process(limits: AdmissionLimits) -> AdmissionController {
+        AdmissionController::new(TestClock::new(T0), limits)
+    }
+
+    fn admit_bytes(
+        controller: &AdmissionController,
+        tenant: &TenantId,
+        signal: Signal,
+        bytes: u64,
+        now_ns: i64,
+    ) {
+        controller
+            .check_byte_rate(tenant, signal, bytes, now_ns)
+            .expect("the request is admitted");
+    }
+
+    fn rate(controller: &AdmissionController, tenant: &TenantId) -> u64 {
+        controller
+            .effective_byte_rate_per_sec(tenant)
+            .expect("a bounded byte rate")
+    }
+
+    /// The snapshot `controller` last wrote, read past the request counters.
+    async fn own_snapshot(
+        controller: &AdmissionController,
+        store: &CountingStore,
+        tenant: &TenantId,
+        signal: Signal,
+    ) -> AdmissionUsageSnapshot {
+        let key = snapshot_key(&tenant.hash(), signal, &controller.process_id().to_string());
+        let got = store
+            .inner()
+            .get(&key, GetRange::Full)
+            .await
+            .expect("own snapshot");
+        AdmissionUsageSnapshot::decode(got.data.as_ref()).expect("decodes")
+    }
+
+    /// A tenant with series and streams costs 1 PUT and 1 LIST per signal (and
+    /// 1 GET per signal with a live sibling) while it sends, while its
+    /// identities are active and through the idle hour, and nothing after it.
+    /// The first cycle after an admitted byte costs the same as before.
+    #[tokio::test]
+    async fn an_idle_tenant_sends_no_request_with_and_without_a_sibling() {
+        let tenant = TenantId::new("acme");
+        for siblings in [0u64, 1] {
+            let store = counting_store(FaultPlan::empty());
+            let a = process(count_only_limits(100));
+            let b = process(count_only_limits(100));
+            let reconciled = requests(2, 2, 2 * siblings);
+
+            // The last sample is at T0 + 5 R. Its identities expire at T0 + 2 h,
+            // the first quiet cycle, so the last cycle that sends is R before
+            // T0 + 3 h.
+            for i in 0..(3 * 360 + 30) {
+                let now = T0 + i * R_NS;
+                if siblings == 1 {
+                    admit_bytes(&b, &tenant, Signal::Metrics, 1, now);
+                    admit_bytes(&b, &tenant, Signal::Logs, 1, now);
+                    reconcile_once(&b, &store, R, now).await;
+                }
+                if i <= 5 {
+                    admit_bytes(&a, &tenant, Signal::Metrics, 1, now);
+                    admit_bytes(&a, &tenant, Signal::Logs, 1, now);
+                    a.admit_series(&tenant, [series(1)], now);
+                    a.admit_streams(&tenant, [LogStreamId([1; 16])], now);
+                }
+                let expected = if now < T0 + 3 * HOUR_NS {
+                    reconciled
+                } else {
+                    NOTHING
+                };
+                assert_eq!(
+                    cycle(&a, &store, now).await,
+                    expected,
+                    "cycle {i} with {siblings} siblings"
+                );
+            }
+
+            let now = T0 + 4 * HOUR_NS;
+            if siblings == 1 {
+                admit_bytes(&b, &tenant, Signal::Metrics, 1, now);
+                admit_bytes(&b, &tenant, Signal::Logs, 1, now);
+                reconcile_once(&b, &store, R, now).await;
+            }
+            admit_bytes(&a, &tenant, Signal::Metrics, 1, now);
+            assert_eq!(cycle(&a, &store, now).await, reconciled, "resumed");
+        }
+    }
+
+    /// The hour counts from the first quiet cycle: the cycle one interval
+    /// before it is complete still sends, and the next does not.
+    #[tokio::test]
+    async fn the_idle_hour_ends_exactly_one_hour_after_the_first_quiet_cycle() {
+        let tenant = TenantId::new("traces");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(100));
+        admit_bytes(&a, &tenant, Signal::Spans, 1, T0);
+        assert_eq!(cycle(&a, &store, T0).await, requests(1, 1, 0));
+
+        let first_quiet = T0 + R_NS;
+        for i in 0..360 {
+            assert_eq!(
+                cycle(&a, &store, first_quiet + i * R_NS).await,
+                requests(1, 1, 0),
+                "quiet cycle {i}"
+            );
+        }
+        assert_eq!(
+            cycle(&a, &store, first_quiet + HOUR_NS).await,
+            NOTHING,
+            "the hour is complete"
+        );
+    }
+
+    /// A clock that steps back, by less or by more than an hour, does not make
+    /// a tenant idle before the hour has passed.
+    #[tokio::test]
+    async fn a_clock_that_steps_back_does_not_make_a_tenant_idle_early() {
+        let tenant = TenantId::new("traces");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(100));
+        admit_bytes(&a, &tenant, Signal::Spans, 1, T0);
+        let since = T0 + R_NS;
+        for now in [
+            T0,
+            since,
+            since - HOUR_NS / 2,
+            since - 2 * HOUR_NS,
+            since - HOUR_NS,
+            since + HOUR_NS - 1,
+        ] {
+            assert_eq!(
+                cycle(&a, &store, now).await,
+                requests(1, 1, 0),
+                "{} s from the first quiet cycle",
+                (now - since) / 1_000_000_000
+            );
+        }
+        assert_eq!(cycle(&a, &store, since + HOUR_NS).await, NOTHING);
+    }
+
+    /// A tenant that sends only traces, one request every 30 s, has quiet
+    /// cycles between its requests and is still reconciled in every cycle, so
+    /// its sibling keeps enforcing half of the cap throughout.
+    #[tokio::test]
+    async fn a_traces_only_tenant_with_gaps_stays_in_its_siblings_n() {
+        let tenant = TenantId::new("traces");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(100));
+        let b = process(rate_only_limits(100));
+        for i in 0..(2 * 360 + 60) {
+            let now = T0 + i * R_NS;
+            if i % 3 == 0 {
+                admit_bytes(&a, &tenant, Signal::Spans, 1, now);
+            }
+            admit_bytes(&b, &tenant, Signal::Spans, 1, now);
+            let siblings = u64::from(i > 0);
+            assert_eq!(
+                cycle(&a, &store, now).await,
+                requests(1, 1, siblings),
+                "cycle {i}"
+            );
+            let stats = reconcile_once(&b, &store, R, now).await;
+            assert_eq!(stats.siblings_observed, 1, "cycle {i}");
+            assert_eq!(rate(&b, &tenant), 50, "N stays 2 in cycle {i}");
+        }
+    }
+
+    /// A failed snapshot PUT in the last cycle of the hour keeps the tenant
+    /// reconciling, and the hour starts again at the next quiet cycle. One
+    /// failed signal is enough, whichever of the tenant's signals it is.
+    #[tokio::test]
+    async fn a_failed_last_put_restarts_the_idle_hour() {
+        let tenant = TenantId::new("acme");
+        for failing in [Signal::Metrics, Signal::Spans] {
+            // PUT 1 is the cycle at T0, so PUT 361 is the cycle at T0 + 360 R,
+            // the last one that sends.
+            let plan = FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Transient("put down".into()))
+                    .with_key_contains(format!("/{}/admission/", failing.key_prefix()))
+                    .with_occurrence(Occurrence::Nth(361)),
+            );
+            let store = counting_store(plan);
+            let a = process(rate_only_limits(100));
+            admit_bytes(&a, &tenant, Signal::Metrics, 1, T0);
+            admit_bytes(&a, &tenant, Signal::Spans, 1, T0);
+
+            for i in 0..=720 {
+                let fired = store.inner().fault_count(Op::Put, FaultKind::Transient);
+                assert_eq!(fired, u64::from(i > 360), "before cycle {i}");
+                assert_eq!(
+                    cycle(&a, &store, T0 + i * R_NS).await,
+                    requests(2, 2, 0),
+                    "cycle {i}, {failing:?} failing"
+                );
+            }
+            assert_eq!(
+                cycle(&a, &store, T0 + 721 * R_NS).await,
+                NOTHING,
+                "one hour after the first quiet cycle that followed the failure"
+            );
+        }
+    }
+
+    /// A failed sibling read in a quiet cycle does not restart the hour.
+    #[tokio::test]
+    async fn a_failed_sibling_read_does_not_restart_the_idle_hour() {
+        let tenant = TenantId::new("traces");
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::List, ScriptedFault::Transient("list down".into()))
+                .with_key_contains("/admission/")
+                .with_occurrence(Occurrence::Nth(361)),
+        );
+        let store = counting_store(plan);
+        let a = process(rate_only_limits(100));
+        admit_bytes(&a, &tenant, Signal::Spans, 1, T0);
+        for i in 0..=360 {
+            assert_eq!(
+                cycle(&a, &store, T0 + i * R_NS).await,
+                requests(1, 1, 0),
+                "cycle {i}"
+            );
+        }
+        assert_eq!(
+            store.inner().fault_count(Op::List, FaultKind::Transient),
+            1,
+            "the last LIST failed"
+        );
+        assert_eq!(cycle(&a, &store, T0 + 361 * R_NS).await, NOTHING);
+    }
+
+    /// The idle decision is per tenant: a signal that stopped is reconciled for
+    /// as long as another signal of its tenant sends, and an idle tenant beside
+    /// it sends nothing.
+    #[tokio::test]
+    async fn a_quiet_signal_is_reconciled_while_its_tenant_sends_another() {
+        let busy = TenantId::new("busy");
+        let gone = TenantId::new("gone");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(100));
+        admit_bytes(&a, &busy, Signal::Spans, 1, T0);
+        admit_bytes(&a, &gone, Signal::Spans, 1, T0);
+        for i in 0..(2 * 360) {
+            let now = T0 + i * R_NS;
+            admit_bytes(&a, &busy, Signal::Metrics, 1, now);
+            let expected = if i <= 360 {
+                requests(3, 3, 0)
+            } else {
+                requests(2, 2, 0)
+            };
+            assert_eq!(cycle(&a, &store, now).await, expected, "cycle {i}");
+        }
+    }
+
+    /// A process whose siblings held the tenant at its caps has thresholds of
+    /// zero. Once the tenant is idle it admits a new series and a new stream
+    /// before its next cycle.
+    #[tokio::test]
+    async fn a_process_idle_under_a_full_fleet_admits_a_new_series_on_resume() {
+        let tenant = TenantId::new("acme");
+        let store = counting_store(FaultPlan::empty());
+        let holder = process(count_only_limits(4));
+        let idle = process(count_only_limits(4));
+        let (new_series, new_stream) = (series(9), LogStreamId([9; 16]));
+        admit_bytes(&idle, &tenant, Signal::Metrics, 1, T0);
+        admit_bytes(&idle, &tenant, Signal::Logs, 1, T0);
+
+        for i in 0..=360 {
+            let now = T0 + i * R_NS;
+            holder.admit_series(&tenant, (0..4).map(series), now);
+            holder.admit_streams(&tenant, (0..4).map(|b| LogStreamId([b; 16])), now);
+            reconcile_once(&holder, &store, R, now).await;
+            assert_eq!(cycle(&idle, &store, now).await, requests(2, 2, 2));
+            assert_eq!(
+                idle.effective_max_active_series(&tenant),
+                Some(CountLimit::Bounded(0)),
+                "the holder fills the cap in cycle {i}"
+            );
+        }
+        let now = T0 + 360 * R_NS;
+        assert_eq!(
+            idle.admit_series(&tenant, [new_series], now).admitted,
+            [],
+            "the reconciled series threshold refuses"
+        );
+        assert_eq!(
+            idle.admit_streams(&tenant, [new_stream], now).admitted,
+            [],
+            "the reconciled stream threshold refuses"
+        );
+
+        let now = T0 + 361 * R_NS;
+        assert_eq!(cycle(&idle, &store, now).await, NOTHING);
+
+        let resume = now + R_NS / 2;
+        admit_bytes(&idle, &tenant, Signal::Metrics, 1, resume);
+        admit_bytes(&idle, &tenant, Signal::Logs, 1, resume);
+        assert_eq!(
+            idle.admit_series(&tenant, [new_series], resume).admitted,
+            [new_series]
+        );
+        assert_eq!(
+            idle.admit_streams(&tenant, [new_stream], resume).admitted,
+            [new_stream]
+        );
+    }
+
+    /// One process resumes beside an active one. The active one enforces the
+    /// whole cap C until its next cycle, and the resumed one the rate it kept:
+    /// C / 2 when it went idle beside the other, C when it went idle alone. The
+    /// sum is at most 2 C, and C once both have cycled.
+    #[tokio::test]
+    async fn one_process_that_resumes_beside_an_active_one_stays_within_twice_the_cap() {
+        let tenant = TenantId::new("traces");
+        const C: u64 = 100;
+        for (together, kept) in [(true, C / 2), (false, C)] {
+            let store = counting_store(FaultPlan::empty());
+            let active = process(rate_only_limits(C));
+            let resumed = process(rate_only_limits(C));
+            admit_bytes(&resumed, &tenant, Signal::Spans, 1, T0);
+            let mut now = T0;
+            for i in 0..=370 {
+                now = T0 + i * R_NS;
+                // Alone: the other process starts once this one is idle.
+                if together || i > 361 {
+                    admit_bytes(&active, &tenant, Signal::Spans, 1, now);
+                    reconcile_once(&active, &store, R, now).await;
+                }
+                let sent = cycle(&resumed, &store, now).await;
+                assert_eq!(sent == NOTHING, i >= 361, "cycle {i}");
+            }
+            let rates = || (rate(&active, &tenant), rate(&resumed, &tenant));
+            assert_eq!(rates(), (C, kept), "while it is idle");
+
+            now += R_NS;
+            admit_bytes(&resumed, &tenant, Signal::Spans, 1, now);
+            admit_bytes(&active, &tenant, Signal::Spans, 1, now);
+            assert_eq!(rates(), (C, kept), "resumed, before any cycle");
+            assert!(C + kept <= 2 * C);
+
+            reconcile_once(&resumed, &store, R, now).await;
+            assert_eq!(rates(), (C, C / 2), "the resumed one has cycled");
+            reconcile_once(&active, &store, R, now).await;
+            assert_eq!(rates(), (C / 2, C / 2), "both have cycled");
+        }
+    }
+
+    /// Two processes that go idle in the same cycle each keep C / 2, so they
+    /// resume with a sum of C. The first to cycle finds only the other's stale
+    /// snapshot and enforces C until its second cycle.
+    #[tokio::test]
+    async fn two_processes_idle_since_the_same_cycle_resume_with_equal_shares() {
+        let tenant = TenantId::new("traces");
+        const C: u64 = 100;
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(C));
+        let b = process(rate_only_limits(C));
+        admit_bytes(&a, &tenant, Signal::Spans, 1, T0);
+        admit_bytes(&b, &tenant, Signal::Spans, 1, T0);
+        let mut now = T0;
+        for i in 0..=370 {
+            now = T0 + i * R_NS;
+            let sent = (
+                cycle(&a, &store, now).await == NOTHING,
+                cycle(&b, &store, now).await == NOTHING,
+            );
+            assert_eq!(sent, (i >= 361, i >= 361), "cycle {i}");
+        }
+        let rates = || (rate(&a, &tenant), rate(&b, &tenant));
+
+        now += R_NS;
+        admit_bytes(&a, &tenant, Signal::Spans, 1, now);
+        admit_bytes(&b, &tenant, Signal::Spans, 1, now);
+        assert_eq!(rates(), (C / 2, C / 2), "resumed, before any cycle");
+
+        reconcile_once(&a, &store, R, now).await;
+        assert_eq!(rates(), (C, C / 2), "b has not written yet");
+        reconcile_once(&b, &store, R, now).await;
+        assert_eq!(rates(), (C, C / 2));
+        reconcile_once(&a, &store, R, now + R_NS).await;
+        assert_eq!(rates(), (C / 2, C / 2), "each has seen the other");
+    }
+
+    /// Rejected requests are not activity: a tenant that only has rejections
+    /// is idle after an hour of them, and its first admitted byte reconciles
+    /// it.
+    #[tokio::test]
+    async fn a_tenant_with_only_rejected_requests_becomes_idle() {
+        let tenant = TenantId::new("refused");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(1)); // burst 1000
+        for i in 0..=370 {
+            let now = T0 + i * R_NS;
+            a.check_byte_rate(&tenant, Signal::Metrics, 1001, now)
+                .expect_err("over the burst");
+            a.record_clock_rejection(&tenant, Signal::Metrics);
+            let expected = if i < 360 { requests(1, 1, 0) } else { NOTHING };
+            assert_eq!(cycle(&a, &store, now).await, expected, "cycle {i}");
+        }
+        let now = T0 + 371 * R_NS;
+        admit_bytes(&a, &tenant, Signal::Metrics, 1, now);
+        assert_eq!(cycle(&a, &store, now).await, requests(1, 1, 0));
+    }
+
+    /// A cap below one byte per second and process gives each a share of zero.
+    /// A process with that share keeps reconciling a quiet tenant, so it gets
+    /// the whole cap back once its sibling is gone.
+    #[tokio::test]
+    async fn a_tenant_with_a_rate_share_of_zero_does_not_become_idle() {
+        let tenant = TenantId::new("tiny");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(1)); // burst 1000
+        let b = process(rate_only_limits(1));
+        admit_bytes(&a, &tenant, Signal::Spans, 1000, T0);
+        admit_bytes(&b, &tenant, Signal::Spans, 1000, T0);
+        for i in 0..=370 {
+            let now = T0 + i * R_NS;
+            reconcile_once(&b, &store, R, now).await;
+            assert_eq!(cycle(&a, &store, now).await, requests(1, 1, 1), "cycle {i}");
+        }
+        assert_eq!(rate(&a, &tenant), 0);
+        a.check_byte_rate(&tenant, Signal::Spans, 1, T0 + 370 * R_NS)
+            .expect_err("no token and no refill");
+
+        // The sibling's last snapshot is stale from the third cycle on.
+        for i in 371..=373 {
+            cycle(&a, &store, T0 + i * R_NS).await;
+        }
+        assert_eq!(rate(&a, &tenant), 1);
+        admit_bytes(&a, &tenant, Signal::Spans, 1, T0 + 374 * R_NS);
+    }
+
+    /// The same for the creation rate: a process with a share of zero and no
+    /// token left admits a new series again once its sibling is gone.
+    #[tokio::test]
+    async fn a_tenant_with_a_creation_share_of_zero_does_not_become_idle() {
+        let tenant = TenantId::new("few");
+        let store = counting_store(FaultPlan::empty());
+        let limits = AdmissionLimits {
+            ingest_byte_rate: RateLimit::Unlimited,
+            series_creation_rate: RateLimit::Bounded {
+                per_sec: 1,
+                burst: 1,
+            },
+            ..rate_only_limits(1)
+        };
+        let a = process(limits);
+        let b = process(limits);
+        for p in [&a, &b] {
+            admit_bytes(p, &tenant, Signal::Metrics, 1, T0);
+            p.check_series_creation_rate(&tenant, &[series(1)], T0)
+                .expect("the burst holds one series");
+        }
+        for i in 0..=370 {
+            let now = T0 + i * R_NS;
+            reconcile_once(&b, &store, R, now).await;
+            assert_eq!(cycle(&a, &store, now).await, requests(1, 1, 1), "cycle {i}");
+        }
+        a.check_series_creation_rate(&tenant, &[series(2)], T0 + 370 * R_NS)
+            .expect_err("no token and no refill");
+
+        // The sibling's last snapshot is stale from the third cycle on.
+        for i in 371..=373 {
+            cycle(&a, &store, T0 + i * R_NS).await;
+        }
+        a.check_series_creation_rate(&tenant, &[series(2)], T0 + 374 * R_NS)
+            .expect("the share is the whole cap");
+    }
+
+    /// The first cycle after a resume reports exactly the flow since the last
+    /// cycle that was sent, in every signal's snapshot, and the one after it
+    /// reports none of it again.
+    #[tokio::test]
+    async fn the_first_cycle_after_a_resume_reports_each_byte_once() {
+        let tenant = TenantId::new("acme");
+        let store = counting_store(FaultPlan::empty());
+        let a = process(rate_only_limits(100));
+        admit_bytes(&a, &tenant, Signal::Spans, 7, T0);
+        for i in 0..=370 {
+            let sent = cycle(&a, &store, T0 + i * R_NS).await;
+            assert_eq!(sent == NOTHING, i >= 361, "cycle {i}");
+            if i == 0 {
+                let snap = own_snapshot(&a, &store, &tenant, Signal::Spans).await;
+                assert_eq!(snap.byte_rate_consumed_since_last_snapshot, 7);
+            }
+        }
+
+        let now = T0 + 371 * R_NS;
+        admit_bytes(&a, &tenant, Signal::Spans, 11, now - 2);
+        admit_bytes(&a, &tenant, Signal::Metrics, 13, now - 1);
+        a.admit_series(&tenant, [series(1), series(2)], now - 1);
+        for (at, bytes, created) in [(now, 24, 2), (now + R_NS, 0, 0)] {
+            assert_eq!(cycle(&a, &store, at).await, requests(2, 2, 0));
+            for signal in [Signal::Spans, Signal::Metrics] {
+                let snap = own_snapshot(&a, &store, &tenant, signal).await;
+                assert_eq!(snap.snapshot_unix_ns, at);
+                assert_eq!(
+                    (
+                        snap.byte_rate_consumed_since_last_snapshot,
+                        snap.series_creation_consumed_since_last_snapshot
+                    ),
+                    (bytes, created),
+                    "{signal:?}"
+                );
+            }
+        }
     }
 }

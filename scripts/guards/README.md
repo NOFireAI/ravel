@@ -364,23 +364,30 @@ than passing for "no pull request open".
   the branch's own edit rebases cleanly and breaks only in the queue. A
   call counts only when its argument count fits an old signature (one the
   branch removed, or any when it only added one; the receiver is not
-  counted for a `.name(` call), so
-  `Vec::new()` does not trip a changed `fn new(limit: u64)`; a call it
-  cannot count on one line (it wraps, or takes a closure) is reported marked
-  "(uncounted)". Exit 1 names each file, line and landing commit and says to
-  rebase and update the site; 0 prints one line saying how many structs and
-  functions it checked against how many post-fork files, split into those
-  searched in full and those searched on their added lines; 2 is could-not-answer (a git
-  failure, an unknown ref), never 0; 64 is usage. Both halves of this break
-  are green on their own base and it surfaces only when the merge queue
+  counted for a `.name(` call); a call it cannot count on one line (it
+  wraps, or takes a closure) is reported marked
+  "(uncounted)". A site counts only where it can reach the item: in the
+  item's package or one that depends on it, directly or through others, by
+  any kind of dependency (read from the Cargo.toml files of `[base]` and the
+  branch, without cargo); in another package only when the item is visible
+  there; and, where both sides give a type, only for that type or an alias
+  of it, so `Vec::new()` does not trip a changed `Pool::new`. Exit 1 names
+  each file, line and landing commit and the changed item with its package,
+  type and file, and says to rebase and update the site; 0 prints one line
+  saying how many structs and functions it checked against how many post-fork
+  files, split into those searched in full and those searched on their added
+  lines; 2 is could-not-answer (a git failure, an unknown ref, a Cargo.toml
+  that cannot be parsed, no python3), never 0; 64 is usage. Both halves of
+  this break are green on their own base and it surfaces only when the merge queue
   rebases, at the cost of a CI cycle and a review round. Two instances on
   2026-10-11: #2804 made `ServerConfig.audit_pipeline` an `Option` while
   #2809 landed a literal of the old shape (E0308), and #2842 gave
   `set_host_memory_gate` a third argument while #2841 landed six
-  two-argument calls (E0061). It is textual and over-approximates on
-  purpose: a pattern match on `Name {` or a different function sharing the
-  identifier and an old argument count is reported too, which costs one
-  grep, while a miss costs a queue cycle; renames, tuple structs, and tuple
+  two-argument calls (E0061). What it cannot classify it
+  reports, since a false hit costs one look and a miss costs a queue cycle:
+  a `.name(` call whose receiver is another type with an old argument count,
+  any type's path to a trait function, a pattern match on `Name {`, and the
+  other cases the script's header lists. Renames, tuple structs, and tuple
   or unit enum variants are out of scope. So is the body of an `impl Trait
   for Type` block: its methods follow the trait, and a change to a trait
   method's shape is read from the `trait` block, but only when the branch
@@ -521,6 +528,24 @@ than passing for "no pull request open".
   `gates.sh` and CI's doc-scripts job, cases first; cases in
   `scripts/guards/check-rust-image-versions.test.sh`, which reads
   `RUST_IMAGE_GUARD` to pick the script under test.
+- `scripts/guards/check-cost-figures.py [repo-root]`: exits non-zero when an
+  amount of the cost guides does not follow from what it cites (issue #5969).
+  It evaluates each formula of the worked example in
+  `docs/guides/cost-model.md` with the inputs on the page, and compares the
+  30-day amounts, the sum, the amounts of "To scale it" and those of "Rows per
+  object". It compares the request table, the unit costs, the background share
+  and the start of the server in `docs/guides/cost-measured-run.md`, and the
+  query price in `README.md`, with `scripts/bench/cost-runs/<run id>.json`:
+  the `economics.json` of the run that the page names. It does not show that a
+  formula is right; `services/ravel-server/tests/cost_example_scaling.rs`
+  counts requests for that. To cite a new run, commit its `economics.json`
+  under the run's id, and change the run id on the page and in `README.md`
+  and the run's own cost per billion rows in `docs/guides/cost-model.md`. It
+  evaluates the table of ranked savings in the same way, and checks its order.
+  Exit 1 is a figure
+  that differs or is missing, 2 is a page, table, input or run file that is
+  missing or has another shape, 64 is bad usage. There is no suppression
+  marker. Cases: `scripts/guards/check-cost-figures.test.sh`.
 - `scripts/guards/check-quick-xml-entry-points.sh [Cargo.lock] [deny.toml]`:
   exits non-zero unless deny.toml's RUSTSEC-2026-0194/-0195 ignore comment
   names every direct Cargo.lock parent of an affected quick-xml version,

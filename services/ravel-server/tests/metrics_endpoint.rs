@@ -706,7 +706,7 @@ async fn the_collisions_help_names_the_value_kind_mismatch_it_counts() {
 
 /// `ravel_ingest_delta_timestamp_collisions_total` is on the scrape of a
 /// running server with its HELP line, for metrics only: logs and spans have no
-/// temporality. It reads 0, since no wire protocol sends a delta point.
+/// temporality. It reads 0, since this server received no delta point.
 #[tokio::test]
 async fn the_delta_timestamp_collisions_family_renders_for_metrics_only() {
     let running = start_test_server(Mode::All, u64::MAX, false).await;
@@ -3091,7 +3091,10 @@ async fn arrival_counters_render_non_zero_values() {
     use ravel_server::config::StrictFlushPolicy;
     use strict_flush::{Signal, release_until, sample};
 
-    let server = strict_flush::start(StrictFlushPolicy::Arrival, Signal::Metrics).await;
+    let server = strict_flush::start_with(StrictFlushPolicy::Arrival, Signal::Metrics, |config| {
+        config.max_inflight_flushes = 3
+    })
+    .await;
 
     let first = spawn_strict_export(&server);
     server.wait_for_data_put().await;
@@ -3103,6 +3106,30 @@ async fn arrival_counters_render_non_zero_values() {
     })
     .await
     .expect("the second write coalesces behind the held flush");
+
+    // ADR-5567: the held flush is open on the one shard, and its row is the
+    // oldest unwritten one; the other two signals have nothing.
+    let held = server.scrape().await;
+    for (signal, open) in [("metrics", 1), ("logs", 0), ("spans", 0)] {
+        let labels = format!("{{mode=\"all\",signal=\"{signal}\"}}");
+        for line in [
+            format!("ravel_ingest_queued_flushes{labels} {open}"),
+            format!("ravel_ingest_flush_permits{labels} 3"),
+        ] {
+            assert_eq!(held.matches(&format!("{line}\n")).count(), 1, "{line}");
+        }
+        let oldest: f64 = held
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!("ravel_ingest_unwritten_oldest_seconds{labels} "))
+            })
+            .expect("one age per signal")
+            .parse()
+            .expect("the age is a number");
+        assert_eq!(oldest > 0.0, open == 1, "{signal}: {oldest}");
+    }
+    let shard = "ravel_ingest_shard_open_flushes{mode=\"all\",signal=\"metrics\",shard=\"0\"} 1\n";
+    assert_eq!(held.matches(shard).count(), 1, "{shard}");
 
     let (first, second) = release_until(&server.gate, async {
         (

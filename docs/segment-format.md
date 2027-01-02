@@ -150,8 +150,9 @@ numbers.
   `n-12` to `n-9`
   (`v8_object_without_delta_series_differs_from_v7_only_in_version_field`). The
   object's content hash, which its commit record holds, differs with them.
-- No writer in this build produces kind 2 or 3: ingest rejects delta points, and
-  a rewrite only carries a kind its input already has. PromQL evaluates
+- The ingest flush produces kinds 2 and 3, from delta points that ingest accepts
+  only while `rseg` is active at 8 or more. A rewrite carries the kind its input
+  has. PromQL evaluates
   a series of kind 2 or 3. SQL `samples` returns a series of kind 2 with
   `delta` in its `temporality` column and leaves out kind 3, as it does kind 1.
   `ravel-cli export` refuses kinds 2 and 3 as unsupported and names the kind
@@ -465,8 +466,9 @@ covers both reads.
 A decode that does materialize the extension enforces every rule above for
 every flagged run, whichever series its selector matches: a corrupt column
 fails a read of any series of the object with the same error. Over a
-whole-section SERIES_META the decoder keeps the provenance of the matching
-series only; a run of another series is checked and not kept. Over
+whole-section SERIES_META a decoder given a selector keeps the provenance of
+the matching series only, whether the selector is equalities, a predicate over
+the label set or both; a run of another series is checked and not kept. Over
 SERIES_META_CHUNKS it builds the provenance of every flagged run of a frame.
 The live-footprint cap counts every flagged sample at 64 bytes in both forms,
 whichever series match.
@@ -728,6 +730,13 @@ custom boundaries via `custom_values`), `zero_count`/`zero_threshold`,
 of `(offset, run of counts)` spans. Int/float duality: all counts are u64
 absolutes or all f64 absolutes for one sample, never mixed. `min`/`max` and
 exemplars are not carried.
+
+Bucket indexes are Prometheus indexes. With `base = 2^(2^-scale)`, positive
+bucket `i` covers `(base^(i-1), base^i]` and negative bucket `i` covers
+`[-base^i, -base^(i-1))`. An OTLP bucket index is one lower for the same range,
+so OTLP ingest adds 1 to each offset. Releases up to v0.42.0 stored the OTLP
+offset unchanged. Such a sample reads one bucket too close to zero, and nothing
+in the object marks it.
 
 A delta native histogram sample (kind 3) is written with `reset_hint` GAUGE,
 which is what Prometheus uses for a histogram that is not a counter. The

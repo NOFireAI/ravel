@@ -1,12 +1,13 @@
 # ADR-5698: Delta-temporality metrics are stored as they arrive, with temporality recorded per series per object
 
-Status: Accepted (2026-12-30); not built. Epic #5698. The number is the epic issue number. It bumps
+Status: Accepted (2026-12-30); implemented (#5716 to #5721, as the amendments
+below record). Epic #5698. The number is the epic issue number. It bumps
 RSEG to version 8 (class A, family `rseg`) and the queryfrag protocol
-version. It depends on ADR-0716 (accepted with this ADR; issues #716 and
-#789, both open and not built): that ADR has to be built before any delta
-point is accepted. This ADR does not restate its decisions.
+version. It depends on ADR-0716 (accepted with this ADR; its decisions 1 to 3,
+issues #716 and #789, were built first). This ADR does not restate its
+decisions.
 
-Amends: ADR-0016 (when implemented)
+Amends: ADR-0016
 
 ## Context
 
@@ -97,7 +98,8 @@ flowchart LR
    which stays 7: delta needs a keyed deployment. An unkeyed server rejects
    delta with its own text that says so, and does not point the operator
    at an activation command that would refuse. (The check that rejects is in
-   the normalizers, see the normalizer gate amendment below.) An RSEG 8 object with no delta series is byte-identical
+   the normalizers, see the normalizer gate amendment below. What a server does
+   that does not know the active version is in the server gate amendment below.) An RSEG 8 object with no delta series is byte-identical
    to its RSEG 7 form apart from the version field (and the footer crc32c
    that covers it; see the RSEG 8 as-built amendment below). Retiring the RSEG 7
    reader is a later release, on a certificate. The producers are the ones
@@ -445,7 +447,8 @@ The rule applies within floats and within native histograms. A window in which
 one series has floats and native histograms is evaluated as before (#676),
 whatever their temporality.
 
-No ingest path writes a delta series yet: #5717 and #5720 wire that.
+No ingest path writes a delta series yet: #5717 and #5720 wire that. (Since
+#5721 OTLP and OTAP ingest do, see the server gate amendment below.)
 
 Refs: #5719
 
@@ -486,7 +489,8 @@ evaluation itself. The HTTP and JSON shapes are unchanged. The audit record of
 the query is the one an answered query has, since the query did answer.
 
 `/api/v1/analytics` and the `ravel_analyze_timeseries` MCP tool still drop the
-warning; that is not changed here.
+warning; that is not changed here. (They return it since #5928, see the server
+gate amendment below.)
 
 Refs: #5881
 
@@ -529,7 +533,8 @@ reader other than the flush, and at the ingest flush, which also serves callers
 that build a delta histogram without the normalizer.
 
 No caller opens the gate yet: the server and `ravel-cli` use the default.
-#5721 opens it, and until then every shipped process rejects delta.
+#5721 opens it, and until then every shipped process rejects delta. (It has, for
+`ravel-server`, see the server gate amendment below.)
 
 Refs: #5720
 
@@ -540,7 +545,8 @@ Refs: #5720
 This is the SQL temporality column amendment. Decision 9 names the column and
 nothing else about it. #5721 comes in two parts; this is the first, the read
 side. No server accepts a delta point yet, so on every server the column holds
-`cumulative` in every row. The second part opens ingest.
+`cumulative` in every row. The second part opens ingest. (It has, see the server
+gate amendment below.)
 
 The column. `temporality` is the last column of `samples`, a `Utf8` that is
 never null and holds `cumulative` or `delta`. It is not a dictionary: the other
@@ -610,5 +616,63 @@ totals to changes, which has no meaning. The engine does not refuse it. The
 query guide says to filter or group by the column.
 
 ES|QL reads `logs` only, so the column does not appear there.
+
+Refs: #5721
+
+## Amendment (2027-01-01, #5721): the server decides the gate for each request
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-31, #5719): PromQL evaluation as built|Amendment (2027-01-01, #5881): a mixed window refuses an alert rule|Amendment (2027-01-01, #5720): the gate is in the normalizers|Amendment (2027-01-01, #5721): the SQL `samples` table as built" pointer="server gate amendment" -->
+
+This is the server gate amendment, the second part of #5721. `ravel-server`
+accepts delta points over OTLP HTTP, OTLP gRPC and OTAP while `rseg` 8 is active.
+`ravel-cli load` builds cumulative points and does not change.
+
+Where it is decided. The active version changes while a process runs, so the
+gate is not part of the limits a server builds when it starts. A request that
+holds a delta metric asks the metrics router
+(`IngestRouter::check_delta`), and its projection and its normalizer get the one
+answer. The router answers from the `sys/compat` view it checks the write
+against. There is no second view and no second refresh.
+
+What an unknown version gets. Decision 3 names two answers, accept and reject. A
+third state exists: the view is past its 10 minute horizon, or never read the
+record. A rejection there would be wrong for good on a store where 8 is active,
+and its sender does not retry. So the request is refused whole with the router's
+retryable answer: HTTP 503, gRPC `UNAVAILABLE`, or the OTAP batch status
+`UNAVAILABLE`. None of its points is stored or counted as rejected.
+
+What that costs. A blind view is one that never read the record, in a process
+that found no sign of an activation, for example because its role has no grant on
+`sys/compat`. ADR-4233 lets such a process write at the baseline, and a request
+without delta points still does. A request with delta points does not: it is
+refused with its cumulative points until the view has read. Before this change
+such a server dropped the delta points and stored the rest. The remedy is the
+grant that every server role needs for an activation.
+
+A change inside a request. The router checks again when it takes the write.
+
+| Decided | By the time of the write | Answer | Stored |
+|---|---|---|---|
+| open | view stale | retryable refusal of the whole request | nothing |
+| closed | `rseg` 8 active | the partial success that was decided | the cumulative points, at the version now active |
+| closed | view stale | retryable refusal, no partial success | nothing |
+| closed, delta points only | not asked again | the partial success that was decided | nothing |
+
+From open to closed for good does not happen: one view never goes back to a
+lower version.
+
+Exponential histograms follow decision 10. OTLP stores a delta one as a native
+histogram, and OTAP rejects every one with its own cause, also with the gate
+open.
+
+Operator visibility is what existed. A rejected point counts in
+`ravel_admission_rejected_total{reason="structural"}`, a refusal for an unknown
+version in `ravel_compat_publish_refused_total{reason="view_stale"}`, and
+`ravel_compat_active_write_version{family="rseg"}` and `ravel-cli compat status`
+show the active version. There is no counter of accepted delta points.
+
+The warnings of the analytics surfaces. The alert evaluation amendment says that
+`/api/v1/analytics` and the `ravel_analyze_timeseries` MCP tool drop the
+mixed-window warning. They return it since #5928.
 
 Refs: #5721

@@ -9,6 +9,8 @@ mod acked_rows;
 mod admission;
 mod attribution;
 mod budget;
+#[cfg(test)]
+mod budget_refund_tests;
 mod clock;
 mod compat;
 #[cfg(test)]
@@ -20,6 +22,8 @@ mod data_puts;
 mod deferral;
 mod delta;
 mod error;
+mod flush_log;
+mod flush_requests;
 mod flush_share;
 mod format_floor;
 mod generation;
@@ -46,6 +50,7 @@ mod span_router;
 mod span_shard;
 mod stage_timing;
 mod storage_layout;
+mod unwritten_age;
 mod value;
 mod write_gate;
 
@@ -64,15 +69,17 @@ pub use compat::{
     IngestCompatPolicy, PublishLifetimeAboveCompat,
 };
 pub use config::{
-    FLUSH_TICK_FLOOR, IngestConfig, IngestConfigError, LOG_SEGMENT_FORMAT_VERSION,
-    MAX_FLUSH_ALL_PASSES, MAX_FLUSH_CLOCK_HOLD_NS, MIN_PLAUSIBLE_INGEST_CLOCK_NS, RlogChunkOrder,
-    RlogChunkOrderError, RlogGroupTargetBlocks, RlogGroupTargetBlocksError, RlogZstdLevel,
-    RlogZstdLevelError, SEGMENT_FORMAT_VERSION, SPAN_SEGMENT_FORMAT_VERSION,
-    STRICT_VISIBILITY_RESERVE_NS, buffer_memory_backstop_bytes, plausible_ingest_clock,
+    FLUSH_TICK_FLOOR, IngestBudgetRefund, IngestConfig, IngestConfigError,
+    LOG_SEGMENT_FORMAT_VERSION, MAX_FLUSH_ALL_PASSES, MAX_FLUSH_CLOCK_HOLD_NS,
+    MIN_PLAUSIBLE_INGEST_CLOCK_NS, RlogChunkOrder, RlogChunkOrderError, RlogGroupTargetBlocks,
+    RlogGroupTargetBlocksError, RlogZstdLevel, RlogZstdLevelError, SEGMENT_FORMAT_VERSION,
+    SPAN_SEGMENT_FORMAT_VERSION, STRICT_VISIBILITY_RESERVE_NS, buffer_memory_backstop_bytes,
+    plausible_ingest_clock,
 };
 pub use data_puts::{DataPutTotals, DataPutsSnapshot};
 pub use delta::DeltaRefusal;
 pub use error::WriteError;
+pub use flush_requests::{FlushPut, FlushStoreRequestsSnapshot};
 pub use format_floor::{
     BelowFormatFloor, FloorAboveWriter, FloorAdmission, FormatFamily, FormatFloorFamilySnapshot,
     FormatFloorMetrics, FormatFloorPolicy, global_metrics as format_floor_metrics,

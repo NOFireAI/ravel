@@ -54,7 +54,7 @@
 #   an unchanged `fn new()` in another touched file beside the changed one,
 #     `Vec::new()` landed -> 0 (catches: counts taken from every old shape
 #     rather than the ones the branch removed)
-#   the branch only adds a second `fn new` shape, `Pool::new(5)` landed -> 1
+#   the branch only adds a second cfg of `Pool::new`, `Pool::new(5)` landed -> 1
 #     (catches: no counts at all when no old shape was removed)
 #   a three-argument call against the old two-argument method -> 0
 #     (catches: counts taken from the new shape, or not compared)
@@ -90,6 +90,26 @@
 #     trait block skipped along with its impls)
 #   an inherent change after a trait impl in the same file -> 1 (catches:
 #     the body skip running past the impl's closing brace)
+#   another type's `fn new` added beside an unchanged `Pool::new`,
+#     `Pool::new(5)` landed -> 0 (catches: functions compared by bare name)
+#   in a workspace of packages (issue #4788):
+#     the five false-hit shapes of #4773, #4760, #4783, #4786 and #5983 -> 0
+#     a dependent reached only through other packages -> 1 (catches: a graph
+#       of direct dependencies only)
+#     a dependency that is only a dev- or build-dependency, in a [target]
+#       table, renamed, or on one side only -> 1 (catches: that table, the
+#       `package` key or that side left out of the graph)
+#     a pub fn, a method, an associated fn under an import alias or a type
+#       alias, a pub(crate) fn in its own crate -> 1, naming package and type
+#     private, pub(crate) and cfg(test) items from another package -> 0
+#       (catches: visibility ignored), made pub on main -> 1 (catches:
+#       visibility read at the merge base only)
+#     `Self::new(` in another type's impl -> 0, in the type's own -> 1
+#     a file another package compiles by #[path], include! or a target's path
+#       -> 1 (catches: a file given to one package only)
+#     what the script cannot classify -> 1, and what its header says it does
+#       not see -> 0
+#     a Cargo.toml that cannot be parsed or resolved, no python3 -> 2
 #   no `.rs` change on the branch -> 0 with the "checked" line
 #   base defaulted (no second argument) -> origin/main is used
 #   base `main`, not <remote>/<branch> -> resolved locally and checked
@@ -621,6 +641,23 @@ check_eq "an unchanged fn new() beside the changed one: Vec::new() exits 0" "0" 
 # --- a branch that only adds a shape: every old shape counts ---
 r="$(new_repo)"
 fork_with "${r}" src/pool.rs 'impl Pool {
+    #[cfg(unix)]
+    pub fn new(limit: u64) -> Pool { todo() }
+}' 'impl Pool {
+    #[cfg(unix)]
+    pub fn new(limit: u64) -> Pool { todo() }
+    #[cfg(not(unix))]
+    pub fn new(limit: u64, floor: u64) -> Pool { todo() }
+}'
+put "${r}" src/p.rs 'fn f() { let p = Pool::new(5); }'
+commit_on "${r}" main 'feat: pool'
+run "${r}" feature origin/main
+check_eq       "shape only added: an old-count call exits 1" "1" "${rc}"
+check_contains "shape only added: names the call" "src/p.rs: call new( (line 1;" "${out}"
+
+# --- a new type's fn new() beside an unchanged Pool::new ---
+r="$(new_repo)"
+fork_with "${r}" src/pool.rs 'impl Pool {
     pub fn new(limit: u64) -> Pool { todo() }
 }' 'impl Pool {
     pub fn new(limit: u64) -> Pool { todo() }
@@ -631,8 +668,8 @@ impl Lane {
 put "${r}" src/p.rs 'fn f() { let p = Pool::new(5); }'
 commit_on "${r}" main 'feat: pool'
 run "${r}" feature origin/main
-check_eq       "shape only added: an old-count call exits 1" "1" "${rc}"
-check_contains "shape only added: names the call" "src/p.rs: call new( (line 1;" "${out}"
+check_eq       "another type's fn new added: Pool::new(5) exits 0" "0" "${rc}"
+check_contains "another type's fn new added: nothing changed" "checked 0 struct(s) and 0 function(s)" "${out}"
 
 # --- an argument count matching the new shape is not reported ---
 r="$(new_repo)"
@@ -984,6 +1021,449 @@ put "${r}" src/muse.rs 'fn m(t: &Thing) { t.size(1); }'
 commit_on "${r}" main 'feat: call size'
 run "${r}" feature origin/main
 check_eq "inherent change after a trait impl: exits 1" "1" "${rc}"
+
+# --- a workspace of packages (issue #4788) ---
+# manifest <repo> <dir> <package name> [body]
+manifest() {
+  put "$1" "$2/Cargo.toml" "[package]
+name = \"$3\"
+version = \"0.1.0\"
+
+${4:-}"
+}
+
+# A workspace whose dependency chain is ravel-types <- ravel-segment <-
+# ravel-ingest <- ravel-bench, with ravel-cli beside it, and `feature` forked
+# there. ravel-types and ravel-bench hold the items the cases change.
+new_ws() {
+  local dir
+  dir="$(new_repo)"
+  put "${dir}" Cargo.toml '[workspace]
+members = ["crates/*"] # a comment, with "quotes"
+
+[workspace.dependencies]
+ravel-types = { path = "crates/ravel-types", version = "0.1.0" }
+ravel-segment = { path = "crates/ravel-segment" }
+ravel-ingest = { path = "crates/ravel-ingest" }
+types-by-another-name = { package = "ravel-types", path = "crates/ravel-types" }'
+  manifest "${dir}" crates/ravel-types ravel-types
+  manifest "${dir}" crates/ravel-segment ravel-segment '[dependencies]
+ravel-types = { workspace = true }'
+  manifest "${dir}" crates/ravel-ingest ravel-ingest '[dependencies]
+ravel-segment.workspace = true'
+  manifest "${dir}" crates/ravel-bench ravel-bench '[dependencies]
+ravel-ingest = { path = "../ravel-ingest" }'
+  manifest "${dir}" crates/ravel-cli ravel-cli
+  put "${dir}" crates/ravel-types/src/lib.rs "$(types_lib 'limit: u64')"
+  put "${dir}" crates/ravel-bench/src/plan.rs "$(bench_plan 'seed: u64')"
+  commit_on "${dir}" main 'workspace'
+  git -C "${dir}" branch -f feature main
+  printf '%s' "${dir}"
+}
+
+# types_lib <params>: every function of ravel-types takes <params>.
+types_lib() {
+  printf '%s' "pub fn gate($1) {}
+pub(crate) fn inner($1) {}
+fn hidden($1) {}
+pub struct Cfg {
+    pub a: u64,
+}
+pub struct Pool;
+impl Pool {
+    pub fn new($1) -> Pool { Pool }
+    pub fn resize(&self, $1) {}
+    pub(crate) fn drain(&self, $1) {}
+}
+pub trait Sink {
+    fn open($1) -> Self;
+}
+#[cfg(test)]
+mod tests {
+    pub fn fixture($1) {}
+}"
+}
+
+# bench_plan <params>: the same for ravel-bench.
+bench_plan() {
+  printf '%s' "pub struct Plan;
+impl Plan {
+    pub fn new($1) -> Plan { Plan }
+    pub fn validate(&self, $1) {}
+    pub fn record(&self, $1) {}
+}"
+}
+
+# The branch gives every function of ravel-types a second parameter.
+types_change() {
+  put "$1" crates/ravel-types/src/lib.rs "$(types_lib 'limit: u64, floor: u64')"
+  commit_on "$1" feature 'feat: add a floor'
+}
+
+# land <repo> <file> <content>: main gains the file, then the guard runs.
+land() {
+  put "$1" "$2" "$3"
+  commit_on "$1" main 'feat: land a site'
+  run "$1" feature origin/main
+}
+
+# #4773: fold( and publish_segment( in crates that do not depend on ravel-cli.
+r="$(new_ws)"
+fork_with "${r}" crates/ravel-cli/src/fold.rs 'pub fn fold(dir: &str) {}
+pub fn publish_segment(key: &str) {}' 'pub fn fold(dir: &str) {}
+pub fn publish_segment(key: &str) {}
+#[cfg(test)]
+mod tests {
+    fn fold(store: &Store, tenant: &str) {}
+    fn publish_segment(store: &Store, key: &str) {}
+}'
+land "${r}" crates/ravel-segment/src/w.rs 'fn w() { fold("a"); publish_segment("b"); }'
+check_eq "#4773 shape, helpers added in ravel-cli: exits 0" "0" "${rc}"
+
+# #4760: private items of ravel-bench become pub(crate), so that the second
+# copy of them can go.
+r="$(new_ws)"
+copy='impl Tally {
+    fn new(name: &str) -> Tally { Tally }
+    fn record(&self, n: u64) {}
+    fn of(n: u64) -> Tally { Tally }
+}'
+put "${r}" crates/ravel-bench/src/copy.rs "${copy}"
+fork_with "${r}" crates/ravel-bench/src/tally.rs "${copy}" "${copy//    fn /    pub(crate) fn }"
+put "${r}" crates/ravel-bench/src/copy.rs 'use crate::tally::Tally;'
+commit_on "${r}" feature 'refactor: one tally'
+land "${r}" crates/ravel-segment/src/w.rs 'fn w(h: &Hist) { Label::new("a"); h.record(1); Shard::of(1); }'
+check_eq "#4760 shape, private items widened to pub(crate): exits 0" "0" "${rc}"
+
+# #4783: Vec::new and Mutex::new, for a new free function named new.
+r="$(new_ws)"
+fork_with "${r}" crates/ravel-types/src/b.rs 'impl A {
+    pub fn new() -> A { A }
+}
+impl B {
+    pub fn new(n: u64) -> B { B }
+}' 'impl A {
+    pub fn new() -> A { A }
+}
+impl B {
+    pub fn new(n: u64) -> B { B }
+}
+pub fn new(a: u64, b: u64) {}'
+land "${r}" crates/ravel-segment/src/w.rs 'fn w() { let v: Vec<u8> = Vec::new(); let m = Mutex::new(0); }'
+check_eq "#4783 shape, a new function named new: exits 0" "0" "${rc}"
+
+# The same sites against a free function named new that did change.
+r="$(new_ws)"
+fork_with "${r}" crates/ravel-types/src/b.rs 'pub fn new(a: u64) {}' 'pub fn new(a: u64, b: u64) {}'
+land "${r}" crates/ravel-segment/src/w.rs 'fn w() { let m = Mutex::new(0); let c = (x as Mutex); m.new(1); }'
+check_eq       "a changed free fn new, Mutex::new(0) and .new(1): exits 0" "0" "${rc}"
+check_contains "a changed free fn new: it was checked" "checked 0 struct(s) and 1 function(s)" "${out}"
+
+# #4786: TenantId::new, for a new test helper Rig::new.
+r="$(new_ws)"
+fork_with "${r}" crates/ravel-types/src/tenant.rs 'impl TenantId {
+    pub fn new(id: &str) -> TenantId { TenantId }
+}' 'impl TenantId {
+    pub fn new(id: &str) -> TenantId { TenantId }
+}
+#[cfg(test)]
+mod tests {
+    struct Rig;
+    impl Rig {
+        fn new(id: &str, shards: u64) -> Rig { Rig }
+    }
+}'
+land "${r}" crates/ravel-segment/src/w.rs 'fn w() { let t = TenantId::new("a"); }'
+check_eq "#4786 shape, a new test helper Rig::new: exits 0" "0" "${rc}"
+
+# #5983: sites in crates ravel-bench depends on, for changes in ravel-bench.
+r="$(new_ws)"
+put "${r}" crates/ravel-bench/src/plan.rs "$(bench_plan 'seed: u64, rows: u64')"
+commit_on "${r}" feature 'feat: plan rows'
+put "${r}" crates/ravel-segment/src/w.rs 'fn w(h: &Hist) { h.record(1); }'
+land "${r}" crates/ravel-ingest/src/w.rs 'fn w(c: &Cfg) { Plan::new(1); c.validate(1); }'
+check_eq       "#5983 shape, sites below ravel-bench: exits 0" "0" "${rc}"
+check_contains "#5983 shape, sites below ravel-bench: three functions checked" "1 struct" \
+  "${out/0 struct(s) and 3 function(s)/1 struct}"
+
+# #5983: config.validate() and grid.window() in ravel-bench itself, where the
+# branch adds another type's validate() and window(grid).
+r="$(new_ws)"
+old='impl Config {
+    pub fn validate(&self) {}
+}
+impl Grid {
+    pub fn window(&self) -> u64 { 0 }
+}'
+fork_with "${r}" crates/ravel-bench/src/cost.rs "${old}" "${old}
+impl Band {
+    pub fn validate(&self, floor: u64) {}
+}
+fn window(grid: &Grid) -> u64 { 0 }"
+land "${r}" crates/ravel-bench/src/catalog_decode_cost.rs 'fn w(config: &Config, grid: &Grid) {
+    config.validate();
+    grid.window();
+}'
+check_eq "#5983 shape, another type's validate() and window(grid): exits 0" "0" "${rc}"
+
+# hit <label> <repo> <file> <content> <item>: the site must be reported against
+# the item, named in full.
+hit() {
+  land "$2" "$3" "$4"
+  check_eq       "$1: exits 1" "1" "${rc}"
+  check_contains "$1: names the item in full" "; the changed item is $5 in " "${out}"
+}
+# miss <label> <repo> <file> <content>: the site must not be, though the item
+# it is told apart from did change.
+miss() {
+  land "$2" "$3" "$4"
+  check_eq     "$1: exits 0" "0" "${rc}"
+  check_absent "$1: an item was checked" " and 0 function(s)" "${out}"
+}
+
+r="$(new_ws)"; types_change "${r}"
+hit "pub fn, dependent crate" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w() { ravel_types::gate(5); }' 'ravel-types gate'
+
+r="$(new_ws)"; types_change "${r}"
+hit "method call, dependent crate" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w(p: &Pool) { p.resize(5); }' 'ravel-types Pool::resize'
+
+r="$(new_ws)"; types_change "${r}"
+hit "associated fn through an import alias, dependent crate" "${r}" crates/ravel-segment/src/w.rs \
+  'use ravel_types::Pool as Lanes;
+fn w() { Lanes::new(5); }' 'ravel-types Pool::new'
+
+r="$(new_ws)"; types_change "${r}"
+hit "associated fn through an alias in a wrapped use list" "${r}" crates/ravel-segment/src/w.rs \
+  'use ravel_types::{
+    Pool as Lanes,
+};
+fn w() { Lanes::new(5); }' 'ravel-types Pool::new'
+
+r="$(new_ws)"; types_change "${r}"
+hit "associated fn through a wrapped type alias of another file" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w() { Lanes::new(5); }
+pub type Lanes =
+    ravel_types::Pool;' 'ravel-types Pool::new'
+
+r="$(new_ws)"; types_change "${r}"
+hit "pub(crate) fn, another module of its crate" "${r}" crates/ravel-types/src/other.rs \
+  'fn w() { crate::inner(5); }' 'ravel-types inner'
+
+r="$(new_ws)"; types_change "${r}"
+hit "a test target of the item's package" "${r}" crates/ravel-types/tests/it.rs \
+  'fn w() { ravel_types::gate(5); }' 'ravel-types gate'
+
+# Catches: a graph that follows direct dependencies only.
+r="$(new_ws)"
+put "${r}" crates/ravel-types/src/lib.rs "$(types_lib 'limit: u64' | sed 's/pub a: u64/pub a: u32/')"
+commit_on "${r}" feature 'feat: narrow Cfg.a'
+hit "struct literal, dependent only through other crates" "${r}" crates/ravel-bench/src/w.rs \
+  'fn w() { let c = Cfg { a: 1 }; }' 'ravel-types Cfg'
+
+# Catches: a graph that ignores dev-dependencies, and likewise for each table.
+for deps in '[dev-dependencies]
+ravel-types = { workspace = true }' '[build-dependencies]
+ravel-types = { workspace = true }' "[target.'cfg(unix)'.dependencies]
+ravel-types = { workspace = true }" '[dependencies.ravel-types]
+path = "../ravel-types"' '[dependencies]
+short = { package = "ravel-types", path = "../ravel-types" }' '[dependencies]
+types-by-another-name = { workspace = true }'; do
+  r="$(new_ws)"
+  manifest "${r}" crates/ravel-cli ravel-cli "${deps}"
+  commit_on "${r}" main 'build: depend on ravel-types'
+  git -C "${r}" branch -f feature main
+  types_change "${r}"
+  hit "dependency only as ${deps//$'\n'/ }" "${r}" crates/ravel-cli/src/w.rs \
+    'fn w() { gate(5); }' 'ravel-types gate'
+done
+
+for side in feature main; do
+  r="$(new_ws)"
+  manifest "${r}" crates/ravel-cli ravel-cli '[dependencies]
+ravel-types = { workspace = true }'
+  commit_on "${r}" "${side}" 'build: depend on ravel-types'
+  types_change "${r}"
+  hit "dependency only ${side} adds" "${r}" crates/ravel-cli/src/w.rs \
+    'fn w() { gate(5); }' 'ravel-types gate'
+done
+
+r="$(new_ws)"; types_change "${r}"
+miss "a crate without the dependency" "${r}" crates/ravel-cli/src/w.rs 'fn w() { gate(5); }'
+
+# Visibility, in a crate that depends on the item's.
+r="$(new_ws)"; types_change "${r}"
+miss "private, pub(crate) and cfg(test) items, dependent crate" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w(q: &Queue) { inner(5); hidden(5); fixture(5); q.drain(5); }'
+
+r="$(new_ws)"; types_change "${r}"
+put "${r}" crates/ravel-types/src/lib.rs "$(types_lib 'limit: u64' | sed 's/pub(crate) fn inner/pub fn inner/')"
+hit "pub(crate) fn that main made pub" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w() { ravel_types::inner(5); }' 'ravel-types inner'
+
+# The type at the site.
+r="$(new_ws)"; types_change "${r}"
+miss "a bare call, another type, Self of another type" "${r}" crates/ravel-segment/src/w.rs \
+  'impl Lane {
+    fn w() { new(5); Lane::new(5); Self::new(5); Vec::<u8>::new(5); <Lane>::new(5); lane::new(5); }
+}'
+
+r="$(new_ws)"; types_change "${r}"
+hit "Self:: in an impl of the type" "${r}" crates/ravel-types/src/more.rs \
+  'impl Lane {
+    fn w() { Self::new(5); }
+}
+impl Default for Pool {
+    fn default() -> Pool { Self::new(5) }
+}' 'ravel-types Pool::new'
+check_contains "Self:: in an impl of the type: at its line" "more.rs: call new( (line 5;" "${out}"
+
+for call in 'Pool::<u8>::new(5)' '<Pool>::new(5)' '$t::new(5)'; do
+  r="$(new_ws)"; types_change "${r}"
+  hit "the type spelled ${call}" "${r}" crates/ravel-segment/src/w.rs "fn w() { ${call}; }" 'ravel-types Pool::new'
+done
+
+r="$(new_ws)"; types_change "${r}"
+hit "a trait's function through any type" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w() { File::open(5); }' 'ravel-types Sink::open'
+
+# What cannot be classified is reported.
+r="$(new_ws)"; types_change "${r}"
+hit "Self:: in a file whose braces do not balance" "${r}" crates/ravel-segment/src/w.rs \
+  'impl Lane { fn w() { Self::new(5); }' 'ravel-types Pool::new'
+
+r="$(new_ws)"; types_change "${r}"
+hit "a site outside every package" "${r}" tools/w.rs 'fn w() { gate(5); }' 'ravel-types gate'
+
+r="$(new_ws)"
+manifest "${r}" crates/ravel-types types-renamed
+commit_on "${r}" main 'build: rename a package'
+sed 's/ravel-types/types-renamed/g' "${r}/Cargo.toml" >"${r}.toml"
+put "${r}" Cargo.toml "$(cat "${r}.toml")"
+manifest "${r}" crates/ravel-segment ravel-segment '[dependencies]
+types-renamed = { workspace = true }'
+commit_on "${r}" main 'build: follow the rename'
+types_change "${r}"
+hit "a package main renamed" "${r}" crates/ravel-types/src/w.rs 'fn w() { gate(5); }' 'ravel-types/types-renamed gate'
+
+# A file compiled into another package by #[path]: its private items are in
+# reach there, without any dependency.
+r="$(new_ws)"
+put "${r}" crates/ravel-cli/tests/it.rs '#[path = "../../ravel-types/src/lib.rs"]
+mod types;'
+commit_on "${r}" main 'test: borrow a file'
+git -C "${r}" branch -f feature main
+types_change "${r}"
+hit "a file another package includes by #[path]" "${r}" crates/ravel-cli/tests/more.rs \
+  'fn w() { types::inner(5); }' 'ravel-types inner'
+
+for form in '[[test]]
+name = "borrowed"
+path = "../ravel-types/src/lib.rs"' 'include'; do
+  r="$(new_ws)"
+  owner=ravel-types
+  if [[ "${form}" == include ]]; then
+    put "${r}" crates/ravel-cli/src/inc.rs 'include!("../../ravel-types/src/lib.rs");'
+  else
+    manifest "${r}" crates/ravel-cli ravel-cli "${form}"
+    owner=ravel-cli/ravel-types
+  fi
+  commit_on "${r}" main 'test: borrow a file'
+  git -C "${r}" branch -f feature main
+  types_change "${r}"
+  hit "a file another package compiles by ${form%%$'\n'*}" "${r}" crates/ravel-cli/src/more.rs \
+    'fn w() { inner(5); }' "${owner} inner"
+done
+
+# Sites the script cannot classify, each reported.
+while IFS='|' read -r label item site; do
+  r="$(new_ws)"; types_change "${r}"
+  hit "${label}" "${r}" crates/ravel-segment/src/w.rs "${site}" "ravel-types ${item}"
+done <<'CASES'
+another type's method|Pool::resize|fn w(w: &Window) { w.resize(5); }
+a path through any module|gate|fn w() { other::gate(5); }
+a call after a range|gate|fn w() { for i in 0..gate(5) {} }
+an alias of a macro variable|Pool::new|type Lanes = $pool; fn w() { Lanes::new(5); }
+CASES
+
+for file in crates/ravel-types/tests/common.rs crates/ravel-types/src/mac.rs; do
+  r="$(new_ws)"
+  case "${file}" in
+    */mac.rs) old='macro_rules! make { () => { fn aid(a: u64) {} } }' ;;
+    *) old='pub fn aid(a: u64) {}' ;;
+  esac
+  fork_with "${r}" "${file}" "${old}" "${old/a: u64/a: u64, b: u64}"
+  hit "an item in ${file##*ravel-types/}" "${r}" crates/ravel-segment/src/w.rs 'fn w() { aid(5); }' 'ravel-types aid'
+done
+
+r="$(new_ws)"
+put "${r}" crates/ravel-types/src/lib.rs "$(types_lib 'limit: u64' | sed 's/pub a: u64/pub a: u32/')"
+commit_on "${r}" feature 'feat: narrow Cfg.a'
+hit "a literal in a doc comment" "${r}" crates/ravel-segment/src/w.rs '/// let c = Cfg { a: 1 };
+fn w() {}' 'ravel-types Cfg'
+
+# What the header says is not seen.
+r="$(new_ws)"; types_change "${r}"
+miss "a renamed import, a turbofish, a call in a comment" "${r}" crates/ravel-segment/src/w.rs \
+  'use ravel_types::gate as g;
+/// gate(5);
+fn w() { g(5); gate::<u8>(5); }'
+
+# A variant is told apart by its enum.
+for site in 'Other::Tick { at: 1 }' 'Ev::Tick { at: 1 }'; do
+  r="$(new_ws)"
+  fork_with "${r}" crates/ravel-types/src/ev.rs 'pub enum Ev {
+    Tick { at: u64 },
+}' 'pub enum Ev {
+    Tick { at: u64, seq: u32 },
+}'
+  land "${r}" crates/ravel-segment/src/w.rs "fn w() { let e = ${site}; }"
+  if [[ "${site}" == Ev::* ]]; then want=1; else want=0; fi
+  check_eq "a changed Ev::Tick and ${site}: exits ${want}" "${want}" "${rc}"
+done
+
+# Widening a function's visibility is no shape change.
+r="$(new_ws)"
+fork_with "${r}" crates/ravel-types/src/v.rs 'fn aid(a: u64) {}' 'pub(crate) fn aid(a: u64) {}'
+land "${r}" crates/ravel-types/src/w.rs 'fn w() { aid(5); }'
+check_eq       "a private fn made pub(crate): exits 0" "0" "${rc}"
+check_contains "a private fn made pub(crate): nothing changed" "checked 0 struct(s) and 0 function(s)" "${out}"
+
+# A function that changes its file and its shape at once.
+r="$(new_ws)"
+put "${r}" crates/ravel-types/src/lib.rs "$(types_lib 'limit: u64' | sed '/pub fn gate/d')"
+put "${r}" crates/ravel-types/src/gate.rs 'pub fn gate(limit: u64, floor: u64) {}'
+commit_on "${r}" feature 'refactor: move and widen the gate'
+hit "a fn moved to another file with a new shape" "${r}" crates/ravel-segment/src/w.rs \
+  'fn w() { gate(5); }' 'ravel-types gate'
+
+# --- the graph cannot be read: 2 ---
+for side in feature main; do
+  r="$(new_ws)"; types_change "${r}"
+  put "${r}" crates/ravel-cli/Cargo.toml '[package
+name = "ravel-cli"'
+  commit_on "${r}" "${side}" 'build: break a manifest'
+  land "${r}" crates/ravel-segment/src/w.rs 'fn w() { gate(5); }'
+  check_eq       "a Cargo.toml on ${side} that cannot be parsed: exits 2" "2" "${rc}"
+  check_contains "a Cargo.toml on ${side} that cannot be parsed: names it" \
+    "guard: cannot parse crates/ravel-cli/Cargo.toml on " "${out}"
+done
+
+r="$(new_ws)"; types_change "${r}"
+manifest "${r}" crates/ravel-cli ravel-cli '[dependencies]
+nowhere = { workspace = true }'
+land "${r}" crates/ravel-segment/src/w.rs 'fn w() { gate(5); }'
+check_eq "a dependency the workspace does not declare: exits 2" "2" "${rc}"
+
+# --- no python3: 2 ---
+r="$(new_ws)"; types_change "${r}"
+mkdir "${r}.bin"
+for tool in bash git mktemp rm; do ln -s "$(command -v "${tool}")" "${r}.bin/${tool}"; done
+rc=0
+out="$(cd "${r}" && PATH="${r}.bin" bash "${SCRIPT}" feature 2>&1)" || rc=$?
+check_eq       "no python3: exits 2" "2" "${rc}"
+check_contains "no python3: says so" "guard: python3 is not on PATH" "${out}"
 
 # --- could not answer: 2, never 0 ---
 r="$(new_repo)"

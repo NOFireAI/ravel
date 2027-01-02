@@ -19,7 +19,7 @@ use ravel_types::{CommitToken, TenantHash, shard_for_log};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::budget::{
-    BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit, IngestByteCharge,
+    BufferBudgetCeiling, IngestByteBudget, IngestByteBudgetLimit, IngestByteCharge, ShardCharges,
 };
 use crate::clock::Clock;
 use crate::compat::{CompatSlot, IngestCompatPolicy, PublishLifetimeAboveCompat};
@@ -490,6 +490,23 @@ impl LogIngestRouter {
         }
     }
 
+    /// Nanoseconds since the arrival of the oldest row this router's shards
+    /// hold in an open buffer or an unreaped flush, by the router's clock at
+    /// this call; 0 when there is none, or when the clock went back (ADR-5567
+    /// task 7a). It can read too old until the shard's next flush tick. A row
+    /// still in a shard's mailbox is not in it.
+    pub fn unwritten_oldest_age_ns(&self) -> u64 {
+        self.metrics
+            .unwritten_arrivals()
+            .oldest_age_ns(self.clock.as_ref())
+    }
+
+    /// The flush permits each shard of this router has: the size of the
+    /// semaphore its flushes wait on.
+    pub fn flush_permits(&self) -> u32 {
+        self.config.max_inflight_flushes
+    }
+
     /// The pending strict-ack budget this router's strict submits draw on,
     /// for an admission layer that takes the permit before the request body
     /// is read and hands it back through [`Self::submit_admitted`].
@@ -638,10 +655,10 @@ impl LogIngestRouter {
 
         // Global ingest byte budget (ADR-0069 decision 1): charge the estimated
         // buffered bytes and shed at the ceiling before routing, so a shed
-        // request touches no shard and mints no commit token. The charge is
-        // cloned into every shard message below and refunded when the flush(es)
-        // holding these bytes complete or fail; any early return from here on
-        // drops the not-yet-handed-off clones, so nothing leaks.
+        // request touches no shard and mints no commit token. `ShardCharges`
+        // gives every shard message below its guard by the router's refund
+        // rule; any early return from here on drops what was not handed off,
+        // so nothing leaks.
         #[cfg(feature = "stage-timing")]
         let admit_start = std::time::Instant::now();
         // Each record's estimate is computed once here and carried with it to
@@ -651,11 +668,10 @@ impl LogIngestRouter {
             .iter()
             .map(|&bytes| bytes as u64)
             .fold(0u64, u64::saturating_add);
-        let charge = Arc::new(
-            self.budget
-                .try_charge(estimate)
-                .map_err(|_| LogWriteError::BufferBudgetExceeded)?,
-        );
+        let charge = self
+            .budget
+            .try_charge(estimate)
+            .map_err(|_| LogWriteError::BufferBudgetExceeded)?;
         #[cfg(feature = "stage-timing")]
         self.stage_timings
             .record(LogStage::Admit, admit_start.elapsed());
@@ -687,6 +703,12 @@ impl LogIngestRouter {
         let mut shard_ids: Vec<u32> = by_shard.keys().copied().collect();
         shard_ids.sort_unstable();
         self.refuse_dead_or_capped(&set, &shard_ids)?;
+        let mut charges = ShardCharges::new(self.config.budget_refund, charge, || {
+            shard_ids
+                .iter()
+                .map(|shard| by_shard.get(shard).map_or(0, |r| r.est_bytes() as u64))
+                .collect()
+        });
 
         // Parallel to `ack_rxs`: the shard each receiver belongs to, so a
         // closed ack channel is attributed to the right shard and counted as
@@ -713,7 +735,7 @@ impl LogIngestRouter {
                 tenant: tenant.clone(),
                 records,
                 ack,
-                charge: Some(Arc::clone(&charge)),
+                charge: charges.take_next(),
                 arrival,
             };
             if set[shard as usize].tx.send(msg).await.is_err() {
@@ -982,9 +1004,10 @@ impl LogIngestRouter {
     /// bounds them instead.
     ///
     /// The charge is held exactly as a fresh one would be: cloned into every
-    /// shard message, held by each shard buffer, moved into the flush task
-    /// (including one queued behind the flush permit), and dropped when the
-    /// last flush holding any of these rows completes or fails. The charge is
+    /// shard message, or split between them by `est_columnar_bytes` under
+    /// [`crate::IngestBudgetRefund::ShardPiece`], held by each shard buffer,
+    /// moved into the flush task (including one queued behind the flush
+    /// permit), and dropped when the last flush holding it ends. The charge is
     /// the only thing that differs from [`Self::write_columnar`]: the shard
     /// buffers' flush-trigger and queued-flush-cap accounting count the batch
     /// at `est_columnar_bytes` exactly as that path does, so a charged write
@@ -992,7 +1015,7 @@ impl LogIngestRouter {
     ///
     /// When the call returns relative to the release: a Strict ack is sent
     /// from the flush task after the object and commit record are published,
-    /// and the charge drops when that task returns, just after. A Buffered
+    /// and that flush's guard drops when the task returns, just after. A Buffered
     /// write, or a Strict one that hit `ack_deadline`, returns before its
     /// flush; the charge is still held until that flush finishes.
     pub async fn write_columnar_charged(
@@ -1114,22 +1137,22 @@ impl LogIngestRouter {
         // Global ingest byte budget (ADR-0069 decision 1), charged the sum of
         // `est_columnar_bytes` over the shard batches, the figure each shard
         // buffer adds to its `est_bytes` for its batch (ADR-5200 decision 1).
-        // As in `submit`, the charge is cloned into every shard message and
-        // refunded when the flush(es) holding these bytes complete or fail.
-        let charge = Arc::new(match held {
+        let charge = match held {
             Some(charge) => charge,
             None => {
-                let estimate = by_shard
-                    .iter()
-                    .map(|(_, piece)| est_columnar_bytes(piece) as u64)
-                    .fold(0u64, u64::saturating_add);
+                let estimate = piece_bytes(&by_shard).fold(0u64, u64::saturating_add);
                 self.budget
                     .try_charge(estimate)
                     .map_err(|_| LogWriteError::BufferBudgetExceeded)?
             }
-        });
+        };
         let shard_ids: Vec<u32> = by_shard.iter().map(|(shard, _)| *shard).collect();
         self.refuse_dead_or_capped(&set, &shard_ids)?;
+        // As in `submit`. The same weights divide a caller's charge, whatever
+        // its amount.
+        let mut charges = ShardCharges::new(self.config.budget_refund, charge, || {
+            piece_bytes(&by_shard).collect()
+        });
 
         let mut ack_shards = Vec::with_capacity(by_shard.len());
         let mut ack_rxs = Vec::with_capacity(by_shard.len());
@@ -1152,7 +1175,7 @@ impl LogIngestRouter {
                 tenant: tenant.clone(),
                 batch: Box::new(shard_batch),
                 ack,
-                charge: Some(Arc::clone(&charge)),
+                charge: charges.take_next(),
                 arrival,
             };
             if set[shard as usize].tx.send(msg).await.is_err() {
@@ -1262,15 +1285,11 @@ impl LogIngestRouter {
 
         #[cfg(feature = "stage-timing")]
         let admit_start = std::time::Instant::now();
-        let estimate: u64 = pieces
-            .iter()
-            .map(|(_, piece)| est_columnar_bytes(piece) as u64)
-            .fold(0u64, u64::saturating_add);
-        let charge = Arc::new(
-            self.budget
-                .try_charge(estimate)
-                .map_err(|_| SubmitPiecesError::Refused(LogWriteError::BufferBudgetExceeded))?,
-        );
+        let estimate = piece_bytes(&pieces).fold(0u64, u64::saturating_add);
+        let charge = self
+            .budget
+            .try_charge(estimate)
+            .map_err(|_| SubmitPiecesError::Refused(LogWriteError::BufferBudgetExceeded))?;
         #[cfg(feature = "stage-timing")]
         self.stage_timings
             .record(LogStage::Admit, admit_start.elapsed());
@@ -1304,6 +1323,9 @@ impl LogIngestRouter {
         let shard_ids: Vec<u32> = pieces.iter().map(|(shard, _)| *shard).collect();
         self.refuse_dead_or_capped(&set, &shard_ids)
             .map_err(SubmitPiecesError::Refused)?;
+        let mut charges = ShardCharges::new(self.config.budget_refund, charge, || {
+            piece_bytes(&pieces).collect()
+        });
 
         let mut ack_shards = Vec::with_capacity(pieces.len());
         let mut ack_rxs = Vec::with_capacity(pieces.len());
@@ -1326,7 +1348,7 @@ impl LogIngestRouter {
                 tenant: tenant.clone(),
                 batch: Box::new(piece),
                 ack,
-                charge: Some(Arc::clone(&charge)),
+                charge: charges.take_next(),
                 arrival,
             };
             if set[shard as usize].tx.send(msg).await.is_err() {
@@ -1395,6 +1417,18 @@ impl LogIngestRouter {
                 Err(LogWriteError::DeferralCapReached)
             }
             None => Ok(()),
+        }
+    }
+
+    /// As [`crate::IngestRouter`]'s `queue_shutdown`.
+    #[cfg(test)]
+    pub(crate) fn queue_shutdown(&self, shard: usize) {
+        let tx = &self.switch.all_sets()[0][shard].tx;
+        let (done, _) = oneshot::channel();
+        let mut msg = LogShardMsg::Shutdown { done };
+        while tx.try_send(msg).is_ok() {
+            let (done, _) = oneshot::channel();
+            msg = LogShardMsg::FlushNow { done };
         }
     }
 
@@ -1493,6 +1527,13 @@ pub enum SubmitPiecesError {
     ShardCountMismatch(PiecesReturned),
     /// Refused as [`LogIngestRouter::submit_columnar`] refuses a write.
     Refused(LogWriteError),
+}
+
+/// Each piece's [`est_columnar_bytes`], the figure the byte budget charges it.
+fn piece_bytes(pieces: &[(u32, ColumnarLogBatch)]) -> impl Iterator<Item = u64> {
+    pieces
+        .iter()
+        .map(|(_, piece)| est_columnar_bytes(piece) as u64)
 }
 
 /// [`LogIngestRouter::submit_pieces`]'s input checks: each piece's full

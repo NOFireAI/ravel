@@ -2812,7 +2812,13 @@ for the real history read-back's 90 windows, 30 one-day windows on each of
   each droppable list against its own file's `time_limit_s`, timed from the
   invocation's `readonly-before`, so the ADR's ordering, the pair dropped
   before any of leg H's four droppable lists, is held by where the Run B
-  kit runs this file, not by `run.sh`.
+  kit runs this file, not by `run.sh`. Since issue #5985 a server with 2
+  usable cores runs two read permits without the flag, so at the compose
+  file's 2 CPUs both servers of this pair run two and it compares nothing.
+  The comparison needs a `--ravel-image` from before that change, or an
+  explicit `--cpu-gate-read-permits 1` on server a, which `run.sh` cannot set
+  in this mode: the field reaches server b alone, and the flag is refused in
+  `RAVEL_SERVER_EXTRA_FLAGS`.
 
 A source with another window count is refused before anything starts where
 a list names an `expected_count` (case readback_kept_utc_days_not_90).

@@ -801,7 +801,7 @@ def cmd_spec_lint(a):
         text = Path(f).read_text()
         report[f] = lint_spec_text(text)
         try:
-            spec_head_values(text)
+            spec_mem_floor(text, spec_head_values(text)[0])
         except CliError as e:
             report[f].append({"line": 0, "col": 0, "kind": str(e), "blocking": True})
     o.data = report
@@ -1108,14 +1108,76 @@ def spec_head_values(spec):
     return found["gate_tier"].pop(), int(found["disk_floor_gb"].pop())
 
 
+# Free memory, in GiB, a task asks of its host when the spec names none. A
+# tier that builds needs more than an 8 GB host has, where ld is killed
+# mid-link; a 16 GB host reports less than 16 free, hence 12.
+DEFAULT_MEM_FLOOR_GB = {"executor": 12, "merge": 12, "script-only": 0}
+
+
+def spec_mem_floor(spec, tier):
+    """The spec's optional mem_floor_gb line, or the default of its tier."""
+    values = {m.group(1) for m in re.finditer(r"^[ \t]*mem_floor_gb:[ \t]*(\S*)", spec, re.MULTILINE)}
+    if not values:
+        return DEFAULT_MEM_FLOOR_GB[tier]
+    if len(values) > 1 or not re.fullmatch(r"[0-9]+", next(iter(values))):
+        raise CliError("spec refused, nothing dispatched: mem_floor_gb "
+                       f"{', '.join(sorted(v or '(empty)' for v in values))} is not one whole number", 2)
+    return int(values.pop())
+
+
+# Epics opened before this instant predate the rule and are not asked.
+BOTTLENECK_RULE_SINCE = "2027-01-03T00:00:00Z"
+# A number or a range followed by % or a word, whatever the unit. That leaves
+# out #4821, 2026-12-30 and v0.41.0, but not every date or version: "30 December"
+# counts.
+MEASURED_FIGURE = re.compile(r"(?<![#\w.,/-])\d[\d,.]*(?:\s*[-–]\s*\d[\d,.]*)?\s*(?:%|[^\W\d_])")
+
+
+def check_epic_bottleneck(epic):
+    """Refuse (2) an epic whose body does not say what was measured.
+
+    It needs a "Measured bottleneck:" line with a figure in it and a "Reduced
+    by:" line saying how the work makes that cost smaller, or "Measured
+    bottleneck: none, <reason>" for an epic with no performance claim."""
+    rc, out, err = run(["gh", "issue", "view", str(epic), "--json", "createdAt,body"])
+    try:
+        issue = json.loads(out) if rc == 0 else {}
+        created, body = issue["createdAt"], issue["body"] or ""
+    except (ValueError, KeyError, TypeError):
+        raise CliError(f"could not read epic {epic}: {last_line(err or out)}; nothing dispatched", 69)
+    if created < BOTTLENECK_RULE_SINCE:
+        return
+
+    def value(key):
+        m = re.search(rf"^[ \t>*-]*{key}\**:[ \t*]*(.*)$", body, re.MULTILINE)
+        return m.group(1).strip() if m else ""
+
+    measured = value("Measured bottleneck")
+    # The comma is required: "none measured yet" is not an exemption.
+    if re.match(r"none,\s*\w", measured, re.IGNORECASE):
+        return
+    problems = []
+    if not MEASURED_FIGURE.search(measured) or re.match(r"none\b", measured, re.IGNORECASE):
+        problems.append('"Measured bottleneck: <phase, figure, where it was measured>"')
+    if not value("Reduced by"):
+        problems.append('"Reduced by: <how this work makes that cost smaller>"')
+    if problems:
+        raise CliError(f"epic {epic} refused, nothing dispatched: its body has no line "
+                       + " and no line ".join(problems)
+                       + '. The figure is a number with its unit after it, such as 47.7 s, 99 % or 1,842 GETs. '
+                         'An epic with no performance claim says "Measured bottleneck: none, <reason>"', 2)
+
+
 def cmd_dispatch(a):
     spec = Path(a.spec).read_text()
     tier, floor = spec_head_values(spec)
+    mem_floor = spec_mem_floor(spec, tier)
     blocking = [h for h in lint_spec_text(spec) if h["blocking"]]
     if blocking and not a.allow_lint:
         raise CliError(f"spec has {len(blocking)} character(s) the dispatch service refuses (first: line "
                        f"{blocking[0]['line']} {blocking[0]['kind']}); run agent-cli spec-lint {a.spec}, "
                        f"or pass --allow-lint if you checked them", 2)
+    check_epic_bottleneck(a.epic)
     # The orchestrator record below dies with 66 on an epic with no state file,
     # and then the ledger line epic-status.sh parses is never written. init is
     # idempotent, so run it before anything is dispatched.
@@ -1142,7 +1204,10 @@ def cmd_dispatch(a):
         raise CliError(f"intent refused rc={rc}: {last_line(err or out)}",
                        rc if rc in (64, 65, 66, 69) else 2)
     nonce = last_line(out)
-    arguments = {"spec": spec, "ref": ref_sha, "model": a.model, "expects_ref": not a.read_only}
+    # Hard floors: the task stays queued until a host with this much free
+    # claims it, where the label below falls back to any host.
+    arguments = {"spec": spec, "ref": ref_sha, "model": a.model, "expects_ref": not a.read_only,
+                 "min_disk_gb": floor, "min_mem_gb": mem_floor}
     if a.effort:
         arguments["effort"] = a.effort
     if a.label:
@@ -1181,10 +1246,10 @@ def cmd_dispatch(a):
     # so the tier and floor ride in the status value to reach that line.
     orch_rc, _, orch_err = run(["scripts/epic-orchestrator.sh", "record", str(a.epic), "task-dispatched",
                                 f"ticket={a.ticket}", f"task={task}", f"ref={ref_sha}",
-                                f"status=dispatched tier={tier} floor={floor}",
-                                f"tier={tier}", f"floor={floor}"])
+                                f"status=dispatched tier={tier} floor={floor} mem_floor={mem_floor}",
+                                f"tier={tier}", f"floor={floor}", f"mem_floor={mem_floor}"])
     o = Out(a.json)
-    o.data = {"task": task, "ref": ref_sha, "tier": tier, "floor": floor,
+    o.data = {"task": task, "ref": ref_sha, "tier": tier, "floor": floor, "mem_floor": mem_floor,
               "watch_file": watch_file, "nonce": nonce,
               "record_rc": rec_rc, "orchestrator_rc": orch_rc, "watch_error": watch_error}
     o.text(f"task={task} ref={ref_sha[:9]} watch={watch_file or '-'}")
@@ -1717,7 +1782,12 @@ def build_parser():
              "Refuses (exit 2) a spec without its own gate_tier: <executor|merge|script-only> and "
              "disk_floor_gb: <N> lines, then lints the spec, runs fleet-dispatch-intent.sh intent against a fresh origin/main, calls "
              "the fleet_dispatch MCP tool, then records the task in the intent comments and the epic "
-             "body, whose ledger line carries tier=<t> floor=<n>. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
+             "body, whose ledger line carries tier=<t> floor=<n> mem_floor=<m>. The disk floor and the memory floor "
+             "(an optional mem_floor_gb: <N> line; 12 for executor and merge, 0 for script-only) are "
+             "passed as min_disk_gb and min_mem_gb, so the task waits in the queue until a host with "
+             "that much free claims it. An epic opened since 2027-01-03 is refused (exit 2) until its "
+             "body has the lines \"Measured bottleneck: <phase, figure, source>\" and \"Reduced by: "
+             "<how>\", or \"Measured bottleneck: none, <reason>\"; 69 when the epic cannot be read. The watch URL (it carries a token) is written to a 0600 file whose path is printed; "
              "use it with scripts/fleet-watch-loop.sh \"$(cat FILE)\".")
     sp.add_argument("--epic", type=int, required=True)
     sp.add_argument("--ticket", type=int, required=True)

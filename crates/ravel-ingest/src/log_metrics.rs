@@ -47,9 +47,12 @@ use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::{TenantCount, TenantPutAttribution, TenantTopK};
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
+use crate::flush_log::SlowLineLimiter;
+use crate::flush_requests::{FlushPut, FlushStoreRequestCounters, FlushStoreRequestsSnapshot};
 use crate::generation::HandBackReason;
 use crate::log_latency::{FlushPhase, LogLatency, LogLatencySnapshot, StrictAckPhase};
 use crate::metrics::{FlushTrigger, ShardSkew, ShardSkewStats};
+use crate::unwritten_age::UnwrittenArrivals;
 
 #[derive(Debug, Default)]
 pub struct LogIngestMetrics {
@@ -396,9 +399,18 @@ pub struct LogIngestMetrics {
     /// written (ADR-5479 decision 5). Counts rows, where the `abandoned_*`
     /// counters count flushes of either mode.
     acked_rows: AckedRowCounters,
+    /// The arrivals behind the oldest unwritten age, which needs a clock to
+    /// read and so is the router's to answer (ADR-5567 task 7a).
+    unwritten_arrivals: UnwrittenArrivals,
     /// Data objects put and their body bytes, by flush trigger (ADR-5559
     /// decision 3). Data-PUT time, unlike `flushes_by_*`.
     data_puts: DataPutCounters,
+    /// HTTP requests of the flushes' data and commit calls (ADR-5567 task 1b),
+    /// added when a call ends.
+    flush_store_requests: FlushStoreRequestCounters,
+    /// Not a metric: the limit on the `flush upload slow` lines, kept here
+    /// because every shard actor of the router shares this value.
+    slow_lines: SlowLineLimiter,
 }
 
 /// Point-in-time copy of [`LogIngestMetrics`] for scraping. See the
@@ -576,6 +588,10 @@ pub struct LogIngestMetricsSnapshot {
     /// that put them (ADR-5559 decision 3). A flush abandoned before its data
     /// PUT, or whose data PUT failed, is not in it.
     pub data_puts: DataPutsSnapshot,
+    /// HTTP requests sent by the flushes' data and commit calls, store client
+    /// retries included (ADR-5567 task 1b). A call is added when it returns or
+    /// is cut off at the flush deadline.
+    pub flush_store_requests: FlushStoreRequestsSnapshot,
 }
 
 /// Why a shard buffer refused a write at merge, when a buffer holding one
@@ -912,9 +928,25 @@ impl LogIngestMetrics {
         &self.acked_rows
     }
 
+    /// What each shard actor publishes as its oldest unwritten arrival.
+    pub(crate) fn unwritten_arrivals(&self) -> &UnwrittenArrivals {
+        &self.unwritten_arrivals
+    }
+
     /// One data object of `object_bytes` put by a flush `trigger` opened.
     pub(crate) fn record_data_put(&self, trigger: FlushTrigger, object_bytes: u64) {
         self.data_puts.record(trigger, object_bytes);
+    }
+
+    /// One attempt of a flush's `put` call ended after `requests` HTTP
+    /// requests.
+    pub(crate) fn record_flush_store_requests(&self, put: FlushPut, requests: u64) {
+        self.flush_store_requests.record(put, requests);
+    }
+
+    /// The limit on this router's `flush upload slow` lines.
+    pub(crate) fn slow_lines(&self) -> &SlowLineLimiter {
+        &self.slow_lines
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -1379,6 +1411,7 @@ impl LogIngestMetrics {
             latency: self.latency.snapshot(),
             acked_rows: self.acked_rows.snapshot(),
             data_puts: self.data_puts.snapshot(),
+            flush_store_requests: self.flush_store_requests.snapshot(),
         }
     }
 }

@@ -130,6 +130,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use object_store::client::HttpConnector;
 use object_store::gcp::{
     GcpCredential, GcpCredentialProvider, GoogleCloudStorage, GoogleCloudStorageBuilder,
 };
@@ -214,7 +215,7 @@ impl GcsConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), StoreError> {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
         if self.bucket.is_empty() {
             return Err(StoreError::Permanent("GCS bucket name is empty".into()));
         }
@@ -273,45 +274,11 @@ impl GcsStore {
         config.validate()?;
         let store_time: Arc<ObservedStoreTime> = Arc::default();
         let authority = store_authority(config.base_url.as_deref())?;
-        let options = ClientOptions::new()
-            .with_timeout(config.request_timeout)
-            .with_connect_timeout(config.connect_timeout)
-            .with_allow_http(config.allow_http);
-        let mut builder = GoogleCloudStorageBuilder::new()
-            .with_bucket_name(config.bucket.clone())
-            .with_client_options(options)
-            .with_http_connector(
-                S3HttpConnector::new(Arc::clone(&metrics), Arc::clone(&store_time))
-                    .only_for_authority(authority.clone()),
-            );
-        if let Some(base_url) = &config.base_url {
-            builder = builder.with_base_url(base_url);
-        }
-        if config.skip_signature() {
-            // `object_store` still fetches a credential for object requests
-            // under `skip_signature`, so a fixed placeholder bearer stands in
-            // for the Application Default Credentials lookup.
-            let placeholder = GcpCredential {
-                bearer: "unsigned".to_string(),
-            };
-            builder = builder
-                .with_skip_signature(true)
-                .with_credentials(Arc::new(StaticCredentialProvider::new(placeholder)));
-        } else if let Some(path) = adc_key_file()? {
-            builder = builder.with_application_credentials(path);
-        }
-        if let Some(retry) = &config.retry {
-            builder = builder.with_retry(retry.clone());
-        }
-        // The builder's error can name a credential file; it is left out, as
-        // the external store's GCS profile does.
-        let store = builder.build().map_err(|_| {
-            StoreError::Permanent(format!(
-                "GCS client for bucket {:?} could not be built: the configuration or the \
-                 Application Default Credentials were rejected",
-                config.bucket
-            ))
-        })?;
+        let store = data_client(
+            &config,
+            S3HttpConnector::new(Arc::clone(&metrics), Arc::clone(&store_time))
+                .only_for_authority(authority.clone()),
+        )?;
         let lister = list_client(
             &config,
             Arc::clone(&metrics),
@@ -463,6 +430,50 @@ impl GcsStore {
     }
 }
 
+/// `object_store`'s client for the object requests of `config`, which sends
+/// through `connector`.
+pub(crate) fn data_client(
+    config: &GcsConfig,
+    connector: impl HttpConnector,
+) -> Result<GoogleCloudStorage, StoreError> {
+    let options = ClientOptions::new()
+        .with_timeout(config.request_timeout)
+        .with_connect_timeout(config.connect_timeout)
+        .with_allow_http(config.allow_http);
+    let mut builder = GoogleCloudStorageBuilder::new()
+        .with_bucket_name(config.bucket.clone())
+        .with_client_options(options)
+        .with_http_connector(connector);
+    if let Some(base_url) = &config.base_url {
+        builder = builder.with_base_url(base_url);
+    }
+    if config.skip_signature() {
+        // `object_store` still fetches a credential for object requests
+        // under `skip_signature`, so a fixed placeholder bearer stands in
+        // for the Application Default Credentials lookup.
+        let placeholder = GcpCredential {
+            bearer: "unsigned".to_string(),
+        };
+        builder = builder
+            .with_skip_signature(true)
+            .with_credentials(Arc::new(StaticCredentialProvider::new(placeholder)));
+    } else if let Some(path) = adc_key_file()? {
+        builder = builder.with_application_credentials(path);
+    }
+    if let Some(retry) = &config.retry {
+        builder = builder.with_retry(retry.clone());
+    }
+    // The builder's error can name a credential file; it is left out, as
+    // the external store's GCS profile does.
+    builder.build().map_err(|_| {
+        StoreError::Permanent(format!(
+            "GCS client for bucket {:?} could not be built: the configuration or the \
+             Application Default Credentials were rejected",
+            config.bucket
+        ))
+    })
+}
+
 /// The key file `GOOGLE_APPLICATION_CREDENTIALS` names, or `None` when it is
 /// unset or empty.
 fn adc_key_file() -> Result<Option<String>, StoreError> {
@@ -510,7 +521,7 @@ fn list_client(
 /// Google's endpoint. The connector observes only requests to it. A
 /// `base_url` carrying userinfo (`user:pass@`) is refused without echoing it:
 /// credentials come from Application Default Credentials only.
-fn store_authority(base_url: Option<&str>) -> Result<String, StoreError> {
+pub(crate) fn store_authority(base_url: Option<&str>) -> Result<String, StoreError> {
     let Some(base_url) = base_url else {
         return Ok(GCS_AUTHORITY.to_string());
     };

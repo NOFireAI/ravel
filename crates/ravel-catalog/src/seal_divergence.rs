@@ -10,8 +10,10 @@
 //! metadata-cost: it reads commit records and the snapshot parts, never a data
 //! object. It does not read a commit record whose key names an input of a
 //! compaction or rewrite record, so it does not notice that such a record is
-//! unreadable, corrupt, or holds another identity than its key. It detects and
-//! reports; it never repairs (ADR-0059 consequences).
+//! unreadable, corrupt, or holds another identity than its key. It reads the
+//! compaction and rewrite records of an hour only while the hour still lists a
+//! sealed commit record, and checks their `input_set_hash` only then. It
+//! detects and reports; it never repairs (ADR-0059 consequences).
 //!
 //! The check reconstructs two maps keyed by the same entry identity
 //! ([`EntryIdentity`], the dedup key) and
@@ -311,8 +313,16 @@ pub async fn verify_seal_divergence(
 
         // Pass one: the L0 identities superseded by a compaction or rewrite
         // record in this shard, keyed exactly as the fold keys `excluded`:
-        // the raw `(writer_id string, epoch, seq)` triple.
-        let records = load_superseding_records(store, &objects).await?;
+        // the raw `(writer_id string, epoch, seq)` triple. The fold applies a
+        // record to its own hour alone, so only the records of an hour that
+        // pass two looks at are read.
+        let compared_hours: HashSet<u32> = objects
+            .iter()
+            .filter_map(|object| keys::parse_commit_key(&object.key).ok())
+            .map(|parsed| parsed.ingest_hour_bucket)
+            .filter(|hour| *hour <= head.watermark_hour)
+            .collect();
+        let records = load_superseding_records(store, &objects, &compared_hours).await?;
         let mut superseded: HashSet<(String, u64, u64)> = HashSet::new();
         let compaction_inputs = records.compaction.into_iter().map(|(_, rec)| rec.inputs);
         let rewrite_inputs = records.rewrite.into_iter().map(|(_, rec)| rec.inputs);
@@ -491,8 +501,8 @@ struct SupersedingRecords {
     rewrite: Vec<(String, RewriteRecord)>,
 }
 
-/// GET and decode every compaction and rewrite record in `objects`, skipping
-/// every other key.
+/// GET and decode every compaction and rewrite record in `objects` whose
+/// ingest hour is in `hours`, skipping every other key.
 ///
 /// Each compaction record's hash is recomputed from its own content before a
 /// single input is trusted to supersede an L0 commit record: the plain hash
@@ -505,14 +515,23 @@ struct SupersedingRecords {
 async fn load_superseding_records(
     store: &dyn ObjectStoreBackend,
     objects: &[ObjectMeta],
+    hours: &HashSet<u32>,
 ) -> Result<SupersedingRecords, SealDivergenceError> {
     let mut records = SupersedingRecords {
         compaction: Vec::new(),
         rewrite: Vec::new(),
     };
     for object in objects {
-        let is_compaction = keys::parse_compaction_record_key(&object.key).is_ok();
-        if !is_compaction && keys::parse_rewrite_record_key(&object.key).is_err() {
+        let compaction = keys::parse_compaction_record_key(&object.key).ok();
+        let is_compaction = compaction.is_some();
+        let hour = compaction
+            .map(|parsed| parsed.ingest_hour_bucket)
+            .or_else(|| {
+                keys::parse_rewrite_record_key(&object.key)
+                    .ok()
+                    .map(|parsed| parsed.ingest_hour_bucket)
+            });
+        if !hour.is_some_and(|hour| hours.contains(&hour)) {
             continue;
         }
         let got = store
@@ -638,7 +657,7 @@ pub async fn snapshot_coverage(
                 source,
             })?;
         coverage.buckets_listed += 1;
-        let records = load_superseding_records(store, &objects).await?;
+        let records = load_superseding_records(store, &objects, &HashSet::from([hour])).await?;
         coverage.records_read += records.compaction.len() + records.rewrite.len();
         let held = |rec_hash: &[u8]| {
             snapshot
@@ -1239,6 +1258,63 @@ mod tests {
             6,
             "HEAD, one part, the compaction record, the rewrite record, and the two commit \
              records nothing supersedes"
+        );
+    }
+
+    /// A compaction or rewrite record is read only while its hour still lists
+    /// a commit record at or below the watermark. The record of such an hour
+    /// still keeps its inputs out of `missing`.
+    #[tokio::test]
+    async fn superseding_records_of_a_swept_hour_are_not_read() {
+        use ravel_object_store::instrument::{InstrumentedStore, StoreOp};
+
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "swept-hours";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let now = 600_000 * NS_PER_HOUR;
+        let hour_of = |ns: i64| u32::try_from(ns / NS_PER_HOUR).expect("fits u32");
+        let compacted_at = now - SEALED_AGE_NS;
+        let rewritten_at = compacted_at - NS_PER_HOUR;
+        let listed_at = compacted_at - 2 * NS_PER_HOUR;
+
+        let compacted = publish_segment(store.as_ref(), tenant, 1, compacted_at).await;
+        let hour = hour_of(compacted_at);
+        publish_compaction(store.as_ref(), tenant, hour, &[&compacted], compacted_at).await;
+        let rewritten = publish_segment(store.as_ref(), tenant, 2, rewritten_at).await;
+        let hour = hour_of(rewritten_at);
+        publish_rewrite(store.as_ref(), tenant, hour, &[&rewritten], rewritten_at).await;
+        let listed = publish_segment(store.as_ref(), tenant, 3, listed_at).await;
+        let hour = hour_of(listed_at);
+        publish_compaction(store.as_ref(), tenant, hour, &[&listed], listed_at).await;
+        fold(store.clone(), tenant, now).await;
+        for swept in [&compacted, &rewritten] {
+            let key = keys::commit_key_for_record(swept).expect("commit key");
+            store.delete(&key).await.expect("sweep the input");
+        }
+        let unsealed = publish_segment(store.as_ref(), tenant, 4, now).await;
+        publish_compaction(store.as_ref(), tenant, hour_of(now), &[&unsealed], now).await;
+
+        let head = store
+            .get(&head_key(&tenant_hash, Signal::Metrics), GetRange::Full)
+            .await
+            .expect("HEAD");
+        let parts = decode_head(&head.data).expect("HEAD decodes").parts.len() as u64;
+        let counted = InstrumentedStore::new(store.clone());
+        let report =
+            verify_seal_divergence(&counted, &test_catalog(), &tenant_hash, Signal::Metrics)
+                .await
+                .expect("no read error")
+                .expect("HEAD present after fold");
+
+        assert!(report.missing.is_empty(), "the listed input is superseded");
+        assert!(report.mismatched.is_empty());
+        assert!(report.orphaned.is_empty());
+        assert_eq!(report.sealed_record_count, 0);
+        assert_eq!(report.snapshot_entry_count, 3, "one part entry per record");
+        assert_eq!(
+            counted.metrics().snapshot().op(StoreOp::Get).calls,
+            1 + parts + 1,
+            "HEAD, the parts, and the record of the one hour that lists its input"
         );
     }
 

@@ -5,8 +5,9 @@ decision 9, the function of decision 3, the RLOG 6 object of decision 5,
 extraction at ingest flush, decision 7 with the backfill in every rewrite and
 the operator job, the columns of decision 6 with block pruning, on every
 query surface of the server and in the operator tools, and the `suggest`
-command of decision 2; not the statistics or key index of the columns, and the
-run on a real object store is open).
+command of decision 2; not the statistics or key index of the columns). Measured
+on a real object store on 2027-01-01 with uncompacted objects; compacted objects
+are not measured (#5963).
 Epic #5699.
 The number is the epic issue number. It bumps the RLOG trailer to version 6
 (class A, family `rlog`) and adds a version-stamped member to the tenant
@@ -98,7 +99,7 @@ flowchart LR
    four statements within 2x) did not fire. What stage 0 did not measure,
    object storage requests and wire bytes through the SQL path, is
    measured by the reachability task on a real store, with bands written
-   on #5699 before that run.
+   on #5699 before that run. (Done: see the measurement amendment.)
 
 2. **Body paths are declared, not inferred.** A tenant declares a body
    path the way it declares an attribute column: a path (a list of map
@@ -900,4 +901,47 @@ data, and no value.
 `rlog` 6, declare, send a map body and a JSON string body, and filter over HTTP
 SQL, with the three fallback figures 0 for logs sent after the declaration and
 exact for logs sent before it. The measurement of requests and wire bytes on a
-real object store (decision 1) is not done and stays open on #5699.
+real object store (decision 1) is not done and stays open on #5699. (Done since:
+see the measurement amendment.)
+
+## Amendment (2027-01-01): the measurement on a real object store (issue #5764)
+
+<!-- amendment-applies: sections="Decision|Amendment (2027-01-01): the suggest command as built (issue #5764)" pointer="measurement amendment" -->
+<!-- amendment-supersedes: phrase="is not done and stays open on #5699" pointer="measurement amendment" -->
+
+**On uncompacted objects a declared path saves CPU. It does not save S3 bytes,
+requests or wall time.** The run used two tenants with the same 10,000,000
+records, 308-byte JSON bodies, S3 Standard in the same region, 16 cores, caches
+and maintenance off, and build `eef3e403a`. One tenant declared three paths
+before the load. The bands were written on #5699 before the run. All 160 answers
+were equal to the generator's counts.
+
+| Figure | Band | Result | Source |
+|---|---|---|---|
+| Stored log bytes, with the columns over without | 1.02 to 1.15 | 1.087 | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Data GETs per object, default fetch policy | 1.0 to 1.1 | 1.0 | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Wire bytes, column over regex, default fetch policy | 1.02 to 1.15 | 1.087 | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Wire bytes, column over regex, `byte-minimal` | at most 0.35 | 1.079 to 1.081 (miss) | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Server CPU, regex over column, default fetch policy | 2 to 25 | 1.90, 2.81, 3.12, 4.51 (the first is a miss) | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Data GETs per object, column, `byte-minimal` | 2 to 6 | 2.89, 2.00, 1.98, 1.98 (the last two are misses) | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Server CPU, fallback over regex, default fetch policy | 1.2 to 2.5 for the first statement, none for the others | 1.73, 1.59, 1.36, 0.93 | result comment 8284839345 on #5699, measured 2027-01-01 |
+| Wall time, regex over column, default fetch policy | 1.0 to 3.0 | 1.00, 0.98, 1.00, 1.05 (the second is a miss; no gain) | result comment 8284839345 on #5699, measured 2027-01-01 |
+
+Where a row has four results, they are in statement order: `user.id` equals a
+value, `status` equals a value, `ok` is true, and a count per `status`.
+
+**Why no bytes are saved.** The objects averaged 1.3 to 1.5 MB. The default
+policy reads an object whole up to 18,900,000 bytes. `byte-minimal` merges two
+ranges that are at most one request cost apart, 1,887,437 bytes
+(`effective_coalesce_gap`, `crates/ravel-query/src/log_fetcher.rs`), which is
+more than these objects hold, so it read them whole too, after a probe. That
+cause is read from the code and the byte counts, not proved by a second variant.
+
+**What this changes.** Nothing in the decisions. It limits the claim: the ratios
+of 19.7 to 33.9 in the Context are for the reader alone, and through SQL on a
+real store they are 1.9 to 4.5. Logs that answer through the fallback cost more
+CPU than the regular expression for three of the four statements, so a
+declaration pays once most of the queried logs have the column.
+
+**Not measured:** compacted objects above the break-even, where a query can read
+one column (#5963); an indexed path; warm caches; concurrent queries; demand.

@@ -1611,7 +1611,7 @@ async fn audit_drain_is_bounded_by_the_overall_shutdown_timeout() {
         "the overrun must name the budget that cut it off, got: {headline}"
     );
     // This overrun fired AFTER the ingest flush (nothing was buffered to flush,
-    // and the audit drain that hangs is the last step of the block), so it is
+    // and the audit drain that hangs comes long after that flush), so it is
     // the "flush completed" branch: the message says the flush COMPLETED, not
     // that the records were flushed (a returned flush may have abandoned), in
     // contrast to `shutdown_timeout_during_ingest_flush_warns_records_may_not_be_durable`.

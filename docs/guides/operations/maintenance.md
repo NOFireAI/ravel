@@ -721,11 +721,11 @@ What the share does not bound:
   its two workers. A level-2 range worker with one builder still encodes
   one closed part while the next fills.
 - Part encodes run on the read CPU gate, whose permits
-  (`--cpu-gate-read-permits`, by default the usable cores less one) are
-  shared with queries and fixed at startup, and the workers themselves run
-  as tasks on the runtime ingest also uses. The share limits how much work a
-  unit starts, not which threads run it: holding the gate to the share
-  would hold queries to it too.
+  (`--cpu-gate-read-permits`; unset, 2 on a server with 2 usable cores,
+  otherwise `max(1, cores - 1)`) are shared with queries and fixed at
+  startup, and the workers themselves run as tasks on the runtime ingest also
+  uses. The share limits how much work a unit starts, not which threads run
+  it: holding the gate to the share would hold queries to it too.
 
 ### Keeping the old default
 
@@ -5092,8 +5092,11 @@ baseline: `rseg` (8), `rlog` (6), `compaction-record` (2, for
 `--reencode-compaction-parts`, and 3), `rewrite-record` (2) and `didx` (1).
 Activating the last three follows the order in
 [Activating the count index](#activating-the-count-index-didx). `rseg` at 8
-needs no other family first, and no data needs it yet: RSEG 8 adds the value
-kinds of delta-temporality metrics, which this release does not ingest. `rlog`
+needs no other family first. RSEG 8 adds the value kinds of delta-temporality
+metrics, so activating it is what makes a server
+[accept delta metrics](../ingest.md#delta-temporality-metrics). Activate it for
+that reason only: it changes nothing for cumulative metrics, and once one RSEG 8
+object exists a release that reads only RSEG 7 cannot read it. `rlog`
 at 6 needs no other family first either. RLOG 6 adds typed columns for
 [declared log body paths](configuration.md#declared-log-body-paths): once it is
 active, the ingest log flush writes them for a tenant that declares a path, the

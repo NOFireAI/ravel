@@ -340,7 +340,7 @@ jobs:
                   .jobs as $jobs | ($want | split(" ") | all(. as $w | $jobs | any(
                     (.name == $w or (.name | startswith($w + " (")))
                     and .conclusion == "success")))
-                  and (["metricsbench", "clickbench-kit", "investigations"]
+                  and (["metricsbench-1", "metricsbench-2", "clickbench-kit", "investigations"]
                     | all(. as $leg | $jobs | any(
                       .name == "doc-scripts-suite (\($leg))" and .conclusion == "success")))
                   ' "$RUNNER_TEMP/reuse.json" > /dev/null; then
@@ -814,6 +814,13 @@ jobs:
         run: bash scripts/guards/check-superseded-figures.test.sh
       - name: Superseded-figures guard (issue #1736)
         run: bash scripts/guards/check-superseded-figures.sh
+      # The amounts of the cost guides follow from their own formulas and from
+      # the measured run they cite (issue #5969). Cases first, same reason as
+      # above.
+      - name: Cost-figures guard cases (issue #5969)
+        run: bash scripts/guards/check-cost-figures.test.sh
+      - name: Cost-figures guard (issue #5969)
+        run: python3 scripts/guards/check-cost-figures.py
       # deny.toml's quick-xml ignore comment must name every direct Cargo.lock
       # parent of RUSTSEC-2026-0194/-0195 (issue #1718). Cases first, same
       # reason as the guards above.
@@ -949,6 +956,9 @@ jobs:
         run: bash scripts/tests/fleet-result-merge-squash.test.sh
       - name: Fresh-box launcher cases
         run: bash scripts/bench/fresh-box.test.sh
+      # Canned runs typed in the suite: no store, no proxy, no toolchain.
+      - name: Store-fault-drill checker cases (issue #6006)
+        run: bash scripts/drill/check-store-fault-drill.test.sh
       # fetch-pinned-tool/action.yml's download retry logic (issue #4093): a
       # stubbed curl, no network and no cache action needed.
       - name: Fetch-pinned-tool download retry cases (issue #4093)
@@ -966,7 +976,8 @@ jobs:
       - name: Python script unit tests
         run: make test-python
 
-  # The three slow suites of the doc-scripts check, one runner each. They
+  # The three slow suites of the doc-scripts check, one runner each but
+  # metricsbench, whose two parts take one each (issue #5536). They
   # stub every tool and read no git history. One cap for all legs: the
   # budget guard pools matrix legs under the job key. Skipped on prose_only;
   # the documents these suites read are in scripts/ci-prose-gate.tsv. A new leg
@@ -977,23 +988,28 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    # Slowest leg (metricsbench) took 10.8 to 16.9 minutes as a step of the
-    # old job, over 19 runs on 2026-11-21.
-    # budget: p90 17 min on 2026-11-21
+    # Slowest leg (metricsbench-1) took 10.5 minutes in its first run, and
+    # metricsbench-2 took 8.3. The p90 is an estimate for metricsbench-1: its
+    # share of the p90 of the two as one leg, 26 minutes over 22 runs.
+    # budget: p90 15 min on 2027-01-01
     timeout-minutes: 30
     strategy:
       # fail-fast would report the other legs as cancelled.
       fail-fast: false
       matrix:
-        suite: [metricsbench, clickbench-kit, investigations]
+        suite: [metricsbench-1, metricsbench-2, clickbench-kit, investigations]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: MetricsBench end-to-end driver cases (issue #940)
-        id: metricsbench
-        if: matrix.suite == 'metricsbench'
-        run: bash deploy/metricsbench/tests/run.test.sh
+      - name: MetricsBench end-to-end driver cases, part 1 (issue #940)
+        id: metricsbench-1
+        if: matrix.suite == 'metricsbench-1'
+        run: bash deploy/metricsbench/tests/run.test.sh 1
+      - name: MetricsBench end-to-end driver cases, part 2 (issue #940)
+        id: metricsbench-2
+        if: matrix.suite == 'metricsbench-2'
+        run: bash deploy/metricsbench/tests/run.test.sh 2
       - name: ClickBench kit cases
         id: clickbench-kit
         if: matrix.suite == 'clickbench-kit'
@@ -1018,7 +1034,7 @@ jobs:
       - name: A suite ran on this leg
         env:
           SUITE: ${{ matrix.suite }}
-          RAN: ${{ steps.metricsbench.outcome }} ${{ steps.clickbench-kit.outcome }} ${{ steps.investigations.outcome }}
+          RAN: ${{ steps.metricsbench-1.outcome }} ${{ steps.metricsbench-2.outcome }} ${{ steps.clickbench-kit.outcome }} ${{ steps.investigations.outcome }}
         run: |
           case " $RAN " in
             *" success "*) ;;
@@ -2280,9 +2296,10 @@ jobs:
         # `tests/ipcrypt_store_scan_e2e.rs` is named on its own: its OTAP
         # cases exist only under this feature. So is
         # `tests/default_ingest_mode_e2e.rs`, whose OTAP module checks the
-        # effective acknowledgement mode on a stream (issue #5484).
+        # effective acknowledgement mode on a stream (issue #5484). And so is
+        # `tests/delta_ingest_otap_e2e.rs`, the whole of which is OTAP.
       - name: Test ravel-server --features otap
-        run: cargo test --locked --profile ci -p ravel-server --features otap --lib --test ipcrypt_store_scan_e2e --test default_ingest_mode_e2e
+        run: cargo test --locked --profile ci -p ravel-server --features otap --lib --test ipcrypt_store_scan_e2e --test default_ingest_mode_e2e --test delta_ingest_otap_e2e
       - name: Report the lowest free space the job reached
         if: always()
         uses: ./.github/actions/disk-usage

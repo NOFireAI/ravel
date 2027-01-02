@@ -104,6 +104,17 @@
 //! either from it. [`FakeGcs::holds_fired`] counts a hold when its request
 //! arrives and not when the wait ends: a client that leaves during the wait
 //! cancels the fake's handler.
+//!
+//! [`FakeGcs::script_next_matching`] aims at the next object requests of one
+//! method whose key contains a given text, and passes over every other request.
+//! It can refuse the request unserved, serve it and answer with an error
+//! status, or hold it ([`ScriptedAnswer`]). [`FakeGcs::conflict_next_creates`]
+//! and [`FakeGcs::refuse_next_creates`] name two of its refusals: a 409 and a
+//! 412 to a PUT that stores nothing.
+//!
+//! [`FakeGcs::hold_until_released`] holds one object request until the test
+//! releases it, with no wait in real time, and tells the test when that request
+//! arrived ([`HeldRequest`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -117,6 +128,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use super::GcsConfig;
 use crate::StoreError;
@@ -187,6 +199,82 @@ struct StoredObject {
     md5: bool,
 }
 
+/// What a request that [`FakeGcs::script_next_matching`] aims at gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptedAnswer {
+    /// This status and an XML error body. The request is not served.
+    Fail(u16),
+    /// The request is served, a write included, and then answered with this
+    /// status and an XML error body, as when a store applies a write and its
+    /// answer is lost.
+    ServeThenFail(u16),
+    /// The request waits this long, in real time, and then gets its normal
+    /// answer.
+    Hold(Duration),
+}
+
+/// One [`FakeGcs::script_next_matching`] and how many requests it has left.
+#[derive(Debug)]
+struct MatchRule {
+    method: String,
+    key_contains: String,
+    left: usize,
+    answer: ScriptedAnswer,
+}
+
+/// The test's side of one [`FakeGcs::hold_until_released`]. Dropping it
+/// releases the request.
+#[derive(Debug)]
+pub struct HeldRequest {
+    arrived: watch::Receiver<bool>,
+    release: watch::Sender<bool>,
+}
+
+impl HeldRequest {
+    /// Waits until the request has arrived. The fake takes it when its headers
+    /// are in, so its body can still be on the way.
+    pub async fn arrived(&self) {
+        // An error is the fake dropped, and then no request can arrive: wait
+        // for the test's own end rather than report an arrival.
+        if self.arrived.clone().wait_for(|a| *a).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Whether the request has arrived.
+    pub fn has_arrived(&self) -> bool {
+        *self.arrived.borrow()
+    }
+
+    /// Let the fake serve the request.
+    pub fn release(self) {
+        self.release.send_replace(true);
+    }
+}
+
+/// The fake's side of one [`FakeGcs::hold_until_released`].
+#[derive(Debug)]
+struct Gate {
+    method: String,
+    key_contains: String,
+    arrived: watch::Sender<bool>,
+    released: watch::Receiver<bool>,
+}
+
+/// What the scripts say about one request, decided when it arrives.
+#[derive(Debug, Default)]
+struct Script {
+    /// A failure [`FakeGcs::fail_next`] or its variant queued, with whether
+    /// its body carries an XML error code.
+    failure: Option<(u16, bool)>,
+    /// The wait [`FakeGcs::hold_next`] queued.
+    hold: Option<Duration>,
+    /// The answer of the rule the request matched.
+    matched: Option<ScriptedAnswer>,
+    /// The [`FakeGcs::hold_until_released`] the request took.
+    gate: Option<Gate>,
+}
+
 /// One open XML multipart upload, by part number.
 #[derive(Debug)]
 struct Upload {
@@ -214,6 +302,10 @@ struct Inner {
     /// How long each of the next requests waits for its answer.
     holds: Mutex<VecDeque<Duration>>,
     holds_fired: AtomicU64,
+    /// In the order they were added.
+    rules: Mutex<Vec<MatchRule>>,
+    /// In the order they were added. Each holds one request.
+    gates: Mutex<Vec<Gate>>,
     date_secs: AtomicI64,
     /// What each of the next JSON `objects.get` requests does to its object
     /// before it answers, in order.
@@ -256,6 +348,8 @@ impl FakeGcs {
             failures: Mutex::new(VecDeque::new()),
             holds: Mutex::new(VecDeque::new()),
             holds_fired: AtomicU64::new(0),
+            rules: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
             date_secs: AtomicI64::new(DEFAULT_DATE_UNIX_SECS),
             races_before_get: Mutex::new(VecDeque::new()),
         });
@@ -339,8 +433,60 @@ impl FakeGcs {
         holds.extend(std::iter::repeat_n(hold, times));
     }
 
-    /// How many requests have arrived and been held, those whose client left
-    /// during the wait included.
+    /// Give `answer` to each of the next `times` object requests of `method`
+    /// whose decoded key contains `key_contains`. Requests in between that do
+    /// not match get their normal answer and use nothing up; a listing and a
+    /// JSON API request never match.
+    ///
+    /// Of several rules a request matches, the one added first and not used up
+    /// takes it. A request that takes a [`Self::fail_next`] failure is offered
+    /// to no rule.
+    pub fn script_next_matching(
+        &self,
+        method: &str,
+        key_contains: &str,
+        times: usize,
+        answer: ScriptedAnswer,
+    ) {
+        self.inner.rules.lock().push(MatchRule {
+            method: method.to_string(),
+            key_contains: key_contains.to_string(),
+            left: times,
+            answer,
+        });
+    }
+
+    /// Answer 409 to each of the next `times` object PUTs whose key contains
+    /// `key_contains`, and store nothing: [`Self::script_next_matching`] with
+    /// [`ScriptedAnswer::Fail`].
+    pub fn conflict_next_creates(&self, key_contains: &str, times: usize) {
+        self.script_next_matching("PUT", key_contains, times, ScriptedAnswer::Fail(409));
+    }
+
+    /// As [`Self::conflict_next_creates`], with 412: the answer of a name that
+    /// is taken, for a name that holds no object.
+    pub fn refuse_next_creates(&self, key_contains: &str, times: usize) {
+        self.script_next_matching("PUT", key_contains, times, ScriptedAnswer::Fail(412));
+    }
+
+    /// Hold the next object request of `method` whose decoded key contains
+    /// `key_contains` until the test releases it, and then serve it as usual,
+    /// a scripted answer included. A PUT held here has stored nothing yet.
+    pub fn hold_until_released(&self, method: &str, key_contains: &str) -> HeldRequest {
+        let (arrived_tx, arrived) = watch::channel(false);
+        let (release, released) = watch::channel(false);
+        self.inner.gates.lock().push(Gate {
+            method: method.to_string(),
+            key_contains: key_contains.to_string(),
+            arrived: arrived_tx,
+            released,
+        });
+        HeldRequest { arrived, release }
+    }
+
+    /// How many requests have arrived and been held, by [`Self::hold_next`] or
+    /// by a [`ScriptedAnswer::Hold`], those whose client left during the wait
+    /// included.
     pub fn holds_fired(&self) -> u64 {
         self.inner.holds_fired.load(Ordering::Relaxed)
     }
@@ -523,11 +669,23 @@ impl Inner {
                 })
                 .collect(),
         };
-        let (failure, hold) = self.arrive(recorded);
+        let script = self.arrive(recorded);
         let body = axum::body::to_bytes(body, usize::MAX).await;
-        if let Some(hold) = hold {
+        if let Some(mut gate) = script.gate {
+            // An error is the handle dropped, which releases too.
+            let _ = gate.released.wait_for(|released| *released).await;
+        }
+        if let Some(hold) = script.hold {
             tokio::time::sleep(hold).await;
         }
+        let failure = match script.matched {
+            Some(ScriptedAnswer::Fail(status)) => Some((status, true)),
+            Some(ScriptedAnswer::Hold(hold)) => {
+                tokio::time::sleep(hold).await;
+                None
+            }
+            Some(ScriptedAnswer::ServeThenFail(_)) | None => script.failure,
+        };
         let mut response = match (failure, body) {
             (Some((status, with_code)), _) => scripted_failure(status, with_code),
             (None, Ok(body)) => self.route(&parts.method, &path, &query, &parts.headers, body),
@@ -537,6 +695,9 @@ impl Inner {
                 "unreadable body",
             ),
         };
+        if let Some(ScriptedAnswer::ServeThenFail(status)) = script.matched {
+            response = scripted_failure(status, true);
+        }
         if parts.method == Method::HEAD {
             *response.body_mut() = Body::empty();
         }
@@ -548,17 +709,64 @@ impl Inner {
         response
     }
 
-    /// Record `request` and take the failure and the hold scripted for it. All
-    /// three happen under one lock, so the scripts are taken in the order
-    /// [`FakeGcs::requests`] reports.
-    fn arrive(&self, request: RecordedRequest) -> (Option<(u16, bool)>, Option<Duration>) {
+    /// Record `request` and take the failure, the hold and the rule scripted
+    /// for it. All of it happens under one lock, so the scripts are taken in
+    /// the order [`FakeGcs::requests`] reports.
+    fn arrive(&self, request: RecordedRequest) -> Script {
         let mut requests = self.requests.lock();
-        requests.push(request);
+        let failure = self.failures.lock().pop_front();
         let hold = self.holds.lock().pop_front();
-        if hold.is_some() {
+        let matched = match failure {
+            Some(_) => None,
+            None => self.take_rule(&request),
+        };
+        let gate = self.take_gate(&request);
+        requests.push(request);
+        if let Some(gate) = &gate {
+            gate.arrived.send_replace(true);
+        }
+        if hold.is_some() || matches!(matched, Some(ScriptedAnswer::Hold(_))) {
             self.holds_fired.fetch_add(1, Ordering::Relaxed);
         }
-        (self.failures.lock().pop_front(), hold)
+        Script {
+            failure,
+            hold,
+            matched,
+            gate,
+        }
+    }
+
+    /// The decoded object key `request` is for, when it is an object request
+    /// for the fake's bucket.
+    fn object_key_of(&self, request: &RecordedRequest) -> Option<String> {
+        let path = percent_decode(&request.path, false)?;
+        let key = path
+            .strip_prefix('/')?
+            .strip_prefix(self.bucket.as_str())?
+            .strip_prefix('/')?;
+        Some(key.to_string())
+    }
+
+    fn take_gate(&self, request: &RecordedRequest) -> Option<Gate> {
+        let key = self.object_key_of(request)?;
+        let mut gates = self.gates.lock();
+        let at = gates.iter().position(|gate| {
+            gate.method.eq_ignore_ascii_case(&request.method)
+                && key.contains(gate.key_contains.as_str())
+        })?;
+        Some(gates.remove(at))
+    }
+
+    fn take_rule(&self, request: &RecordedRequest) -> Option<ScriptedAnswer> {
+        let key = self.object_key_of(request)?;
+        let mut rules = self.rules.lock();
+        let rule = rules.iter_mut().find(|rule| {
+            rule.left > 0
+                && rule.method.eq_ignore_ascii_case(&request.method)
+                && key.contains(rule.key_contains.as_str())
+        })?;
+        rule.left -= 1;
+        Some(rule.answer)
     }
 
     fn route(
@@ -1573,6 +1781,92 @@ pub(super) fn md5(data: &[u8]) -> [u8; 16] {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::gcs::GcsStore;
+    use crate::{GetRange, ObjectStoreBackend, PutOptions};
+
+    /// The requests `fake` received for `key`, by method, in order.
+    fn methods_for(fake: &FakeGcs, key: &str) -> Vec<String> {
+        fake.requests()
+            .into_iter()
+            .filter(|r| r.is_object(fake.bucket(), key))
+            .map(|r| r.method)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_matching_rule_passes_over_other_requests_and_is_used_up() {
+        let fake = FakeGcs::start("b").await.expect("bind");
+        let store = GcsStore::new(fake.config()).expect("store");
+        let put = |key: &'static str| {
+            store.put(
+                key,
+                Bytes::from_static(b"x"),
+                PutOptions::create_if_absent(),
+            )
+        };
+
+        fake.script_next_matching("PUT", "/l0/", 2, ScriptedAnswer::Fail(503));
+        put("t/c/1").await.expect("another key");
+        store
+            .get("t/l0/1", GetRange::Full)
+            .await
+            .expect_err("absent");
+        put("t/l0/1").await.expect("the third request is served");
+        put("t/l0/2").await.expect("the rule is used up");
+        fake.script_next_matching("GET", "/l0/", 1, ScriptedAnswer::Fail(403));
+        store.list("t/l0/", None).await.expect("a listing");
+        let read = store.get("t/l0/2", GetRange::Full).await;
+        assert!(matches!(read, Err(StoreError::AccessDenied(_))), "{read:?}");
+        assert_eq!(methods_for(&fake, "t/c/1"), ["PUT"]);
+        assert_eq!(methods_for(&fake, "t/l0/1"), ["GET", "PUT", "PUT", "PUT"]);
+        assert_eq!(methods_for(&fake, "t/l0/2"), ["PUT", "GET"]);
+
+        // The write lands, its answer does not, and the store client's own
+        // retry finds the object there.
+        fake.script_next_matching("PUT", "/c/", 1, ScriptedAnswer::ServeThenFail(503));
+        let lost = put("t/c/2").await;
+        assert!(matches!(lost, Err(StoreError::AlreadyExists)), "{lost:?}");
+        assert_eq!(methods_for(&fake, "t/c/2"), ["PUT", "PUT"]);
+        assert_eq!(fake.data_of("t/c/2").as_deref(), Some(b"x".as_slice()));
+
+        fake.script_next_matching(
+            "PUT",
+            "/l0/",
+            1,
+            ScriptedAnswer::Hold(Duration::from_secs(3600)),
+        );
+        put("t/c/3").await.expect("not held");
+        assert_eq!(fake.holds_fired(), 0);
+        tokio::select! {
+            answer = put("t/l0/3") => panic!("answered while held: {answer:?}"),
+            () = async {
+                while fake.holds_fired() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(methods_for(&fake, "t/l0/3"), ["PUT"]);
+        assert_eq!(fake.data_of("t/l0/3"), None);
+    }
+
+    /// The rule stays whole for the next match when a request takes a queued
+    /// failure, and the rule added first goes first.
+    #[tokio::test]
+    async fn a_queued_failure_and_an_earlier_rule_go_before_a_rule() {
+        let fake = FakeGcs::start("b").await.expect("bind");
+        let store = GcsStore::new(fake.config()).expect("store");
+        fake.fail_next(503, 1);
+        fake.script_next_matching("GET", "k", 1, ScriptedAnswer::Fail(403));
+        fake.script_next_matching("GET", "k", 1, ScriptedAnswer::Fail(404));
+        let first = store.get("k", GetRange::Full).await;
+        assert!(
+            matches!(first, Err(StoreError::AccessDenied(_))),
+            "{first:?}"
+        );
+        assert_eq!(methods_for(&fake, "k"), ["GET", "GET"]);
+        let second = store.get("k", GetRange::Full).await;
+        assert!(matches!(second, Err(StoreError::NotFound)), "{second:?}");
+    }
 
     #[test]
     fn md5_matches_rfc_1321_vectors() {
@@ -1609,5 +1903,70 @@ mod tests {
         assert_eq!(parse_range("bytes=2-"), Some(ByteRange::From(2, None)));
         assert_eq!(parse_range("bytes=-3"), Some(ByteRange::Suffix(3)));
         assert_eq!(parse_range("items=1-2"), None);
+    }
+
+    /// The held PUT stores after its release and not before; a second request
+    /// for the key is served meanwhile.
+    #[tokio::test]
+    async fn a_request_is_held_until_the_test_releases_it() {
+        let fake = FakeGcs::start("b").await.expect("fake GCS starts");
+        let store = Arc::new(GcsStore::new(fake.config()).expect("store builds"));
+        let held = fake.hold_until_released("PUT", "held");
+        assert!(!held.has_arrived());
+        let put = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .put(
+                        "a/held",
+                        Bytes::from_static(b"x"),
+                        PutOptions::create_if_absent(),
+                    )
+                    .await
+            }
+        });
+        held.arrived().await;
+        assert!(held.has_arrived());
+        assert_eq!(fake.data_of("a/held"), None, "held, so not stored");
+        store
+            .put(
+                "a/held",
+                Bytes::from_static(b"y"),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("the hold is used up by the first");
+        held.release();
+        let err = put.await.expect("join").expect_err("the name is taken");
+        assert!(matches!(err, StoreError::AlreadyExists), "{err:?}");
+        assert_eq!(methods_for(&fake, "a/held"), ["PUT", "PUT"]);
+    }
+
+    #[tokio::test]
+    async fn a_scripted_create_refusal_stores_nothing() {
+        let fake = FakeGcs::start("b").await.expect("fake GCS starts");
+        let store = GcsStore::new(fake.config()).expect("store builds");
+        fake.conflict_next_creates("k1", 1);
+        fake.refuse_next_creates("k2", 1);
+        for key in ["k1", "k2"] {
+            let err = store
+                .put(
+                    key,
+                    Bytes::from_static(b"x"),
+                    PutOptions::create_if_absent(),
+                )
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, StoreError::AlreadyExists), "{err:?}");
+            assert_eq!(fake.data_of(key), None);
+            store
+                .put(
+                    key,
+                    Bytes::from_static(b"x"),
+                    PutOptions::create_if_absent(),
+                )
+                .await
+                .expect("one refusal each");
+        }
     }
 }

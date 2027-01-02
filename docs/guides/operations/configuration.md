@@ -2580,12 +2580,14 @@ There are four steps:
 3. Activate `rlog` at version 6
    ([rolling a format bump](maintenance.md#rolling-a-format-bump)). The ingest
    log flush then copies the field into a typed column of each log object it
-   writes, which makes the query cheaper. Until then nothing is extracted, and
-   a query reads the field from the body text. Read what the activation means for
-   a rollback first: an earlier release cannot read an RLOG 6 object.
+   writes, which lowers the CPU time of the query. Until then nothing is
+   extracted, and a query reads the field from the body text. Read what the
+   activation means for a rollback first: an earlier release cannot read an
+   RLOG 6 object.
 4. Measure: run a query that names the column and read its three
    `bodyPathFallback` figures (see "See that cost" below). They show how much the
-   query still read from body text.
+   query still read from body text. [What a declared path
+   saves](#what-a-declared-path-saves) says what to expect.
 
 ```sh
 ravel-cli body-path declare --tenant <tenant> --key user --key id \
@@ -2715,6 +2717,28 @@ other step:
   `invalid_argument` ("malformed flight ticket") when an earlier replica redeems
   the ticket of an upgraded one, whether or not it reads `logs`. Run it again when
   every replica is upgraded.
+
+#### What a declared path saves
+
+Expect a saving of CPU, not of object storage reads, on recent logs. On S3, with
+the default [fetch policy and store cost
+profile](#logs-fetch-policy-and-store-cost-profile), Ravel reads a log object of
+18.9 MB or less whole. A query on the column then moves the whole object,
+including the added columns.
+
+One measurement on S3 compared the column with a regular expression over the
+body. It used 10 million records with 308-byte JSON bodies, three declared paths,
+objects of about 1.5 MB, and no caches:
+
+| Figure | Typed column against the regular expression |
+|---|---|
+| Server CPU time | 1.9 to 4.5 times less |
+| Bytes read from S3, and log bytes stored | 8.7 % more |
+| GET requests per object | the same |
+| Wall time of one query on an idle 16-core server | about the same |
+
+For log objects without the column, a query used 0.9 to 1.7 times the CPU of the
+regular expression, by statement. Larger compacted objects were not measured.
 
 #### Choosing body paths to declare
 

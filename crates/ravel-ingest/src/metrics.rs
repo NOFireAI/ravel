@@ -59,7 +59,10 @@ use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::TenantPutAttribution;
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
+use crate::flush_log::SlowLineLimiter;
+use crate::flush_requests::{FlushPut, FlushStoreRequestCounters, FlushStoreRequestsSnapshot};
 use crate::generation::HandBackReason;
+use crate::unwritten_age::UnwrittenArrivals;
 
 /// Shard indices [`IngestMetrics::new`] preallocates per-shard skew
 /// accumulators for.
@@ -74,7 +77,7 @@ use crate::generation::HandBackReason;
 /// the way sizing to `config.shard_count` was.
 ///
 /// The cost is one allocation of `MAX_SHARD_COUNT * size_of::<ShardSkewAtomics>()`
-/// (10 000 * 40 bytes = 400 KiB) per router, once at construction, against a
+/// (10 000 * 56 bytes = 547 KiB) per router, once at construction, against a
 /// metric whose entire purpose is to be trusted (issue #865). A growable
 /// lock-free structure would save most of that, at the cost of an indexing
 /// scheme on the per-message hot path; a flat slice keeps that path a single
@@ -101,6 +104,21 @@ pub enum FlushTrigger {
     /// decision 2). Raised by all three shard actors.
     Arrival,
     Manual,
+}
+
+impl FlushTrigger {
+    /// The trigger's name in a log line, as the `ravel_ingest_data_puts_*`
+    /// series spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FlushTrigger::Size => "size",
+            FlushTrigger::Age => "age",
+            FlushTrigger::AgeAdaptive => "age_adaptive",
+            FlushTrigger::AgeFloor => "age_floor",
+            FlushTrigger::Arrival => "arrival",
+            FlushTrigger::Manual => "manual",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -495,9 +513,18 @@ pub struct IngestMetrics {
     /// written (ADR-5479 decision 5). Counts points, where the `abandoned_*`
     /// counters count flushes of either mode.
     acked_rows: AckedRowCounters,
+    /// The arrivals behind the oldest unwritten age, which needs a clock to
+    /// read and so is the router's to answer (ADR-5567 task 7a).
+    unwritten_arrivals: UnwrittenArrivals,
     /// Data objects put and their body bytes, by flush trigger (ADR-5559
     /// decision 3). Data-PUT time, unlike `flushes_by_*`.
     data_puts: DataPutCounters,
+    /// HTTP requests of the flushes' data and commit calls (ADR-5567 task 1b),
+    /// added when a call ends.
+    flush_store_requests: FlushStoreRequestCounters,
+    /// Not a metric: the limit on the `flush upload slow` lines, kept here
+    /// because every shard actor of the router shares this value.
+    slow_lines: SlowLineLimiter,
 }
 
 /// Accumulator behind [`IngestMetrics::shard_skew`], one per shard. Each field
@@ -998,6 +1025,10 @@ pub struct IngestMetricsSnapshot {
     /// that put them (ADR-5559 decision 3). A flush abandoned before its data
     /// PUT, or whose data PUT failed, is not in it.
     pub data_puts: DataPutsSnapshot,
+    /// HTTP requests sent by the flushes' data and commit calls, store client
+    /// retries included (ADR-5567 task 1b). A call is added when it returns or
+    /// is cut off at the flush deadline.
+    pub flush_store_requests: FlushStoreRequestsSnapshot,
 }
 
 impl IngestMetrics {
@@ -1205,9 +1236,25 @@ impl IngestMetrics {
         &self.acked_rows
     }
 
+    /// What each shard actor publishes as its oldest unwritten arrival.
+    pub(crate) fn unwritten_arrivals(&self) -> &UnwrittenArrivals {
+        &self.unwritten_arrivals
+    }
+
     /// One data object of `object_bytes` put by a flush `trigger` opened.
     pub(crate) fn record_data_put(&self, trigger: FlushTrigger, object_bytes: u64) {
         self.data_puts.record(trigger, object_bytes);
+    }
+
+    /// One attempt of a flush's `put` call ended after `requests` HTTP
+    /// requests.
+    pub(crate) fn record_flush_store_requests(&self, put: FlushPut, requests: u64) {
+        self.flush_store_requests.record(put, requests);
+    }
+
+    /// The limit on this router's `flush upload slow` lines.
+    pub(crate) fn slow_lines(&self) -> &SlowLineLimiter {
+        &self.slow_lines
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -1531,6 +1578,7 @@ impl IngestMetrics {
             pending_ack_shed: 0,
             acked_rows: self.acked_rows.snapshot(),
             data_puts: self.data_puts.snapshot(),
+            flush_store_requests: self.flush_store_requests.snapshot(),
         }
     }
 }
@@ -1934,6 +1982,11 @@ mod tests {
     /// lose exactly the largest reshard.
     #[test]
     fn shard_skew_covers_the_largest_generation_the_catalog_accepts() {
+        assert_eq!(
+            std::mem::size_of::<ShardSkewAtomics>(),
+            56,
+            "SHARD_SKEW_CAPACITY's comment states the cost of a cell"
+        );
         let metrics = IngestMetrics::new(1);
         let highest = ravel_catalog::MAX_SHARD_COUNT - 1;
         metrics.record_shard_enqueued(highest);
