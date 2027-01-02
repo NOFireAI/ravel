@@ -366,6 +366,7 @@ fn lines_request<'a>(matchers: &'a [LabelMatcher], window: TimeRange) -> LogSeri
         erasure: &[],
         max_samples: 1_000,
         max_series: 1_000,
+        fan_out: 1,
         max_bytes_scanned: ByteLimit::Unlimited,
         max_s3_requests: RequestLimit::Unlimited,
         deadline: None,

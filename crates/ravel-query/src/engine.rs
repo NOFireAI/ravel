@@ -1829,6 +1829,7 @@ impl QueryEngine {
                 erasure: &erasure,
                 max_samples: self.config.max_samples,
                 max_series: self.config.max_series,
+                fan_out: self.config.promql_fetch_fanout(),
                 max_bytes_scanned: self.config.max_bytes_scanned,
                 max_s3_requests: self.config.max_s3_requests,
                 deadline: None,
@@ -2191,6 +2192,7 @@ impl QueryEngine {
                 erasure: &erasure,
                 max_samples: samples_remaining,
                 max_series: series_remaining,
+                fan_out: self.config.promql_fetch_fanout(),
                 max_bytes_scanned: bytes_remaining,
                 max_s3_requests: requests_remaining,
                 // The query's own deadline, not a fresh `Instant::now()` plus
