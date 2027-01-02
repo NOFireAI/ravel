@@ -83,6 +83,7 @@ use crate::config::{
     size_trigger_fires, store_clock_lag,
 };
 use crate::deferral::{DEFERRAL_CAP_ABANDONED, DeferralCapFlag, deferral_cap_reached};
+use crate::flush_log::{CommittedFlush, EndedCall, FlushLog, outcome_of};
 use crate::flush_requests::FlushPut;
 use crate::flush_share::TenantFlushShares;
 use crate::format_floor::{
@@ -1330,6 +1331,8 @@ struct LogPinnedFlush {
     /// The buffer's `est_bytes`, which sizes the encode against the write
     /// gate's inline floor.
     input_bytes: u64,
+    /// The buffer's `deferred_since_ns`, for the `flush committed` line.
+    deferred_since_ns: Option<i64>,
     waiters: Vec<LogAck>,
     /// The global ingest-byte-budget charges this flush's buffer held (ADR-0069).
     /// Carried into the flush task purely so they are dropped -- and the bytes
@@ -1425,6 +1428,7 @@ impl LogFlushCtx {
             payload,
             buffered_rows,
             input_bytes,
+            deferred_since_ns,
             waiters,
             charges,
         } = pinned;
@@ -1460,7 +1464,8 @@ impl LogFlushCtx {
         // CLI-only list, never failing the flush closed (ADR-0079 Safety).
         //
         // The clock readings from here on bracket the flush phases (issue
-        // #3533) and feed nothing but those histograms.
+        // #3533) and the store calls, and feed nothing but those histograms
+        // and the flush's log lines.
         let resolve_start_ns = self.clock.now_ns();
         let indexed_fields = match self
             .indexed_fields
@@ -1790,9 +1795,16 @@ impl LogFlushCtx {
             return;
         }
 
+        let mut log = FlushLog::new(
+            Signal::Logs,
+            self.shard,
+            tenant_hash,
+            seq,
+            self.metrics.slow_lines(),
+        );
         let data_put_start_ns = self.clock.now_ns();
         let data_put =
-            self.put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant);
+            self.put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant, &mut log);
         #[cfg(feature = "stage-timing")]
         let data_put = PollCpu::new(Arc::clone(&self.stage_timings), LogCpuStage::Put, data_put);
         let data_put = data_put.await;
@@ -1889,7 +1901,7 @@ impl LogFlushCtx {
         };
 
         let publish_start_ns = self.clock.now_ns();
-        let published = self.publish_with_retry(&record, deadline_ns, &grant);
+        let published = self.publish_with_retry(&record, deadline_ns, &grant, &mut log);
         #[cfg(feature = "stage-timing")]
         let published = PollCpu::new(
             Arc::clone(&self.stage_timings),
@@ -1909,6 +1921,13 @@ impl LogFlushCtx {
                 self.metrics.record_flush_puts(tenant_hash);
                 self.metrics.acked_rows().record_written(buffered_rows);
                 self.ack_waiters(waiters, Ok(token));
+                log.committed(CommittedFlush {
+                    rows: record.sample_count,
+                    input_bytes,
+                    trigger,
+                    flush_open_ns,
+                    deferred_since_ns,
+                });
             }
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
@@ -2090,6 +2109,7 @@ impl LogFlushCtx {
         bytes: Bytes,
         deadline_ns: i64,
         grant: &PublishGrant,
+        log: &mut FlushLog<'_>,
     ) -> Result<(), PutAbort> {
         // The flush answers it as a data PUT that exhausted its retries,
         // with no store call issued.
@@ -2108,9 +2128,18 @@ impl LogFlushCtx {
                 key,
                 bytes.clone(),
             ));
+            let started_ns = self.clock.now_ns();
             let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            let ended_ns = self.clock.now_ns();
             self.metrics
                 .record_flush_store_requests(FlushPut::Data, tally.requests());
+            log.call_ended(EndedCall {
+                put: FlushPut::Data,
+                started_ns,
+                ended_ns,
+                requests: tally.requests(),
+                outcome: outcome_of(&outcome),
+            });
             match outcome {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
@@ -2143,6 +2172,7 @@ impl LogFlushCtx {
         record: &CommitRecord,
         deadline_ns: i64,
         grant: &PublishGrant,
+        log: &mut FlushLog<'_>,
     ) -> Result<CommitToken, PutAbort> {
         let single_attempt = RetryPolicy {
             max_attempts: 0,
@@ -2161,9 +2191,18 @@ impl LogFlushCtx {
                 record,
                 &single_attempt,
             ));
+            let started_ns = self.clock.now_ns();
             let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            let ended_ns = self.clock.now_ns();
             self.metrics
                 .record_flush_store_requests(FlushPut::Commit, tally.requests());
+            log.call_ended(EndedCall {
+                put: FlushPut::Commit,
+                started_ns,
+                ended_ns,
+                requests: tally.requests(),
+                outcome: outcome_of(&outcome),
+            });
             match outcome {
                 Some(Ok(token)) => {
                     // After the race, so the instrumented build's evidence
@@ -3954,6 +3993,7 @@ impl LogShardActor {
             waiters,
             waiter_registered_ns,
             charges,
+            deferred_since_ns,
             ..
         } = buf;
         let payload = match content {
@@ -4026,6 +4066,7 @@ impl LogShardActor {
             payload,
             buffered_rows: acked.buffered_rows(),
             input_bytes: est_bytes as u64,
+            deferred_since_ns,
             waiters,
             charges,
         };
