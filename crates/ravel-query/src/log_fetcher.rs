@@ -5053,7 +5053,8 @@ impl LogSegmentFetcher {
     ///
     /// Every GET and wire byte is charged to `accounting` as a plan-phase read:
     /// the object's whole length at or below the bound, BLOCKS included, and
-    /// the probe and the STREAM_DIR range above it.
+    /// above it the probe and, when the probe does not hold it, the STREAM_DIR
+    /// range.
     pub(crate) async fn fetch_stream_dir(
         &self,
         seg_ref: &SegmentRef,

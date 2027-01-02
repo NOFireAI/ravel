@@ -33,7 +33,7 @@
 //! the footer and the STREAM_DIR section only. Above
 //! [`LogSegmentFetcher::plan_whole_object_bound`] it fetches the object's tail
 //! and that section. At or below the bound it reads the object whole, BLOCKS
-//! included, in the one read of the object: the scan decodes those bytes. This
+//! included, and the scan decodes those bytes without reading it again. This
 //! module decodes each entry's stream-attrs blob once (cached by
 //! [`LogStreamId`] across segments, so a stream another segment already
 //! decoded from the same blob costs no further decode) and evaluates the
@@ -41,11 +41,11 @@
 //! `Predicate::StreamIn` naming every matching stream. A segment with at
 //! least one matching stream is then scanned with the projected column set the
 //! selector needs; a segment with none is pruned before any Scan-phase GET, and
-//! what its plan read is dropped. A segment is read a second time when it had
-//! to wait for earlier ones to merge before its streams could be matched, and,
-//! at a fan-out above 1, when the memory budget refused it or when it was
-//! stopped because the matches of all segments together passed `max_samples`
-//! ([`fetch_log_series`]).
+//! what its plan read is dropped. At a fan-out above 1 a segment is read a
+//! second time when the memory budget refused it, when it was stopped because
+//! the matches of all segments together passed `max_samples`, or, at or below
+//! the bound, when it had to wait for earlier ones to merge before its streams
+//! could be matched ([`fetch_log_series`]).
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -1270,12 +1270,13 @@ async fn drain<F: Future<Output = SegmentOutcome>>(
 ///
 /// # Phases
 ///
-/// For a segment at or below the bound, `plan` counts the one GET and the whole
+/// For a segment at or below the bound, `plan` counts the whole read and the
 /// object's wire bytes (or the cache hit that served it), and `scan` counts no
 /// request, no wire byte and no cache lookup, only the object's length as
-/// reused bytes. Above it `plan` counts the probe and the STREAM_DIR range, and
-/// `scan` the ranges it reads. A segment that dropped its object to wait is the
-/// exception: its scan reads the object again, under `scan`.
+/// reused bytes. Above it `plan` counts the probe and, when the probe does not
+/// hold it, the STREAM_DIR range, and `scan` counts what it reads. A segment
+/// that dropped its object to wait is the exception: its scan reads the object
+/// again, under `scan`.
 ///
 /// # Second reads
 ///
