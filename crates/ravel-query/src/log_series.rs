@@ -32,8 +32,8 @@
 //! exactly, not approximated: [`LogSegmentFetcher::fetch_stream_dir`] reads
 //! the footer plus the STREAM_DIR section only, moving no BLOCKS byte. This
 //! module decodes each entry's stream-attrs blob once (cached by
-//! [`LogStreamId`] across segments, so a stream repeated in a later segment
-//! costs no further decode) and evaluates the selector's stream-level
+//! [`LogStreamId`] across segments, so a stream another segment already
+//! decoded from the same blob costs no further decode) and evaluates the selector's stream-level
 //! matchers against the resulting label set, building an exact
 //! `Predicate::StreamIn` naming every matching stream. A segment with at
 //! least one matching stream is then read exactly once, under Scan, with the
@@ -42,8 +42,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use futures::stream::{FuturesOrdered, StreamExt};
 use ravel_catalog::SegmentRef;
 use ravel_logseg::columns::ColumnSelection;
 use ravel_logseg::error::LogSegError;
@@ -53,6 +56,7 @@ use ravel_logseg::record::{
 use ravel_promql::{LabelMatcher, MatchOp, SeriesData};
 use ravel_types::logstream::{AttrValue, LogStreamId};
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, TenantHash, TimeRange};
+use tokio::sync::watch;
 
 use crate::erasure::{ErasurePredicate, retain_unerased_log_records};
 use crate::phase_accounting::PhaseAccounting;
@@ -295,21 +299,25 @@ pub struct LogSeriesRequest<'a> {
     /// Closed `[start_ns, end_ns]` event-time window.
     pub window: TimeRange,
     pub erasure: &'a [ErasurePredicate],
+    /// Applied to the merged result, and to each segment's own matches while
+    /// it is decoded, so one segment stops at its first match past the limit.
     pub max_samples: usize,
+    /// Applied like `max_samples`, to distinct label sets.
     pub max_series: usize,
-    /// Checked once per fetched segment, after
-    /// [`LogSegmentFetcher::scan_accounted_with_tenant_uncounted`] has already fetched
-    /// and charged it (see the check at the end of the `for seg_ref in
-    /// segments` loop in [`fetch_log_series`]). This bound is therefore a
-    /// per-segment limit in practice, not an exact byte ceiling: a query can
-    /// overshoot it by up to one whole segment's bytes before the next
-    /// iteration's check catches it. An exact bound would need a budget-aware
-    /// change to the read path itself (checking before or during a segment's
-    /// fetch, not only after), which nothing here implements.
+    /// How many segments are read at once; 0 reads as 1.
+    pub fan_out: usize,
+    /// Checked after each segment that issued a read is merged, in segment
+    /// order, against what `accounting` holds at that moment. That figure
+    /// includes the segments still in flight, so a query can overshoot the
+    /// limit by up to `fan_out` segments' bytes, and a query over the limit
+    /// can be refused at an earlier segment than a `fan_out` of 1 refuses it
+    /// at. A query whose total is within the limit is not refused, and one
+    /// whose total is over it is.
     pub max_bytes_scanned: ByteLimit,
-    /// Checked once per fetched segment, alongside `max_bytes_scanned`
-    /// (same per-segment-granularity caveat).
+    /// Checked at the same point as `max_bytes_scanned`, with the same
+    /// overshoot of up to `fan_out` segments' requests.
     pub max_s3_requests: RequestLimit,
+    /// Checked before a segment starts and after each block it decodes.
     pub deadline: Option<Instant>,
 }
 
@@ -627,56 +635,326 @@ fn deadline_exceeded(deadline: Option<Instant>) -> Option<LogSeriesError> {
     }
 }
 
-/// Answers one log selector by planning and scanning `segments` in order
-/// (ADR-1103 decision 4). See the module doc for the Plan-phase stream
-/// discovery mechanism.
-pub async fn fetch_log_series(
-    fetcher: &LogSegmentFetcher,
-    tenant_hash: TenantHash,
-    segments: &[SegmentRef],
-    req: &LogSeriesRequest<'_>,
-    accounting: &PhaseAccounting,
-) -> Result<LogSeriesOutput, LogSeriesError> {
-    let stream_ms = stream_matchers(req.matchers);
-    let body_ms = body_matchers(req.matchers);
-    // A provable superset literal per extractable `__body__` matcher (ADR-1103
-    // decision 3's follow-up): pushed as a bloom-pruning `HasWord` content arm
-    // below, never in place of `body_matches`'s per-record check.
-    let body_words: Vec<String> = body_ms
-        .iter()
-        .filter_map(|m| body_prune_literal(m))
-        .collect();
-    let needs_body = req.metric.needs_body() || !body_ms.is_empty();
-    let severity_eq = severity_content_predicate(req.matchers);
-    let severity_post = severity_postfilters(req.matchers, severity_eq.map(|(i, _)| i));
+/// One stream's label set and the blob it was decoded from.
+struct CachedStream {
+    blob: Vec<u8>,
+    labels: LabelSet,
+    /// The first segment, in segment order, known to hold `blob`.
+    segment: usize,
+}
 
-    // Column selection: ts and stream_ref are implicit; severity_text always
-    // (it is either a content predicate or a label/postfilter source); body
-    // iff the metric or a __body__ matcher needs it; the record-attribute
-    // columns any pending erasure predicate names (crates/ravel-sql/src/
-    // logs_scan.rs:395-480's pattern -- resource/scope attrs cost nothing
-    // extra, they live in STREAM_DIR, so only record-level erasure keys widen
-    // the selection).
-    let mut columns = ColumnSelection::fixed_only().with_severity_text();
-    if needs_body {
-        columns = columns.with_body();
+/// Stream label sets by stream id, shared by every segment of one call, so a
+/// stream that repeats across segments is decoded once.
+#[derive(Default)]
+struct StreamLabelCache(HashMap<LogStreamId, CachedStream>);
+
+impl StreamLabelCache {
+    /// The label set of `blob`, which segment `segment` holds for `stream_id`.
+    /// A cached label set serves only an equal blob: segments plan in any
+    /// order, so one served by id alone would let timing decide whether an
+    /// undecodable blob is an error.
+    fn labels(
+        &mut self,
+        metric: LogMetric,
+        segment: usize,
+        stream_id: LogStreamId,
+        blob: Vec<u8>,
+    ) -> Result<LabelSet, LogSegError> {
+        if let Some(cached) = self.0.get_mut(&stream_id)
+            && cached.blob == blob
+        {
+            cached.segment = cached.segment.min(segment);
+            return Ok(cached.labels.clone());
+        }
+        let labels = stream_label_set(metric, &decode_stream_attrs(&blob)?);
+        if self
+            .0
+            .get(&stream_id)
+            .is_none_or(|cached| segment < cached.segment)
+        {
+            self.0.insert(
+                stream_id,
+                CachedStream {
+                    blob,
+                    labels: labels.clone(),
+                    segment,
+                },
+            );
+        }
+        Ok(labels)
     }
-    for p in req.erasure {
-        for (key, _) in p.matchers() {
-            columns = columns.with_attr(key.clone());
+
+    /// The label set a segment before `segment` holds for `stream_id`.
+    fn labels_before(&self, segment: usize, stream_id: &LogStreamId) -> Option<&LabelSet> {
+        self.0
+            .get(stream_id)
+            .filter(|cached| cached.segment < segment)
+            .map(|cached| &cached.labels)
+    }
+}
+
+/// One series of one segment's matches.
+struct SegmentSeries {
+    key: Vec<u8>,
+    labels: LabelSet,
+    samples: Vec<Sample>,
+    /// How many of the segment's records matched before the one that opened
+    /// this series.
+    matches_before: usize,
+}
+
+/// One segment's matching samples by series, in first-match order.
+#[derive(Default)]
+struct SegmentMatches {
+    series: Vec<SegmentSeries>,
+    index: HashMap<Vec<u8>, usize>,
+    records: usize,
+}
+
+impl SegmentMatches {
+    /// Adds one matching record. Fails at the first record that takes this
+    /// segment alone past a limit; what was added before it, and the series it
+    /// opened, stay for [`MergedMatches::merge`] to judge.
+    fn push(
+        &mut self,
+        labels: LabelSet,
+        sample: Sample,
+        req: &LogSeriesRequest<'_>,
+    ) -> Result<(), LogSeriesError> {
+        let key = labels.iter().fold(Vec::new(), |mut acc, l| {
+            acc.extend_from_slice(l.name.as_bytes());
+            acc.push(0);
+            acc.extend_from_slice(l.value.as_bytes());
+            acc.push(0);
+            acc
+        });
+        let at = match self.index.get(&key) {
+            Some(&at) => at,
+            None => {
+                let at = self.series.len();
+                self.index.insert(key.clone(), at);
+                self.series.push(SegmentSeries {
+                    key,
+                    labels,
+                    samples: Vec::new(),
+                    matches_before: self.records,
+                });
+                if self.series.len() > req.max_series {
+                    return Err(LogSeriesError::SeriesExceeded {
+                        count: self.series.len(),
+                        max: req.max_series,
+                    });
+                }
+                at
+            }
+        };
+        self.series[at].samples.push(sample);
+        self.records += 1;
+        if self.records > req.max_samples {
+            return Err(LogSeriesError::SamplesExceeded {
+                count: self.records,
+                max: req.max_samples,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The matches of every segment merged so far.
+#[derive(Default)]
+struct MergedMatches {
+    series: HashMap<Vec<u8>, (LabelSet, Vec<Sample>)>,
+    records: usize,
+}
+
+impl MergedMatches {
+    /// Folds in the next segment in order. When both limits trip inside it,
+    /// the error is the one its earlier record trips, as if the segments' records
+    /// had been counted one by one.
+    fn merge(
+        &mut self,
+        segment: SegmentMatches,
+        req: &LogSeriesRequest<'_>,
+    ) -> Result<(), LogSeriesError> {
+        let samples_left = req.max_samples.saturating_sub(self.records);
+        for s in segment.series {
+            if s.matches_before > samples_left {
+                break;
+            }
+            let count = self.series.len();
+            match self.series.entry(s.key) {
+                Entry::Occupied(mut slot) => slot.get_mut().1.extend(s.samples),
+                Entry::Vacant(_) if count >= req.max_series => {
+                    return Err(LogSeriesError::SeriesExceeded {
+                        count: count + 1,
+                        max: req.max_series,
+                    });
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert((s.labels, s.samples));
+                }
+            }
+        }
+        if segment.records > samples_left {
+            return Err(LogSeriesError::SamplesExceeded {
+                count: req.max_samples.saturating_add(1),
+                max: req.max_samples,
+            });
+        }
+        self.records += segment.records;
+        Ok(())
+    }
+}
+
+/// What one segment's future hands to the merge. A failed segment keeps the
+/// matches it had before `failure`: a limit that an earlier record trips wins
+/// over it.
+#[derive(Default)]
+struct SegmentOutcome {
+    matches: SegmentMatches,
+    /// The segment got past the window check, so it may have issued a read.
+    read: bool,
+    /// The segment reached a Scan-phase fetch.
+    scanned: bool,
+    blocks_scanned: u64,
+    blocks_total: u64,
+    failure: Option<LogSeriesError>,
+}
+
+/// One log selector, resolved to what every segment's future reads.
+struct SegmentReader<'a> {
+    fetcher: &'a LogSegmentFetcher,
+    tenant_hash: TenantHash,
+    req: &'a LogSeriesRequest<'a>,
+    accounting: &'a PhaseAccounting,
+    stream_ms: Vec<&'a LabelMatcher>,
+    body_ms: Vec<&'a LabelMatcher>,
+    /// A provable superset literal per extractable `__body__` matcher
+    /// (ADR-1103 decision 3's follow-up): pushed as a bloom-pruning `HasWord`
+    /// content arm, never in place of `body_matches`'s per-record check.
+    body_words: Vec<String>,
+    severity_eq: Option<&'a LabelMatcher>,
+    severity_post: Vec<&'a LabelMatcher>,
+    columns: ColumnSelection,
+    stream_labels: Mutex<StreamLabelCache>,
+    /// How many segments are merged.
+    merged: watch::Sender<usize>,
+}
+
+impl<'a> SegmentReader<'a> {
+    fn new(
+        fetcher: &'a LogSegmentFetcher,
+        tenant_hash: TenantHash,
+        req: &'a LogSeriesRequest<'a>,
+        accounting: &'a PhaseAccounting,
+    ) -> Self {
+        let body_ms = body_matchers(req.matchers);
+        let body_words = body_ms
+            .iter()
+            .filter_map(|m| body_prune_literal(m))
+            .collect();
+        let severity_eq = severity_content_predicate(req.matchers);
+
+        // Column selection: ts and stream_ref are implicit; severity_text always
+        // (it is either a content predicate or a label/postfilter source); body
+        // iff the metric or a __body__ matcher needs it; the record-attribute
+        // columns any pending erasure predicate names (crates/ravel-sql/src/
+        // logs_scan.rs:395-480's pattern -- resource/scope attrs cost nothing
+        // extra, they live in STREAM_DIR, so only record-level erasure keys widen
+        // the selection).
+        let mut columns = ColumnSelection::fixed_only().with_severity_text();
+        if req.metric.needs_body() || !body_ms.is_empty() {
+            columns = columns.with_body();
+        }
+        for p in req.erasure {
+            for (key, _) in p.matchers() {
+                columns = columns.with_attr(key.clone());
+            }
+        }
+
+        SegmentReader {
+            fetcher,
+            tenant_hash,
+            req,
+            accounting,
+            stream_ms: stream_matchers(req.matchers),
+            body_ms,
+            body_words,
+            severity_eq: severity_eq.map(|(_, m)| m),
+            severity_post: severity_postfilters(req.matchers, severity_eq.map(|(i, _)| i)),
+            columns,
+            stream_labels: Mutex::new(StreamLabelCache::default()),
+            merged: watch::Sender::new(0),
         }
     }
 
-    let mut stream_label_cache: HashMap<LogStreamId, LabelSet> = HashMap::new();
-    let mut series: HashMap<Vec<u8>, (LabelSet, Vec<Sample>)> = HashMap::new();
-    let mut records_scanned: u64 = 0u64;
-    let mut segments_fetched = 0usize;
-    let mut segments_pruned = 0usize;
-    let mut fetched_segments: Vec<usize> = Vec::new();
-    let mut blocks_scanned: u64 = 0u64;
-    let mut blocks_total: u64 = 0u64;
+    async fn read(&self, seg_idx: usize, seg_ref: &SegmentRef) -> SegmentOutcome {
+        let mut out = SegmentOutcome::default();
+        out.failure = self.read_into(seg_idx, seg_ref, &mut out).await.err();
+        out
+    }
 
-    for (seg_idx, seg_ref) in segments.iter().enumerate() {
+    fn stream_labels(&self) -> MutexGuard<'_, StreamLabelCache> {
+        self.stream_labels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The streams in `entries` the stream-level matchers select, in the order
+    /// of `entries`, and their label sets.
+    ///
+    /// A blob that does not decode is an error only when no earlier segment
+    /// holds a good one for the same stream, so the segment then waits until
+    /// every earlier segment is merged. It holds no GET permit while it waits.
+    async fn matching_streams(
+        &self,
+        seg_idx: usize,
+        entries: Vec<(LogStreamId, Vec<u8>)>,
+    ) -> Result<(Vec<LogStreamId>, HashMap<LogStreamId, LabelSet>), LogSegError> {
+        let mut found = Vec::with_capacity(entries.len());
+        {
+            let mut cache = self.stream_labels();
+            for (stream_id, blob) in entries {
+                let labels = cache.labels(self.req.metric, seg_idx, stream_id, blob);
+                found.push((stream_id, labels));
+            }
+        }
+        if found.iter().any(|(_, labels)| labels.is_err()) {
+            // Fails only once the sender is gone, and `self` holds it.
+            let _ = self
+                .merged
+                .subscribe()
+                .wait_for(|merged| *merged >= seg_idx)
+                .await;
+            let cache = self.stream_labels();
+            for (stream_id, labels) in &mut found {
+                if labels.is_err()
+                    && let Some(earlier) = cache.labels_before(seg_idx, stream_id)
+                {
+                    *labels = Ok(earlier.clone());
+                }
+            }
+        }
+
+        let mut matching = Vec::new();
+        let mut matching_labels = HashMap::new();
+        for (stream_id, labels) in found {
+            let labels = labels?;
+            if self.stream_ms.iter().all(|m| m.is_match(&labels)) {
+                matching.push(stream_id);
+                matching_labels.insert(stream_id, labels);
+            }
+        }
+        Ok((matching, matching_labels))
+    }
+
+    async fn read_into(
+        &self,
+        seg_idx: usize,
+        seg_ref: &SegmentRef,
+        out: &mut SegmentOutcome,
+    ) -> Result<(), LogSeriesError> {
+        let req = self.req;
         if let Some(err) = deadline_exceeded(req.deadline) {
             return Err(err);
         }
@@ -686,43 +964,25 @@ pub async fn fetch_log_series(
             end_ns: seg_ref.max_event_ts_ns,
         };
         if !req.window.overlaps(&seg_window) {
-            segments_pruned += 1;
-            continue;
+            return Ok(());
         }
+        out.read = true;
 
         // (a) Plan phase: STREAM_DIR-only discovery (ADR-1103 decision 2) --
         // reads the footer plus the STREAM_DIR section, no BLOCKS byte.
-        // Stream label sets are cached by LogStreamId across segments so a
-        // stream repeated in a later segment costs no further decode.
-        let Some(entries) = fetcher
-            .fetch_stream_dir(seg_ref, tenant_hash, accounting.plan())
+        let Some(entries) = self
+            .fetcher
+            .fetch_stream_dir(seg_ref, self.tenant_hash, self.accounting.plan())
             .await?
         else {
-            segments_pruned += 1;
-            continue;
+            return Ok(());
         };
-
-        let mut matching_streams: Vec<LogStreamId> = Vec::new();
-        for (stream_id, blob) in &entries {
-            let labels = match stream_label_cache.get(stream_id) {
-                Some(labels) => labels.clone(),
-                None => {
-                    let attrs = decode_stream_attrs(blob)?;
-                    let labels = stream_label_set(req.metric, &attrs);
-                    stream_label_cache.insert(*stream_id, labels.clone());
-                    labels
-                }
-            };
-            if stream_ms.iter().all(|m| m.is_match(&labels)) {
-                matching_streams.push(*stream_id);
-            }
-        }
+        let (matching_streams, matching_labels) = self.matching_streams(seg_idx, entries).await?;
 
         // (b) If no stream matches, this segment is pruned: skip the scan
         // entirely.
         if matching_streams.is_empty() {
-            segments_pruned += 1;
-            continue;
+            return Ok(());
         }
 
         // (c) Scan phase: exact content predicates only (StreamIn, and
@@ -731,7 +991,7 @@ pub async fn fetch_log_series(
         let mut query = LogQuery::new(req.window.start_ns, req.window.end_ns)
             .with_content(Predicate::StreamIn(matching_streams))
             .with_erasure(req.erasure.to_vec());
-        if let Some((_, m)) = severity_eq {
+        if let Some(m) = self.severity_eq {
             query = query.with_content(Predicate::Equals {
                 field: FieldSel::SeverityText,
                 value: AttrValue::Str(m.value.clone()),
@@ -742,7 +1002,7 @@ pub async fn fetch_log_series(
         // the conjunction of per-matcher supersets is itself a superset of
         // the conjunction. Bloom-prune only; `body_matches` below still
         // decides.
-        for word in &body_words {
+        for word in &self.body_words {
             query = query.with_content(Predicate::HasWord {
                 field: FieldSel::Body,
                 word: word.clone(),
@@ -751,21 +1011,20 @@ pub async fn fetch_log_series(
 
         // Uncounted: `fetch_stream_dir` above recorded this object's open
         // under `plan`, where its footer was first decoded.
-        let Some(mut scan) = fetcher
+        let Some(mut scan) = self
+            .fetcher
             .scan_accounted_with_tenant_uncounted(
                 seg_ref,
-                tenant_hash,
+                self.tenant_hash,
                 &query,
-                &columns,
-                accounting.scan(),
+                &self.columns,
+                self.accounting.scan(),
             )
             .await?
         else {
-            segments_pruned += 1;
-            continue;
+            return Ok(());
         };
-        segments_fetched += 1;
-        fetched_segments.push(seg_idx);
+        out.scanned = true;
 
         while let Some(mut records) = scan.next_block_on_gate().await? {
             if let Some(err) = deadline_exceeded(req.deadline) {
@@ -777,86 +1036,136 @@ pub async fn fetch_log_series(
             // record is counted into a series.
             retain_unerased_log_records(&mut records, req.erasure)?;
             for record in &records {
-                if !severity_post
+                if !self
+                    .severity_post
                     .iter()
                     .all(|m| matches_str(m, &record.severity_text))
                 {
                     continue;
                 }
-                if !body_matches(&body_ms, &record.body) {
+                if !body_matches(&self.body_ms, &record.body) {
                     continue;
                 }
 
                 // Every record surviving `Predicate::StreamIn` names a
-                // stream from `matching_streams`, which the Plan-phase
-                // STREAM_DIR discovery above always caches first: a record
-                // whose stream is absent from the same segment's STREAM_DIR
-                // is corrupt input, not a case to paper over with fabricated
-                // labels.
-                let stream_labels = stream_label_cache.get(&record.stream_id).cloned().ok_or(
+                // stream from `matching_labels`: a record whose stream is
+                // absent from the same segment's STREAM_DIR is corrupt input,
+                // not a case to paper over with fabricated labels.
+                let stream_labels = matching_labels.get(&record.stream_id).ok_or(
                     LogSeriesError::UnknownStream {
                         stream_id: record.stream_id,
                     },
                 )?;
-                let labels = series_label_set(&stream_labels, &record.severity_text);
-
-                let key = labels.iter().fold(Vec::new(), |mut acc, l| {
-                    acc.extend_from_slice(l.name.as_bytes());
-                    acc.push(0);
-                    acc.extend_from_slice(l.value.as_bytes());
-                    acc.push(0);
-                    acc
-                });
-                if !series.contains_key(&key) && series.len() >= req.max_series {
-                    return Err(LogSeriesError::SeriesExceeded {
-                        count: series.len() + 1,
-                        max: req.max_series,
-                    });
-                }
                 let value = match req.metric {
                     LogMetric::Lines => 1.0,
                     LogMetric::Bytes => record.body.len() as f64,
                 };
-                let entry = series.entry(key).or_insert_with(|| (labels, Vec::new()));
-                entry.1.push(Sample {
-                    ts_ns: record.ts_ns,
-                    value,
-                });
-
-                records_scanned += 1;
-                if records_scanned as usize > req.max_samples {
-                    return Err(LogSeriesError::SamplesExceeded {
-                        count: records_scanned as usize,
-                        max: req.max_samples,
-                    });
-                }
+                out.matches.push(
+                    series_label_set(stream_labels, &record.severity_text),
+                    Sample {
+                        ts_ns: record.ts_ns,
+                        value,
+                    },
+                    req,
+                )?;
             }
         }
 
         // Read after the drain loop above, not before: both counters grow as
         // blocks are decoded (docs/log-segment-format.md; reader.rs ScanStats).
         let scan_stats = scan.stats();
-        blocks_scanned += u64::from(scan_stats.blocks_scanned);
-        blocks_total += u64::from(scan_stats.blocks_total);
+        out.blocks_scanned = u64::from(scan_stats.blocks_scanned);
+        out.blocks_total = u64::from(scan_stats.blocks_total);
+        Ok(())
+    }
+}
 
-        // Checked only here, once per completed segment: the scan open above
-        // has already fetched and charged this segment's bytes above, and
-        // `next_block` only decodes bytes already resident, so nothing inside
-        // the block loop can react to the budget mid-segment. A query can
-        // therefore overshoot `max_bytes_scanned` by up to one segment's
-        // bytes before this check catches it (see the field doc on
-        // `LogSeriesRequest::max_bytes_scanned`).
-        let scanned = accounting.snapshot().pooled().total_s3_bytes();
-        if let Some(err) = bytes_scanned_exceeded(scanned, req.max_bytes_scanned) {
+/// Answers one log selector by planning and scanning `segments`, up to
+/// [`LogSeriesRequest::fan_out`] of them at once (ADR-1103 decision 4). See
+/// the module doc for the Plan-phase stream discovery mechanism.
+///
+/// Segments finish in any order and are merged in the order of `segments`, so
+/// the result, and which segment's error is returned, do not depend on the
+/// fan-out or on timing. The exceptions are the deadline, the two accounting
+/// limits (see [`LogSeriesRequest::max_bytes_scanned`]) and the memory budget
+/// (below). The futures are polled by this
+/// one, never spawned: returning an error or dropping this future drops the
+/// segments in flight.
+///
+/// # Memory
+///
+/// Alive at once: the merged samples (at most `max_samples`), the label sets
+/// and attribute blobs of the distinct streams seen, and up to `fan_out`
+/// segments. A segment being read holds its fetched object bytes, one decoded
+/// block and its matches so far; one that waits for its turn to merge holds
+/// its matches only. A segment's matches stop at `max_samples + 1` samples or
+/// `max_series + 1` series. The object bytes are reserved against the
+/// fetcher's memory budget, which refuses a reservation that does not fit and
+/// does not wait: under a budget that holds fewer than `fan_out` objects, this
+/// returns [`LogFetchError::FetchMemoryExhausted`] where a smaller fan-out
+/// would have succeeded.
+pub async fn fetch_log_series(
+    fetcher: &LogSegmentFetcher,
+    tenant_hash: TenantHash,
+    segments: &[SegmentRef],
+    req: &LogSeriesRequest<'_>,
+    accounting: &PhaseAccounting,
+) -> Result<LogSeriesOutput, LogSeriesError> {
+    let reader = SegmentReader::new(fetcher, tenant_hash, req, accounting);
+    let fan_out = req.fan_out.max(1);
+
+    let mut merged = MergedMatches::default();
+    let mut segments_pruned = 0usize;
+    let mut fetched_segments: Vec<usize> = Vec::new();
+    let mut blocks_scanned: u64 = 0u64;
+    let mut blocks_total: u64 = 0u64;
+
+    let mut waiting = segments.iter().enumerate();
+    let mut in_flight = FuturesOrdered::new();
+    let mut seg_idx = 0usize;
+    loop {
+        // `len` counts a finished segment until it is merged, so an early
+        // segment that is slow cannot let finished ones pile up behind it.
+        while in_flight.len() < fan_out
+            && let Some((seg_idx, seg_ref)) = waiting.next()
+        {
+            in_flight.push_back(reader.read(seg_idx, seg_ref));
+        }
+        let Some(segment) = in_flight.next().await else {
+            break;
+        };
+
+        merged.merge(segment.matches, req)?;
+        if let Some(err) = segment.failure {
             return Err(err);
         }
-        let requests = accounting.snapshot().pooled().total_s3_requests();
-        if let Some(err) = requests_exceeded(requests, req.max_s3_requests) {
-            return Err(err);
+        if segment.scanned {
+            fetched_segments.push(seg_idx);
+        } else {
+            segments_pruned += 1;
+        }
+        blocks_scanned += segment.blocks_scanned;
+        blocks_total += segment.blocks_total;
+        seg_idx += 1;
+        reader.merged.send_replace(seg_idx);
+
+        // A pruned segment that read its stream directory is checked too:
+        // otherwise whether the spend of the last ones counts would depend on
+        // how far they had got when an earlier segment was merged.
+        if segment.read {
+            let spent = accounting.snapshot().pooled();
+            if let Some(err) = bytes_scanned_exceeded(spent.total_s3_bytes(), req.max_bytes_scanned)
+            {
+                return Err(err);
+            }
+            if let Some(err) = requests_exceeded(spent.total_s3_requests(), req.max_s3_requests) {
+                return Err(err);
+            }
         }
     }
 
-    let mut out: Vec<(Vec<u8>, LabelSet, Vec<Sample>)> = series
+    let mut out: Vec<(Vec<u8>, LabelSet, Vec<Sample>)> = merged
+        .series
         .into_iter()
         .map(|(key, (labels, mut samples))| {
             // ADR-1103 decision 1: samples sharing a timestamp within a
@@ -872,8 +1181,8 @@ pub async fn fetch_log_series(
             .into_iter()
             .map(|(_, labels, samples)| SeriesData::cumulative(labels, samples))
             .collect(),
-        records_scanned,
-        segments_fetched,
+        records_scanned: merged.records as u64,
+        segments_fetched: fetched_segments.len(),
         segments_pruned,
         fetched_segments,
         blocks_scanned,
@@ -1147,6 +1456,140 @@ mod tests {
         let series = series_label_set(&stream, "");
         assert_eq!(series.get(SEVERITY_LABEL), None);
         assert_eq!(series, stream);
+    }
+
+    // --- StreamLabelCache ---
+
+    /// The cached label set is swapped for a marker, so a second decode of the
+    /// same blob would show.
+    #[test]
+    fn stream_label_cache_decodes_an_equal_blob_once() {
+        let blob = |name: &str| {
+            ravel_logseg::stream_attrs_bytes(&[("k".to_string(), s(name))], "", "", &[])
+        };
+        let id = ravel_types::logstream::log_stream_id(&[("k".to_string(), s("v"))], "", "", &[]);
+        let mut cache = StreamLabelCache::default();
+        let decoded = cache.labels(LogMetric::Lines, 3, id, blob("v")).unwrap();
+        assert_eq!(decoded.get("k"), Some("v"));
+
+        let marker = stream_label_set(LogMetric::Lines, &attrs(&[("m", s("m"))], "", "", &[]));
+        cache.0.get_mut(&id).unwrap().labels = marker.clone();
+        assert_eq!(
+            cache.labels(LogMetric::Lines, 1, id, blob("v")).unwrap(),
+            marker
+        );
+        assert_eq!(cache.labels_before(1, &id), None);
+        assert_eq!(cache.labels_before(2, &id), Some(&marker));
+
+        let other = cache.labels(LogMetric::Lines, 2, id, blob("w")).unwrap();
+        assert_eq!(other.get("k"), Some("w"), "another blob is not served");
+        assert!(
+            cache
+                .labels(LogMetric::Lines, 2, id, vec![1, 0x80])
+                .is_err()
+        );
+    }
+
+    // --- SegmentReader ---
+
+    /// One segment of 30 records, each its own series, stops by itself one
+    /// record past whichever limit it passes.
+    #[tokio::test]
+    async fn one_segment_stops_at_its_first_record_past_a_limit() {
+        use ravel_object_store::{ObjectStoreBackend, PutOptions, memory::MemoryStore};
+
+        let resource = [("service.name".to_string(), s("api"))];
+        let mut writer = ravel_logseg::RlogWriter::new(
+            ravel_logseg::RlogConfig {
+                block_target_records: 3,
+                ..Default::default()
+            },
+            ravel_logseg::writer::ObjectIdentity {
+                tenant_hash: [7; 16],
+                shard: 0,
+                writer_id: [2; 16],
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        );
+        for ts in 0..30 {
+            writer
+                .push(ravel_logseg::LogRecord {
+                    stream_id: ravel_types::logstream::log_stream_id(&resource, "", "", &[]),
+                    stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "", "", &[]),
+                    ts_ns: ts,
+                    observed_ts_ns: ts,
+                    severity_num: 9,
+                    severity_text: format!("S{ts}"),
+                    body: "ok".into(),
+                    trace_id: None,
+                    span_id: None,
+                    flags: 0,
+                    attrs: Vec::new(),
+                })
+                .unwrap();
+        }
+        let object = bytes::Bytes::from(writer.finish().unwrap());
+        let seg_ref = SegmentRef {
+            data_object_key: "logs/one.rlog".to_string(),
+            object_size: object.len() as u64,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 29,
+            ingest_hour_bucket: 0,
+            sample_count: 30,
+            series_count: 1,
+            shard: 0,
+            content_hash: [0; 32],
+            writer_id: uuid::Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: ravel_catalog::SegmentLevel::L0,
+            segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+            declared_column_stats: Default::default(),
+        };
+        let store = std::sync::Arc::new(MemoryStore::new());
+        store
+            .put(&seg_ref.data_object_key, object, PutOptions::default())
+            .await
+            .unwrap();
+        let fetcher = LogSegmentFetcher::new(store);
+
+        let matchers = [LabelMatcher::equal(METRIC_NAME_LABEL, LOG_LINES_METRIC)];
+        for (max_samples, max_series, records, series) in
+            [(100, 100, 30, 30), (4, 100, 5, 5), (100, 4, 4, 5)]
+        {
+            let req = LogSeriesRequest {
+                metric: LogMetric::Lines,
+                matchers: &matchers,
+                window: TimeRange {
+                    start_ns: 0,
+                    end_ns: 100,
+                },
+                erasure: &[],
+                max_samples,
+                max_series,
+                fan_out: 1,
+                max_bytes_scanned: ByteLimit::Unlimited,
+                max_s3_requests: RequestLimit::Unlimited,
+                deadline: None,
+            };
+            let accounting = PhaseAccounting::new();
+            let reader = SegmentReader::new(&fetcher, TenantHash([7; 16]), &req, &accounting);
+            let out = reader.read(0, &seg_ref).await;
+            assert_eq!(out.matches.records, records);
+            assert_eq!(out.matches.series.len(), series);
+            match out.failure {
+                None => assert_eq!(records, 30),
+                Some(LogSeriesError::SamplesExceeded { count: 5, max: 4 }) => {
+                    assert_eq!(max_samples, 4);
+                }
+                Some(LogSeriesError::SeriesExceeded { count: 5, max: 4 }) => {
+                    assert_eq!(max_series, 4);
+                }
+                Some(other) => panic!("unexpected failure {other:?}"),
+            }
+        }
     }
 
     // --- matches_str ---

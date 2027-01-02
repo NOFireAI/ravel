@@ -115,6 +115,20 @@ never a cluster-wide merge. Its decoded per-record samples (one
 pooled merge a metrics selector's runs join, so a query mixing a metrics and
 a log selector still evaluates over one merged, sorted series set.
 
+Log selectors run one after another. Each reads up to `promql_fetch_fanout`
+log segments at once (`fetch_log_series`), and so does a `match[]` log
+selector on the series and label endpoints. Segments can finish in any order;
+their results are merged in snapshot order, so the samples, the counters and
+which failing segment's error is reported do not depend on the fan-out. The
+deadline, the byte and request budgets and the memory budget below are the
+exceptions: they can refuse a query at a different segment. A finished
+segment keeps its place in the fan-out until it is merged. A decoded segment
+keeps only its matching samples while it waits, and it stops decoding at its
+first match past `max_samples` or `max_series`. Each object being read
+reserves its bytes against the process memory budget, which refuses a read
+that does not fit instead of waiting. A query that fits at a small fan-out can
+therefore be refused at a larger one with `FetchMemoryExhausted`.
+
 `padded_range`: the union, over every selector `plan_selectors` reports, of
 that selector's own fetch window (its lookback or matrix range, plus its
 own offset, anchored per `PlanAnchor::Window`/`Pinned`), so lookback never
@@ -3461,7 +3475,8 @@ method:
   [the aggregate partition count](#the-aggregate-partition-count)
   below).
 - `promql_fetch_fanout` / `promql_fetch_fanout()` -- the `buffer_unordered`
-  fan-out width PromQL's per-selector fetch streams use.
+  fan-out width PromQL's per-selector fetch streams use, and the number of log
+  segments a [log selector](#log-selectors) reads at once.
 
 `ravel-server` exposes these as `--store-get-concurrency`,
 `--sql-partition-count`, and `--promql-fetch-fanout` (each unset derives from
@@ -3710,6 +3725,13 @@ existing deployment is never silently rejected on upgrade; opting in to a
 bound is explicit. Like every count cap, enforcement is per completed
 segment, so a single very large segment can overshoot the bound by up to
 its own size before the next check fires.
+
+A log selector checks this bound and `max_s3_requests` after it merges each
+segment, against counters that include the segments still in flight
+(`fetch_log_series`). A query whose total is within the bound is not refused
+by these checks, and one whose total is over it is. The overshoot is up to
+`promql_fetch_fanout` segments, and the refusal can come at an earlier segment
+than one-at-a-time reads would give.
 
 An operator configures the budget in `ravel-server`'s `--limits-file`, the
 same TOML file that already carries the ingest admission caps (ADR-0051

@@ -24,6 +24,7 @@ use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{erasure, keys, publish, record, signal};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
 use ravel_promql::{InstantSample, LabelMatcher, Value};
@@ -1691,4 +1692,96 @@ async fn stream_dir_prune_counts_toward_segments_pruned() {
         "fixture-b is pruned at STREAM_DIR: its only stream is \
          service.name=worker, which never matches job=\"api\""
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fan-out (issue #6015): the engine hands its own setting to the log lane.
+// ---------------------------------------------------------------------------
+
+/// Runs `fut`, releasing the lowest held log object each time it can only wait,
+/// and returns its output and the number of distinct log objects held before
+/// each release.
+async fn open_log_objects<F: Future>(fut: F, gate: &GateHandle) -> (F::Output, Vec<usize>) {
+    let mut fut = std::pin::pin!(fut);
+    let mut open = Vec::new();
+    loop {
+        // Every other store call answers at once, so after these polls the
+        // query waits for held GETs only.
+        for _ in 0..64 {
+            if let std::task::Poll::Ready(out) = futures::poll!(fut.as_mut()) {
+                return (out, open);
+            }
+            tokio::task::yield_now().await;
+        }
+        let mut held: Vec<(String, u64)> = gate
+            .held_details()
+            .into_iter()
+            .map(|(id, _, key)| (key, id))
+            .collect();
+        held.sort();
+        let id = held.first().expect("a pending query must wait for a GET").1;
+        held.dedup_by(|a, b| a.0 == b.0);
+        open.push(held.len());
+        assert!(gate.release(id));
+    }
+}
+
+/// `promql_fetch_fanout` is the number of log objects an instant query and a
+/// series request hold open; unset, `fetch_concurrency` is.
+#[tokio::test]
+async fn the_log_lane_reads_promql_fetch_fanout_objects_at_once() {
+    let store = Arc::new(MemoryStore::new());
+    let tid = tenant("tenant-a");
+    let th = tid.hash();
+    let api = [("service.name", AttrValue::Str("api".to_string()))];
+    for seq in 0..7 {
+        let ts = BASE + seq as i64 * NS;
+        publish_log_segment(&store, th, seq, &[record(&api, ts, "INFO", "x", &[])]).await;
+    }
+    for (fan_out, want) in [(Some(3), 3usize), (Some(5), 5), (None, 2)] {
+        let config = EngineConfig {
+            promql_fetch_fanout: fan_out,
+            fetch_concurrency: 2,
+            store_get_concurrency: Some(64),
+            ..EngineConfig::default()
+        };
+        let faults = Arc::new(FaultStore::new(Arc::clone(&store), FaultPlan::empty()));
+        let gate = faults.hold(Op::Get, Some("/l/l0/".to_string()), Occurrence::Always);
+        let backend: Arc<dyn ObjectStoreBackend> = faults;
+        let catalog =
+            Arc::new(Catalog::new(backend.clone(), CatalogConfig::default()).expect("catalog"));
+        let engine = QueryEngine::new(catalog, backend, config);
+
+        let query = r#"count_over_time(ravel_log_lines{job="api"}[1h])"#;
+        let (out, open) = open_log_objects(
+            engine.instant(th, query, ms(BASE + 20 * NS), &[], NOW_NS, DEADLINE),
+            &gate,
+        )
+        .await;
+        let (value, _) = out.expect("instant");
+        let Value::Vector(samples) = value else {
+            panic!("expected a vector, got {value:?}");
+        };
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].value, 7.0);
+        assert_eq!(open[0], want, "instant query, fan-out {fan_out:?}");
+        assert_eq!(open.iter().max(), Some(&want));
+
+        let matchers = [
+            LabelMatcher::equal("__name__", "ravel_log_lines"),
+            LabelMatcher::equal("job", "api"),
+        ];
+        let window = TimeRange {
+            start_ns: BASE - NS,
+            end_ns: NOW_NS,
+        };
+        let (out, open) = open_log_objects(
+            engine.resolve_series(th, &matchers, window, &[], NOW_NS, DEADLINE),
+            &gate,
+        )
+        .await;
+        assert_eq!(out.expect("resolve_series").0.len(), 1);
+        assert_eq!(open[0], want, "series request, fan-out {fan_out:?}");
+        assert_eq!(open.iter().max(), Some(&want));
+    }
 }
