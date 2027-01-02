@@ -33,10 +33,9 @@ comments of 2026-12-30 on issue #5567 (8205447380, corrected by 8234207934).
 Marks in every table. **measured 2026-12-27** is a figure from run R2,
 sub-batch ssd 1 (issue #5329, comment 8118715794), recomputed from the five
 servers' logs and raw metric samples. **predicted** names a model or
-arithmetic; of these, only some fixture figures have been checked against a
-build: today's figures of the fixtures that task 2 names (issue #5967), and
-the refund-by-piece figures of T1, T1b and T4 with today's figures of T4
-(issue #5977).
+arithmetic; of these, only fixture figures have been checked against a
+build. The last entry of "Not established" names the settings of the
+fixtures that have not been.
 **predicted: chosen** is a threshold that was picked, with no measurement and
 no model behind it. **rebuilt** is a figure computed from the logs for a
 moment between two scrapes, which no sample shows. Where a model gives a
@@ -1703,10 +1702,11 @@ The other fixtures store the object after the hold.
   pair of lines of task 7b does not depend on it: it reads the one count that
   every refusal for the ceiling adds to.
 
-- Some fixture figures. Not checked against a build are those of T0, T1 and
-  C2 at 16 permits, and those of C4 other than its run with both changes. The
-  pull requests of issues #5967, #5977 and #6026 have the checked figures
-  beside the predicted ones.
+- Some fixture figures. In the four settings of the fixture table (today,
+  slots alone, refund by piece alone, both), not checked against a build are
+  those of T1, T4 and C2 at 16 permits, those of T0 other than today's, and
+  those of C4 other than both. The pull requests of issues #5967, #5977 and
+  #6026 have the checked figures beside the predicted ones.
 
 ## Reported, not changed
 
