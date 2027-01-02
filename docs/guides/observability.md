@@ -42,8 +42,8 @@ The renderer can attach only these label keys: `tenant_hash`, `signal`,
 `mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `shard`,
 `cache`, `tier`, `intent`, `kind`, `outcome`, `allocator`, `stat`,
 `component`, `class`, `carrier`, `gate`, `site`, `worker`, `family`,
-`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, `task`, and
-`sent`, thirty-one in all; a build with the `agents` feature adds `list` and
+`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, `task`, `sent`,
+and `put`, thirty-two in all; a build with the `agents` feature adds `list` and
 `cap`, which the [Ravel Agents capacity](#ravel-agents-capacity) section names.
 Some keys split more than one family:
 
@@ -66,6 +66,7 @@ Some keys split more than one family:
 | `worker` | The tokio runtime's per-worker busy counter, bounded by the runtime's fixed worker count. |
 | `level` | The scrub counters by which part of the commit lineage a target came from (`l0`, `l1` or `rewrite`). |
 | `cause` | `ravel_ingest_acknowledged_rows_lost_total` by why the rows were lost, eleven values listed under [the acknowledged-loss alert](#the-acknowledged-loss-alert). `ravel_ingest_provisioning_read_failures_total` by `store` or `decode`. |
+| `put` | `ravel_ingest_flush_store_requests_total` only, by which of a flush's two store calls sent the request: `data` or `commit`. |
 | `shard` | The per-shard ingest skew family only, beside `mode` and `signal` and never beside `tenant_hash`. |
 | `family` | The [format-floor families](#format-floors-ravel_format_floor_) only, by format family: `rseg`, `rlog` or `rspan`. |
 
@@ -248,6 +249,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_data_puts_manual_total` | Data objects put by flushes opened by an explicit, shutdown, or drop-path drain. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
 | `ravel_ingest_data_put_bytes_manual_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_manual_total`: each object's size, once. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
+| `ravel_ingest_flush_store_requests_total` | HTTP requests sent inside the flushes' two store calls, by `put`: `data` is the PUT of the data object, `commit` the publish of the commit record. Both render for every signal, from 0. It counts requests, not calls and not retries: a call the store client sent three times adds 3, where `ravel_ingest_put_retries_total` counts only the calls ingest itself made again. `commit` includes the GET that reads the stored record back when the commit PUT finds its key taken. Left out are the other requests a flush can cause, such as the reads of the format floors and the provisioning record, and the requests of every other writer. A call is added when it ends, whether it succeeded, failed or was cut off at the flush deadline, so a call still waiting for its answer is not in the figure yet, and one dropped with its process never is. |
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned because a PUT did not land before the flush's deadline, because the store refused it for good, or because the retries `--flush-put-retry-max-attempts` allows ran out. |
 | `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |

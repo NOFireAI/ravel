@@ -743,7 +743,7 @@ own scaler (`docs/adrs/4314-operator-autoscaling.md:69-73`), and the Grafana
 dashboard plots it against the limit
 (`deploy/grafana/dashboards-standalone/ravel.json:372`). The changelog says
 that a threshold on it fires later. The series below are new with this ADR;
-the first one has landed (task 1a).
+the first two have landed (tasks 1a and 1b).
 
 | Series | Type | Meaning | Where |
 |---|---|---|---|
@@ -1533,7 +1533,9 @@ the table only names.
 Tasks 1a, 2, 8b, 9a and 13 have landed (#5692, #5967, #5693, #5694, #5695).
 Test A2t of task 2 passed. Task 3 has landed (#5977 and #5982), and no default
 has moved: the new rule applies only when the hidden flag
-`--ingest-budget-refund piece` is given.
+`--ingest-budget-refund piece` is given. The counter of task 1b,
+`ravel_ingest_flush_store_requests_total`, has landed (#5998). Its two log
+lines, `flush upload slow` and `flush committed`, have not.
 
 | # | Task | Acceptance tests |
 |---|---|---|
