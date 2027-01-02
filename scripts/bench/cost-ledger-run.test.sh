@@ -683,7 +683,7 @@ if [[ "$(cat "$TMP/hour/server-start")" == 2026-12-30T00:0* ]] \
 else
   bad "its server starts in the next hour, which is of the next day: $(cat "$TMP/hour/server-start" "$TMP/hour/run/run.txt")"
 fi
-text="--maintain-interval-secs 300 --fold-interval-secs 300"
+text="--maintain-interval-secs 300 --fold-interval-secs 300 --idle-tenant-state-ttl 30m"
 if grep -qF -- "$text" "$TMP/hour/server-args"; then ok "its server has $text"; else bad "its server has $text"; fi
 for text in "--requests 600 --records 2048 --services 1024 --series 8000 --interval-ms 1000" "--body-words 80 --pod-hex 64"; do
   if grep -qF -- "$text" "$TMP/hour/send-args"; then ok "its sending has $text"; else bad "its sending has $text"; fi
@@ -988,8 +988,8 @@ import json, os, sys
 
 out, figure, how = (sys.argv[1:] + ["", ""])[:3]
 LOGS, METRICS = 1000, 900
-# Four of the eight merges wrote two objects, and the cache held some records.
-MERGED, HELD = 12, 1200
+# Four of the eight merges wrote two objects.
+MERGED = 12
 off = {"above": 1, "below": -1}.get(how, 0)
 copies = {"missing": 0, "doubled": 2}.get(how, 1)
 
@@ -1023,11 +1023,11 @@ merging = {
 # The fold of the hour: 21 GETs besides its records and what an idle fold sends.
 folding = {
     by("misses", "cache", "compaction"): 8 + moved("fold_compaction_records_read"),
-    by("hits", "cache", "commit"): HELD + moved("fold_reads_per_commit_record"),
-    by("misses", "cache", "commit"): LOGS + METRICS - HELD + moved("fold_gets_besides_cold_records"),
-    call("fold", "get"): 3 * 32 + 8 + 21, call("fold", "list"): 337, call("fold", "list_delimited"): 3, **every_fold(1),
+    by("hits", "cache", "commit"): moved("fold_reads_per_commit_record"),
+    by("misses", "cache", "commit"): LOGS + METRICS + moved("fold_gets_per_commit_record"),
+    call("fold", "get"): 3 * 32 + LOGS + METRICS + 8 + 21, call("fold", "list"): 337, call("fold", "list_delimited"): 3, **every_fold(1),
 }
-if figure == "fold_gets_besides_cold_records":
+if figure == "fold_gets_per_commit_record":
     folding[by("hits", "cache", "commit")] -= off
 one_pass = {
     call("maintenance", "list_delimited"): 15 + moved("maintenance_pass_delimited_lists"),
@@ -1069,9 +1069,6 @@ def scrape(name, *steps):
         line = '%s{mode="all",%s} %d\n' % (FAMILY[family], ",".join('%s="%s"' % pair for pair in labels), value)
         text += line * (copies if (family, labels) == source and name in where else 1)
     text += 'ravel_maintain_tenants_discovered{mode="all"} 28\n'
-    held = HELD if name == "fold-before" else 3
-    text += 'ravel_catalog_record_cache_entries{mode="all",cache="commit"} %d\n' % held
-    text += 'ravel_catalog_record_cache_entries{mode="all",cache="compaction"} 5\n'
     with open(os.path.join(out, name + ".prom"), "w") as f:
         f.write(text)
 
@@ -1134,7 +1131,6 @@ for row in "merges_logs | 4 | 4" "merges_metrics | 4 | 4" "compaction_gets_besid
   "fold_compaction_records_read | 8 | 8" "fold_reads_per_commit_record | 1 | 1" "maintenance_pass_lists | 56 | 56" \
   "maintenance_pass_delimited_lists | 15 | 15" "fold_tick_delimited_lists | 1 | 1" \
   "sealed hour, not predicted: merged objects | 12" \
-  "sealed hour, not predicted: commit records the record cache held before the fold | 1200" \
   "sealed hour, not predicted: GETs of the maintenance pass | 66" \
   "sealed hour, not predicted: GETs of the fold of the hour besides its records and the idle folds | 21" \
   "sealed hour, not predicted: plain LISTs of the fold in the same window | 337" \
@@ -1191,10 +1187,7 @@ for how in missing doubled; do
   series_in folded.prom 'ravel_catalog_record_cache_misses_total{mode="all",cache="commit"}' "$how"
   want="FAIL: missing"
   if [ "$how" = doubled ]; then want="FAIL: present 2 times"; fi
-  expect "sealed hour: fold_gets_besides_cold_records $how" 1 "$want | GETs of commit records" "$RUN" judge "$TMP/long/run"
-  sealed
-  series_in fold-before.prom 'ravel_catalog_record_cache_entries{mode="all",cache="commit"}' "$how"
-  expect "sealed hour: the records the cache held $how" 1 "$want | GETs of commit records" "$RUN" judge "$TMP/long/run"
+  expect "sealed hour: fold_gets_per_commit_record $how" 1 "$want | one each: the record cache" "$RUN" judge "$TMP/long/run"
 done
 sealed
 sed -i 's/{"key_class": "data_l1", "objects": 12}/{"key_class": "data_l1", "objects": 8}/' "$TMP/long/run/inventory.json"

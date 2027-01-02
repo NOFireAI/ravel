@@ -77,7 +77,9 @@
 #   - It sends logs and metrics for 10 minutes, all into one ingest hour. With
 #     fewer than 12 minutes left in the hour it waits for the next one, before
 #     the server starts.
-#   - The server maintains and folds at the shipped intervals, 300 s.
+#   - The server maintains and folds at the shipped intervals, 300 s. It drops the
+#     cached state of an idle tenant after 30 minutes and not the shipped hour, so
+#     that the fold finds no commit record in the cache at any start minute.
 #   - The second scrape follows the last flush and the queries at once. The third,
 #     sealed.prom, follows the merge of the hour for every shard of both signals,
 #     its fold for both, and one more maintenance pass and one more fold of each
@@ -217,6 +219,8 @@ MODE=${COST_LEDGER_MODE:-short}
 # Words of a log body, and hex digits of the label `pod` of a metric series.
 BODY_WORDS=12
 POD_HEX=0
+# Options of the server that one mode sets.
+IDLE_STATE=()
 if [ "$MODE" = sealed-hour ]; then
   # One request of each signal a second for 10 minutes.
   #
@@ -246,6 +250,11 @@ if [ "$MODE" = sealed-hour ]; then
   QUERY_ROUNDS=1
   MAINTAIN_INTERVAL_S=300
   FOLD_INTERVAL_S=300
+  # The queries leave every commit record in the record cache. A sweep drops a
+  # tenant that had no query for this long. It comes once in this long plus a
+  # tenth, so 63 minutes after the last query at the latest, and the fold comes 80
+  # minutes after it or later. At the shipped hour it could come after the fold.
+  IDLE_STATE=(--idle-tenant-state-ttl 30m)
   # From the second scrape, which is 600 s or more into the hour. The hour is
   # sealed for the fold 80 minutes after its end. An interval is 330 s at most,
   # its jitter included, and the wait takes up to three: for the fold, for another
@@ -333,11 +342,8 @@ sealed_figures() {
     "PUTs - merged objects = 3 x 2S: claim, compaction record, claim completed"
   figure fold_compaction_records_read "$merges" "$merges" "2S: one compaction record for each shard and signal"
   figure fold_reads_per_commit_record 1 1 "the fold looks each commit record of the hour up once"
-  # The queries leave every commit record in the record cache. The server drops it
-  # once the tenant had no query for an hour (--idle-tenant-state-ttl), which is
-  # before the fold or after it, by the minute the run started.
-  figure fold_gets_besides_cold_records 0 0 \
-    "GETs of commit records - those the record cache did not hold before the fold = 0"
+  figure fold_gets_per_commit_record 1 1 \
+    "one each: the record cache dropped the tenant, which had no query for --idle-tenant-state-ttl"
   figure maintenance_pass_delimited_lists "$((3 * SHARDS + 3))" "$((3 * SHARDS + 3))" \
     "1 + 3S + 2 x (3 - G), G = 2 signals sent"
   figure maintenance_pass_lists "$((28 + 7 * SHARDS))" "$((28 + 7 * SHARDS))" \
@@ -541,7 +547,7 @@ STARTED=$(utc)
   echo "tenant: $TENANT"
   echo "commit: ${COST_LEDGER_COMMIT:-$(git -C "$ROOT" rev-parse HEAD)}"
   echo "store: ${RAVEL_S3_ENDPOINT:-AWS S3}, region $RAVEL_S3_REGION"
-  echo "server: --mode all --shards $SHARDS --metrics-tenant-labels --maintain-interval-secs $MAINTAIN_INTERVAL_S --fold-interval-secs $FOLD_INTERVAL_S"
+  echo "server: --mode all --shards $SHARDS --metrics-tenant-labels --maintain-interval-secs $MAINTAIN_INTERVAL_S --fold-interval-secs $FOLD_INTERVAL_S${IDLE_STATE[*]:+ ${IDLE_STATE[*]}}"
   if [ "$MODE" != short ]; then echo "mode: $MODE"; fi
   echo "started: $STARTED"
 } > "$OUT/run.txt"
@@ -606,7 +612,7 @@ say "starting ravel-server"
 spawn "$OUT/server" env -C "$PRIVATE/work" HOME="$PRIVATE/home" XDG_CACHE_HOME="$PRIVATE/home" TMPDIR="$PRIVATE/tmp" \
   NO_COLOR=1 "$SERVER" --mode all --store s3 --listen-http "127.0.0.1:$PORT" --listen-grpc "127.0.0.1:$((PORT + 1))" \
   --shards "$SHARDS" "${HASH[@]}" --tenant-token-file "$PRIVATE/token" --metrics-tenant-labels \
-  --maintain-interval-secs "$MAINTAIN_INTERVAL_S" --fold-interval-secs "$FOLD_INTERVAL_S"
+  --maintain-interval-secs "$MAINTAIN_INTERVAL_S" --fold-interval-secs "$FOLD_INTERVAL_S" "${IDLE_STATE[@]}"
 wait_ready "$URL" || die "the server never became ready (see $OUT/server.log)"
 
 python3 "$CLIENT" scrape --url "$URL" --out "$OUT/before.prom"

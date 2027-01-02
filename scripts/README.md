@@ -314,10 +314,23 @@ connection, a pushed-but-broken main).
   objects of its own, so the credential needs `s3:DeleteObject` on that prefix. The
   server it starts maintains any other tenant of the bucket that has a config
   record, so use a bucket whose tenants do not matter.
+  `COST_LEDGER_MODE=sealed-hour` (default `short`) also measures the merge and
+  the fold of the hour the run writes, and prints 39 figures. It sends for 10
+  minutes into one ingest hour, waiting for the next hour when this one has less
+  than 12 minutes left, then waits until that hour is merged and folded and one
+  more maintenance pass and fold have ended: up to 3 hours in all. The server
+  has the shipped 300 s intervals and `--idle-tenant-state-ttl 30m`. The mode
+  adds the scrapes `fold-before.prom`, `folded.prom`, `pass-start.prom`,
+  `pass-end.prom` and `sealed.prom` (`last.prom` when the wait gave up), and
+  `ledger-sealed.json` and `ledger-sealed.md`, which price what came after the
+  second scrape. It needs a bucket with the unkeyed tenant hash on which the
+  server maintains no other tenant, and refuses a tenant hash key file. What is
+  said above of the 22 figures, and of the wait for two passes and two folds, is
+  of `short`.
   `cost_ledger_run.py` holds the client and the judge.
   `.github/workflows/cost-ledger-run.yml` runs it on dispatch, with `store` set to
   `local` (RustFS in the job) or `s3` (the bench bucket, skipped without its
-  secrets), and on a pull request that touches its path filter, `local` only. A
+  secrets) and `mode` to `short` or `sealed-hour`, and on a pull request that touches its path filter, `local` and `short` only. A
   dispatch with `bill_of_run` set to the id of an earlier `s3` run does no run:
   it downloads that run's artifact and the billing export under the variable
   `RAVEL_S3_BILLING_EXPORT`, runs `bill`, and uploads the joined report, not the
