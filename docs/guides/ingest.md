@@ -310,7 +310,9 @@ window in rows.
 
 One stalled tenant holds at most `--max-inflight-flushes-per-tenant` of its
 shard's permits (default 7 <!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> of 8), so a co-resident tenant's flush normally
-takes the free permit. A flush that does queue behind a stalled co-resident
+takes the free permit. `--max-inflight-flushes` sets the permits of every
+signal, and `--max-inflight-flushes-logs` those of logs alone; the default
+share is one less than the permits of the signal. A flush that does queue behind a stalled co-resident
 prefix reaches the store once the stall clears, unless the wait outlasts its
 hour's bound above. A co-resident stall by itself is therefore not a
 buffered-mode loss. See [docs/consistency-model.md](../consistency-model.md).

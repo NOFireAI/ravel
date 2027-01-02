@@ -76,6 +76,7 @@ pub mod ingest_concurrency;
 pub mod ingest_decode;
 pub mod ingest_hold;
 pub mod ingest_mode;
+pub mod ingest_settings;
 #[cfg(test)]
 mod invariant_test_support;
 pub mod ipcrypt;
@@ -146,8 +147,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsSe
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::MetricsServiceServer;
 use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceServiceServer;
 use ravel_ingest::{
-    AdmissionController, IngestBudgetRefund, IngestConfig, IngestConfigError, IngestRouter,
-    LogIngestRouter, PendingAckBudget, SpanIngestRouter, SystemClock,
+    AdmissionController, IngestConfig, IngestConfigError, IngestRouter, LogIngestRouter,
+    PendingAckBudget, SpanIngestRouter, SystemClock,
 };
 use ravel_object_store::{ObjectStoreBackend, StoreMetrics};
 #[cfg(feature = "otap")]
@@ -569,15 +570,17 @@ pub struct ServerConfig {
     pub listen_grpc: SocketAddr,
     pub shard_count: u32,
     /// Per-shard in-flight flush bound, forwarded to
-    /// [`ravel_ingest::IngestConfig::max_inflight_flushes`] on all three
-    /// ingest pipelines (metrics, logs, spans -- ADR-0067 decision 2,
-    /// extended to logs and spans by ADR-0076 decision 3). See
+    /// [`ravel_ingest::IngestConfig::max_inflight_flushes`] on the metrics
+    /// and span ingest pipelines (ADR-0067 decision 2, ADR-0076 decision 3),
+    /// and on logs when
+    /// [`config::IngestHoldConfig::logs_flush_concurrency`] is `None`. See
     /// `--max-inflight-flushes`.
     pub max_inflight_flushes: u32,
-    /// Per-tenant share of `max_inflight_flushes`, forwarded to
+    /// Per-tenant share of a shard's flush permits, forwarded to
     /// [`ravel_ingest::IngestConfig::max_inflight_flushes_per_tenant`] on all
     /// three ingest pipelines (ADR-2708 D3). `None` resolves to `max(1,
-    /// max_inflight_flushes - 1)`. See `--max-inflight-flushes-per-tenant`.
+    /// N - 1)` of each pipeline's own permits. See
+    /// `--max-inflight-flushes-per-tenant`.
     pub max_inflight_flushes_per_tenant: Option<usize>,
     /// How many `target_bytes` of object a deferred buffer may hold before
     /// the object backstop exempts it from the per-tenant share, forwarded to
@@ -586,8 +589,10 @@ pub struct ServerConfig {
     /// See `--flush-object-backstop-multiple`.
     pub flush_object_backstop_multiple: usize,
     /// Per-shard bound on spawned-but-unreaped flush tasks, forwarded to
-    /// [`ravel_ingest::IngestConfig::max_queued_flushes`] on all three ingest
-    /// pipelines (issue #1740). A buffer over its memory backstop spawns even
+    /// [`ravel_ingest::IngestConfig::max_queued_flushes`] on the metrics and
+    /// span ingest pipelines (issue #1740), and on logs when
+    /// [`config::IngestHoldConfig::logs_flush_concurrency`] is `None`. A
+    /// buffer over its memory backstop spawns even
     /// at the cap, so the queue can exceed this under memory pressure. See
     /// `--max-queued-flushes`.
     pub max_queued_flushes: u32,
@@ -1651,8 +1656,8 @@ fn ingest_health_sources(
 /// The sampler ADR-3718's head-hold detector polls: one
 /// [`ingest_hold::RouterQueue`] per configured ingest router, carrying that
 /// router's queued flushes and its own queued-flush cap (its shard count times
-/// `max_queued_flushes`, the value every router is built with), plus the
-/// routers' summed deferred-flush-trigger counters.
+/// the per-shard cap `config` builds that router with), plus the routers'
+/// summed deferred-flush-trigger counters.
 ///
 /// Captures metrics handles only, never router `Arc` clones, for the reason
 /// [`ingest_health_sources`] gives: a clone held by the detector would keep
@@ -1661,12 +1666,23 @@ fn ingest_hold_sample_source(
     metrics_router: Option<&Arc<IngestRouter>>,
     log_router: Option<&Arc<LogIngestRouter>>,
     span_router: Option<&Arc<SpanIngestRouter>>,
-    max_queued_flushes: u32,
+    config: &ServerConfig,
 ) -> impl Fn() -> ingest_hold::CongestionSample + Send + 'static {
-    let cap = |shards: u32| ingest_hold::queued_flush_cap(shards, max_queued_flushes);
-    let metrics = metrics_router.map(|r| (r.metrics_handle(), cap(r.shard_count())));
-    let log = log_router.map(|r| (r.metrics_handle(), cap(r.shard_count())));
-    let span = span_router.map(|r| (r.metrics_handle(), cap(r.shard_count())));
+    let cap = ingest_hold::queued_flush_cap;
+    let (_, log_queue_cap) = log_permits_and_queue_cap(config);
+    let metrics = metrics_router.map(|r| {
+        (
+            r.metrics_handle(),
+            cap(r.shard_count(), config.max_queued_flushes),
+        )
+    });
+    let log = log_router.map(|r| (r.metrics_handle(), cap(r.shard_count(), log_queue_cap)));
+    let span = span_router.map(|r| {
+        (
+            r.metrics_handle(),
+            cap(r.shard_count(), config.max_queued_flushes),
+        )
+    });
     move || {
         let mut sample = ingest_hold::CongestionSample::default();
         if let Some((m, cap)) = &metrics {
@@ -2528,13 +2544,13 @@ fn mcp_settings(
     })
 }
 
-/// When a router's request charges come back: the rule
-/// `--ingest-budget-refund` names, and `Request` when it is unset.
-fn budget_refund_rule(config: &ServerConfig) -> IngestBudgetRefund {
-    config
-        .ingest_hold
-        .budget_refund
-        .unwrap_or(IngestBudgetRefund::Request)
+/// The flush permits and the queued-flush cap of a logs shard: the logs pair
+/// when the config carries one, else the pair of the other two routers.
+fn log_permits_and_queue_cap(config: &ServerConfig) -> (u32, u32) {
+    match config.ingest_hold.logs_flush_concurrency {
+        Some(logs) => (logs.max_inflight_flushes, logs.max_queued_flushes),
+        None => (config.max_inflight_flushes, config.max_queued_flushes),
+    }
 }
 
 /// The `IngestConfig` [`start`] builds the metrics router with, before it
@@ -2552,7 +2568,7 @@ fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
-        budget_refund: budget_refund_rule(config),
+        budget_refund: config.ingest_hold.refund_rule(),
         // ADR-0076 decision 4: follows the actually-configured
         // max_flush_delay, not just its default, so the adaptive
         // corridor never contradicts the operator's chosen budget.
@@ -2572,18 +2588,19 @@ fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
 /// the fold seal margin. The logs pipeline is the one whose commit records carry a declared-column stamp,
 /// so it alone takes [`ServerConfig::emit_declared_stat_aggregates`].
 fn log_ingest_config(config: &ServerConfig) -> IngestConfig {
+    let (max_inflight_flushes, max_queued_flushes) = log_permits_and_queue_cap(config);
     IngestConfig {
         shard_count: config.shard_count,
-        max_inflight_flushes: config.max_inflight_flushes,
+        max_inflight_flushes,
         max_inflight_flushes_per_tenant: config.max_inflight_flushes_per_tenant,
         flush_object_backstop_multiple: config.flush_object_backstop_multiple,
-        max_queued_flushes: config.max_queued_flushes as usize,
+        max_queued_flushes: max_queued_flushes as usize,
         max_flush_delay: config.max_flush_delay,
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
-        budget_refund: budget_refund_rule(config),
+        budget_refund: config.ingest_hold.refund_rule(),
         emit_declared_stat_aggregates: config.emit_declared_stat_aggregates,
         ..IngestConfig::default()
     }
@@ -2603,7 +2620,7 @@ fn span_ingest_config(config: &ServerConfig) -> IngestConfig {
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
         put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
-        budget_refund: budget_refund_rule(config),
+        budget_refund: config.ingest_hold.refund_rule(),
         ..IngestConfig::default()
     }
 }
@@ -2987,10 +3004,13 @@ fn ingest_config_refusal(e: &IngestConfigError) -> String {
         ),
         IngestConfigError::ZeroFlushSharePerTenant => format!(
             "{e}. Set --max-inflight-flushes-per-tenant to a positive count, or leave it unset \
-             for max(1, --max-inflight-flushes - 1)"
+             for max(1, N - 1) of the pipeline's N permits"
         ),
         IngestConfigError::FlushShareAboveMaxInflightFlushes { .. } => {
-            format!("{e}. --max-inflight-flushes-per-tenant must not exceed --max-inflight-flushes")
+            format!(
+                "{e}. --max-inflight-flushes-per-tenant must not exceed the pipeline's permits, \
+                 which --max-inflight-flushes sets, and --max-inflight-flushes-logs for logs"
+            )
         }
         IngestConfigError::ZeroFlushObjectBackstopMultiple => format!(
             "{e}. Set --flush-object-backstop-multiple to a positive count (4 is the default)"
@@ -3641,7 +3661,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             ingest_router.as_ref(),
             log_ingest_router.as_ref(),
             span_ingest_router.as_ref(),
-            config.max_queued_flushes,
+            &config,
         ),
     );
 
@@ -6068,7 +6088,217 @@ mod start_catalog_wiring_tests {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod pipeline_ingest_config_tests {
+    use ravel_ingest::IngestBudgetRefund;
+
     use super::*;
+
+    /// A config whose flush settings are resolved from `args` as `main.rs`
+    /// does it.
+    fn flush_config(args: &[&str]) -> (Cli, ServerConfig) {
+        let cli = <Cli as clap::Parser>::try_parse_from(
+            ["ravel-server", "--shards", "4"].iter().chain(args),
+        )
+        .expect("args parse");
+        let pair = cli.resolve_flush_concurrency().metrics_and_spans;
+        let config = ServerConfig {
+            shard_count: cli.shards,
+            max_inflight_flushes: pair.max_inflight_flushes,
+            max_inflight_flushes_per_tenant: cli.ingest_flush.max_inflight_flushes_per_tenant,
+            max_queued_flushes: pair.max_queued_flushes,
+            ingest_hold: cli.resolve_ingest_hold(),
+            ..startup_test_support::server_config(Mode::All)
+        };
+        (cli, config)
+    }
+
+    /// The permits, queue cap, per-tenant share and hold bound the metrics,
+    /// logs and span routers are built and watched with, in that order.
+    ///
+    /// The share of an unset flag is `ravel_ingest`'s own rule, which
+    /// `flush_share_resolves_and_validates` pins there and
+    /// `tests/flush_permits_by_signal_e2e.rs` observes on a server. The bound
+    /// is the one the detector compares with.
+    async fn resolved(config: &ServerConfig) -> [(u32, usize, usize, u64); 3] {
+        let store = Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let acks = || Arc::new(PendingAckBudget::new(0));
+        let configs = [
+            metrics_ingest_config(config),
+            log_ingest_config(config),
+            span_ingest_config(config),
+        ];
+        let metrics = Arc::new(IngestRouter::new(
+            configs[0],
+            store.clone(),
+            Signal::Metrics,
+            Arc::new(SystemClock),
+            acks(),
+        ));
+        let logs = Arc::new(LogIngestRouter::new(
+            configs[1],
+            store.clone(),
+            Arc::new(SystemClock),
+            acks(),
+        ));
+        let spans = Arc::new(SpanIngestRouter::new(
+            configs[2],
+            store,
+            Arc::new(SystemClock),
+            acks(),
+        ));
+        let sample = ingest_hold_sample_source(Some(&metrics), Some(&logs), Some(&spans), config)();
+        let permits = [
+            metrics.flush_permits(),
+            logs.flush_permits(),
+            spans.flush_permits(),
+        ];
+        drain_router(Some(metrics), "metrics").await;
+        drain_router(Some(logs), "log").await;
+        drain_router(Some(spans), "span").await;
+        std::array::from_fn(|i| {
+            configs[i].validate().expect("a valid router config");
+            (
+                permits[i],
+                configs[i].max_queued_flushes,
+                configs[i]
+                    .max_inflight_flushes_per_tenant
+                    .unwrap_or((permits[i] as usize - 1).max(1)),
+                ingest_hold::queued_flush_bound(
+                    config.ingest_hold.queued_flushes,
+                    sample.routers[i].cap,
+                ),
+            )
+        })
+    }
+
+    /// Each router's permits, queue cap, per-tenant share and hold bound at
+    /// four shards (ADR-5567 decision 2). The warnings of these rows are in
+    /// `tests/ingest_settings_startup_log.rs`.
+    #[tokio::test]
+    async fn flush_permits_resolve_per_signal() {
+        use config::FlushPermitsSource::{Default, Flag, FlagLogs};
+
+        const TODAY: (u32, usize, usize, u64) = (8, 8, 7, 32);
+        for (args, logs, others, sources) in [
+            (&[][..], TODAY, TODAY, (Default, Default)),
+            (
+                &["--max-inflight-flushes", "12"],
+                (12, 12, 11, 48),
+                (12, 12, 11, 48),
+                (Flag, Flag),
+            ),
+            (
+                &["--max-inflight-flushes-logs", "16"],
+                (16, 16, 15, 64),
+                TODAY,
+                (FlagLogs, Default),
+            ),
+            (
+                &[
+                    "--max-inflight-flushes",
+                    "12",
+                    "--max-inflight-flushes-logs",
+                    "16",
+                ],
+                (16, 16, 15, 64),
+                (12, 12, 11, 48),
+                (FlagLogs, Flag),
+            ),
+            (
+                &["--max-inflight-flushes-logs", "4"],
+                (4, 8, 3, 32),
+                TODAY,
+                (FlagLogs, Default),
+            ),
+            (
+                &[
+                    "--max-inflight-flushes-logs",
+                    "16",
+                    "--ingest-hold-queued-flushes",
+                    "32",
+                ],
+                (16, 16, 15, 32),
+                TODAY,
+                (FlagLogs, Default),
+            ),
+            (
+                &[
+                    "--max-inflight-flushes-logs",
+                    "16",
+                    "--max-queued-flushes",
+                    "24",
+                    "--ingest-hold-queued-flushes",
+                    "64",
+                ],
+                (16, 24, 15, 64),
+                (8, 24, 7, 64),
+                (FlagLogs, Default),
+            ),
+            (
+                &[
+                    "--max-inflight-flushes-logs",
+                    "16",
+                    "--ingest-hold-queued-flushes",
+                    "64",
+                ],
+                (16, 16, 15, 64),
+                (8, 8, 7, 64),
+                (FlagLogs, Default),
+            ),
+            (
+                &[
+                    "--max-inflight-flushes-logs",
+                    "16",
+                    "--max-inflight-flushes-per-tenant",
+                    "8",
+                ],
+                (16, 16, 8, 64),
+                (8, 8, 8, 32),
+                (FlagLogs, Default),
+            ),
+        ] {
+            let (cli, config) = flush_config(args);
+            cli.validate()
+                .unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert_eq!(resolved(&config).await, [others, logs, others], "{args:?}");
+            let flushes = cli.resolve_flush_concurrency();
+            assert_eq!(
+                (
+                    flushes.logs.permits_source,
+                    flushes.metrics_and_spans.permits_source
+                ),
+                sources,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// A share above the smallest permit count of the three routers is
+    /// refused, whichever router has it, and the refusal names that router.
+    #[test]
+    fn a_share_above_any_routers_permits_is_refused() {
+        for (logs_permits, share, named) in [
+            (
+                "16",
+                "9",
+                "metrics has 8 (the default), spans has 8 (the default).",
+            ),
+            ("4", "5", "logs has 4 (--max-inflight-flushes-logs '4')."),
+        ] {
+            let (cli, _) = flush_config(&[
+                "--max-inflight-flushes-logs",
+                logs_permits,
+                "--max-inflight-flushes-per-tenant",
+                share,
+            ]);
+            let err = cli.validate().expect_err("refused").to_string();
+            assert!(
+                err.contains(&format!(
+                    "--max-inflight-flushes-per-tenant '{share}' applies to every ingest router"
+                )) && err.contains(&format!("flush permits per shard of: {named}")),
+                "{err}"
+            );
+        }
+    }
 
     /// `ServerConfig::emit_declared_stat_aggregates` reaches the logs
     /// pipeline's `IngestConfig` and no other: the metrics and spans routers
@@ -6402,40 +6632,27 @@ mod shutdown_drain_tests {
         );
     }
 
-    /// ADR-3718, flush-backlog hold amendment: with no
-    /// `--ingest-hold-queued-flushes`, each router's hold bound is its own
-    /// queued-flush cap, shard count times `--max-queued-flushes`; at
-    /// `--shards 4` and the default 8 that is 32 for every router. The sampler
-    /// holds no router clone, so `drain_router` can still join the actors.
+    /// The hold detector's sampler holds no router clone, so `drain_router`
+    /// can still join the actors.
     #[tokio::test]
-    async fn ingest_hold_default_bound_is_shards_times_max_queued_flushes() {
-        let cli =
-            <crate::config::Cli as clap::Parser>::try_parse_from(["ravel-server", "--shards", "4"])
-                .expect("cli parses");
-        let max_queued_flushes = cli.resolve_flush_concurrency().max_queued_flushes;
-        assert_eq!(max_queued_flushes, 8);
-        assert_eq!(cli.resolve_ingest_hold().queued_flushes, None);
-        let ingest_config = IngestConfig {
-            shard_count: cli.shards,
-            max_queued_flushes: max_queued_flushes as usize,
-            ..IngestConfig::default()
-        };
+    async fn ingest_hold_sample_source_holds_no_router() {
+        let config = startup_test_support::server_config(Mode::All);
         let store = Arc::new(ravel_object_store::memory::MemoryStore::new());
         let router = Arc::new(IngestRouter::new(
-            ingest_config,
+            metrics_ingest_config(&config),
             store.clone(),
             Signal::Metrics,
             Arc::new(SystemClock),
             Arc::new(PendingAckBudget::new(0)),
         ));
         let log_router = Arc::new(LogIngestRouter::new(
-            ingest_config,
+            log_ingest_config(&config),
             store.clone(),
             Arc::new(SystemClock),
             Arc::new(PendingAckBudget::new(0)),
         ));
         let span_router = Arc::new(SpanIngestRouter::new(
-            ingest_config,
+            span_ingest_config(&config),
             store,
             Arc::new(SystemClock),
             Arc::new(PendingAckBudget::new(0)),
@@ -6445,20 +6662,22 @@ mod shutdown_drain_tests {
             Some(&router),
             Some(&log_router),
             Some(&span_router),
-            max_queued_flushes,
+            &config,
         );
-        let taken = sample();
+        // One shard, and a config with no logs pair: logs take the shared cap.
         assert_eq!(
-            taken.routers,
-            vec![
-                ingest_hold::RouterQueue {
-                    queued_flushes: 0,
-                    cap: 32,
-                };
-                3
-            ]
+            sample(),
+            ingest_hold::CongestionSample {
+                routers: vec![
+                    ingest_hold::RouterQueue {
+                        queued_flushes: 0,
+                        cap: 8,
+                    };
+                    3
+                ],
+                deferred_total: 0,
+            }
         );
-        assert_eq!(taken.deferred_total, 0);
         assert_eq!(Arc::strong_count(&router), 1);
         assert_eq!(Arc::strong_count(&log_router), 1);
         assert_eq!(Arc::strong_count(&span_router), 1);

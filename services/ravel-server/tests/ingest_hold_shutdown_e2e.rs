@@ -124,7 +124,7 @@ async fn start_test_server_with_detector(
 /// still succeeds with the detector sampling. It does not pin that the stop
 /// runs before rather than after the `drain_router` calls. A sample closure
 /// capturing a router `Arc` clone is pinned by the unit test
-/// `ingest_hold_default_bound_is_shards_times_max_queued_flushes` in
+/// `ingest_hold_sample_source_holds_no_router` in
 /// `src/lib.rs`, which checks each router's strong count.
 #[tokio::test]
 async fn shutdown_joins_shard_actors_with_the_detector_running() {

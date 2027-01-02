@@ -175,22 +175,24 @@ fn capture(log: &CapturedLog) -> tracing::subscriber::DefaultGuard {
 /// same 12 ticks while the server runs.
 #[tokio::test]
 async fn shutdown_ends_the_watch() {
-    let log = CapturedLog::default();
-    let _guard = capture(&log);
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-    let config = ServerConfig {
-        ingest_buffer_budget_limit: IngestByteBudgetLimit::Bounded(LIMIT),
-        ..support::config(Mode::Gateway)
-    };
-    let running = support::start(&store, config).await;
-    let base = format!("http://{}", running.http_addr);
+    for mode in [Mode::Gateway, Mode::All] {
+        let log = CapturedLog::default();
+        let _guard = capture(&log);
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let config = ServerConfig {
+            ingest_buffer_budget_limit: IngestByteBudgetLimit::Bounded(LIMIT),
+            ..support::config(mode)
+        };
+        let running = support::start(&store, config).await;
+        let base = format!("http://{}", running.http_addr);
 
-    assert_eq!(post(&base, "logs", logs_body(1, 20_000)).await, 429);
-    tick(1).await;
-    assert_eq!(log.lines(REFUSING).len(), 1, "a period is open");
-    support::stop(running).await;
-    tick(12).await;
-    assert_eq!(log.lines(ENDED), [] as [&str; 0]);
+        assert_eq!(post(&base, "logs", logs_body(1, 20_000)).await, 429);
+        tick(1).await;
+        assert_eq!(log.lines(REFUSING).len(), 1, "{mode:?}: a period is open");
+        support::stop(running).await;
+        tick(12).await;
+        assert_eq!(log.lines(ENDED), [] as [&str; 0], "{mode:?}");
+    }
 }
 
 #[tokio::test]

@@ -100,9 +100,11 @@ ADR-3718's benchmark defers triggers with its queue at its cap, and a deferral
 can also be a per-tenant share refusal (ADR-2708 D3). A router's queued count
 can exceed its cap with no backlog, since a tenant with no flush in flight on
 a shard, and a buffer past its memory or object backstop, spawn past the cap.
-A router's bound is its own queued-flush cap, its shard count times
-`--max-queued-flushes` (32 at the defaults of 4 <!-- pin: server:--shards --> shards and 8<!-- pin: server:--max-queued-flushes -->), unless `--ingest-hold-queued-flushes` is set, which replaces
-every router's bound. Routers are not summed against one bound: the
+A router's bound is its own queued-flush cap: its shard count times
+`--max-queued-flushes` or its flush permits per shard, whichever is larger (32 at the defaults of 4 <!-- pin: server:--shards --> shards, 8 <!-- pin: server:--max-queued-flushes --> queued flushes and 8 <!-- pin: server:--max-inflight-flushes --> permits).
+With `--max-inflight-flushes-logs 16` and four shards the bound of the logs
+router is 64 and the others keep 32. `--ingest-hold-queued-flushes`, when set,
+replaces every router's bound. Routers are not summed against one bound: the
 `ravel_ingest_queued_flushes` gauge is that sum, and a node ingesting several
 signals can carry more queued flushes than any one router's bound with no
 router over its own. A request that
@@ -1032,9 +1034,10 @@ stall.
 
 That makes `max_inflight_flushes` the per-shard flush **isolation** control,
 not only a memory/latency knob. The default on `ravel-server` is **8** <!-- pin: server:--max-inflight-flushes -->
-(ADR-2708 D3 and its flush slots amendment), and `max_inflight_flushes_per_tenant`
+for every router (ADR-2708 D3 and its flush slots amendment; "Permits for each
+signal" below has the flags), and `max_inflight_flushes_per_tenant`
 (`IngestConfig::max_inflight_flushes_per_tenant`,
-`--max-inflight-flushes-per-tenant`, default `max(1, N - 1)`<!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) -->, so 7) caps how
+`--max-inflight-flushes-per-tenant`, default `max(1, N - 1)`<!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> of the router's own N, so 7) caps how
 many flushes one tenant may have spawned and not yet finished on one shard. A size or age
 trigger for a tenant already at its share is refused through the same
 deferral path as the queued-flush cap below, and a tenant with no flush in
@@ -1124,6 +1127,54 @@ The queue of each shard is `ravel_ingest_shard_open_flushes` by
 `{mode, signal, shard}`, and the permits a shard has are
 `ravel_ingest_flush_permits` by `{mode, signal}` (both gauges).
 
+**Permits for each signal** (ADR-5567 decision 2). Two flags set the permits:
+
+- `--max-inflight-flushes` sets all three routers.
+- `--max-inflight-flushes-logs` (`RAVEL_MAX_INFLIGHT_FLUSHES_LOGS`) sets the
+  logs router alone, and wins over the first flag there. Unset, logs follow
+  `--max-inflight-flushes`.
+
+With neither, each router has the default of 8<!-- pin: server:--max-inflight-flushes -->. The other limits follow each
+router's own permits. Its queue cap is `--max-queued-flushes` or its permits,
+whichever is larger. Its per-tenant share is `max(1, N - 1)` unless
+`--max-inflight-flushes-per-tenant` is set, which applies to all three. The
+bound of the flush-backlog hold is the shard count times the queue cap, unless
+`--ingest-hold-queued-flushes` is set. At four shards, with the other flags
+unset:
+
+| Flags | Router | Permits | Queue cap | Share | Hold bound |
+|---|---|---|---|---|---|
+| none | all three | 8 | 8 | 7 | 32 |
+| `--max-inflight-flushes 12` | all three | 12 | 12 | 11 | 48 |
+| `--max-inflight-flushes-logs 16` | logs | 16 | 16 | 15 | 64 |
+| | metrics, spans | 8 | 8 | 7 | 32 |
+| `--max-inflight-flushes-logs 4` | logs | 4 | 8 | 3 | 32 |
+| | metrics, spans | 8 | 8 | 7 | 32 |
+
+A process that buffers ingest writes `ingest flush permits and head hold
+(ADR-3718) resolved` at INFO once at startup. For logs (`logs_...`) and for the
+other two signals (`metrics_spans_...`) it has these fields:
+
+- `permits`, and `permits_source`: `flag-logs`, `flag` (`--max-inflight-flushes`)
+  or `default`.
+- `queue_cap`, and `queue_cap_source`: `max-queued-flushes` when that flag's
+  value, set or default, is used, or `permits` when they raised it.
+- `refund_rule`: when a request's bytes leave the byte budget.
+- `hold_bound`: left out when the hold is off.
+
+The line also has `buffer_ceiling_bytes` (`--max-ingest-buffer-bytes`, or
+`unlimited`), `hold` (`on` or `off`), `max_wait_ms`, and
+`queued_flushes_override` (`--ingest-hold-queued-flushes`, or `unset`).
+
+Startup writes a WARN for each flag that raised a queue cap, with the flag and
+the routers. It also warns when the logs permits are set to 16 or more and
+`--ingest-hold-queued-flushes` is under the shard count times the logs queue
+cap. The hold counts running flushes too, so with such an override it can make
+writes wait, and refuse them, before the logs shards use their permits: the
+value to compare with is `logs_shards_times_queue_cap` in that line. Raise or
+drop the override to use all the permits. With the hold off
+(`--ingest-hold-max-wait 0`) that warning is not written.
+
 An arrival flush (`FlushTrigger::Arrival`, "Shard actor" above) takes the
 same shard permit inside its spawned task as every other flush. It is exempt
 from the queued-flush cap and from the per-tenant share by construction, not
@@ -1153,8 +1204,12 @@ loader drives one tenant, so it sets the share to the permit count. `0` is
 rejected at the CLI edge (`Cli::validate` on the server, a typed
 `LoadError::Setup` on the loader): it would deadlock every
 flush, since a shard could never acquire a permit to run one. On the server
-`--max-inflight-flushes-per-tenant 0` is rejected for the same reason, and a
-share above `--max-inflight-flushes` is rejected because it could never bind.
+`--max-inflight-flushes-logs 0` is rejected too. `--max-inflight-flushes-per-tenant
+0` is rejected because every trigger would be deferred. A share above the
+smallest permit count of the three routers is rejected, because on that router
+it could never bind: the message names the router, its permits and the share.
+So a share of 9 needs `--max-inflight-flushes 9` or more, and raising the logs
+permits alone does not allow it.
 
 A permit grant also bounds the flush's deadline by its pinned ingest hour `H`:
 the deadline is `min(now, end(H)) + max_flush_lifetime`. A flush granted past
@@ -2663,9 +2718,9 @@ waiting for their ack.
 | max in-flight ingest requests (process-wide) | 1024 <!-- pin: server:--max-inflight-ingest-requests --> (`--max-inflight-ingest-requests`, 0 = unlimited) |
 | max pending strict acks (process-wide, one budget shared by the three routers) | 8,192 <!-- pin: server:--max-pending-strict-acks --> (`--max-pending-strict-acks`, `RAVEL_MAX_PENDING_STRICT_ACKS`: the in-flight ingest ceiling times eight, 0 = unlimited, refused above the tokio semaphore maximum) |
 | max ingest buffer bytes (process-wide, all signals) | 512 MiB <!-- pin: server:--max-ingest-buffer-bytes --> (`--max-ingest-buffer-bytes`, 0 = unlimited) |
-| max_inflight_flushes (per shard, all three pipelines) | 8 <!-- pin: server:--max-inflight-flushes --> on `ravel-server`, 4 <!-- pin: cli:load:--max-inflight-flushes --> on `ravel-cli load` (`--max-inflight-flushes`, rejects 0) |
-| max_inflight_flushes_per_tenant (per shard and tenant, all three pipelines) | `max(1, N - 1)` on `ravel-server`, so 7 (`--max-inflight-flushes-per-tenant`, rejects 0 and values above `--max-inflight-flushes`); N on `ravel-cli load` <!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> |
-| max_queued_flushes (per shard, all three pipelines) | 8 <!-- pin: server:--max-queued-flushes --> (`--max-queued-flushes`, `RAVEL_MAX_QUEUED_FLUSHES`, rejects 0; a `max_inflight_flushes` above it raises the effective cap to match, with a warning; floored at 1 in `IngestConfig`; a buffer over its memory backstop spawns past the cap) |
+| max_inflight_flushes (per shard, all three pipelines) | 8 <!-- pin: server:--max-inflight-flushes --> on `ravel-server`, 4 <!-- pin: cli:load:--max-inflight-flushes --> on `ravel-cli load` (`--max-inflight-flushes`, rejects 0; on `ravel-server`, `--max-inflight-flushes-logs`, `RAVEL_MAX_INFLIGHT_FLUSHES_LOGS`, sets the logs pipeline alone) |
+| max_inflight_flushes_per_tenant (per shard and tenant, all three pipelines) | `max(1, N - 1)` of each pipeline's N on `ravel-server`, so 7 (`--max-inflight-flushes-per-tenant`, rejects 0 and values above the smallest permit count of the three pipelines); N on `ravel-cli load` <!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> |
+| max_queued_flushes (per shard, all three pipelines) | 8 <!-- pin: server:--max-queued-flushes --> (`--max-queued-flushes`, `RAVEL_MAX_QUEUED_FLUSHES`, rejects 0; a `max_inflight_flushes` above it raises that pipeline's effective cap to match, with a warning; floored at 1 in `IngestConfig`; a buffer over its memory backstop spawns past the cap) |
 | adaptive_flush_delay (metrics pipeline only) | off (`--adaptive-flush-delay`) <!-- pin-allow: no manifest key: server:--adaptive-flush-delay is a switch, which has no manifest row --> |
 | idle-tenant state TTL (process-wide) | 1 h <!-- pin: server:--idle-tenant-state-ttl --> (`--idle-tenant-state-ttl`, 0 = disabled) |
 
@@ -2807,10 +2862,10 @@ at that count, so permits above it are unreachable. The loader takes the
 `IngestConfig` default of 8<!-- pin: const:load.max_queued_flushes -->, above `--max-inflight-flushes`'s default of 4<!-- pin: cli:load:--max-inflight-flushes -->,
 so it does not bind there (`--pipeline-depth` is derived from the object
 geometry when unset, so the per-shard window is the one that
-binds at the defaults); `ravel-server` raises the effective
-`--max-queued-flushes` to match a larger `--max-inflight-flushes`, with a
-warning naming both numbers, rather than let the difference read as
-backpressure.
+binds at the defaults); `ravel-server` raises a router's effective queue cap
+to match a larger permit count (`--max-inflight-flushes`,
+`--max-inflight-flushes-logs`), with a warning naming both numbers, rather than
+let the difference read as backpressure.
 
 Because that term is a `min`, neither window alone changes anything, which is
 measured rather than argued: on a 16-batch single-shard fixture with a 40ms
