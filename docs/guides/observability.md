@@ -399,7 +399,7 @@ more. Each attempt of ingest's own retry loop is a call of its own.
 | `open_ms` | How long the call was open. |
 | `requests` | HTTP requests the call sent, the same count that it added to that counter. |
 | `outcome` | `ok`, `error`, or `deadline` when the flush deadline cut the call off. |
-| `left_out` | Lines dropped since the last one written. A signal writes at most 20 of these lines in any one second, over all its shards. |
+| `left_out` | Lines dropped since the last one written. An ingest process writes at most 20 of these lines for each signal in any one second, over all its shards. |
 
 `flush committed`, at `DEBUG`, is written once for each flush whose publish of
 the commit record succeeded. An abandoned flush does not write it, not even one
