@@ -37,6 +37,7 @@ use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::TenantPutAttribution;
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
+use crate::flush_requests::{FlushPut, FlushStoreRequestCounters, FlushStoreRequestsSnapshot};
 use crate::generation::HandBackReason;
 use crate::metrics::{FlushTrigger, ShardSkew, ShardSkewStats};
 
@@ -275,6 +276,9 @@ pub struct SpanIngestMetrics {
     /// Data objects put and their body bytes, by flush trigger (ADR-5559
     /// decision 3). Data-PUT time, unlike `flushes_by_*`.
     data_puts: DataPutCounters,
+    /// HTTP requests of the flushes' data and commit calls (ADR-5567 task 1b),
+    /// added when a call ends.
+    flush_store_requests: FlushStoreRequestCounters,
 }
 
 /// Point-in-time copy of [`SpanIngestMetrics`] for scraping. See the
@@ -430,6 +434,10 @@ pub struct SpanIngestMetricsSnapshot {
     /// that put them (ADR-5559 decision 3). A flush abandoned before its data
     /// PUT, or whose data PUT failed, is not in it.
     pub data_puts: DataPutsSnapshot,
+    /// HTTP requests sent by the flushes' data and commit calls, store client
+    /// retries included (ADR-5567 task 1b). A call is added when it returns or
+    /// is cut off at the flush deadline.
+    pub flush_store_requests: FlushStoreRequestsSnapshot,
 }
 
 impl SpanIngestMetrics {
@@ -580,6 +588,12 @@ impl SpanIngestMetrics {
     /// One data object of `object_bytes` put by a flush `trigger` opened.
     pub(crate) fn record_data_put(&self, trigger: FlushTrigger, object_bytes: u64) {
         self.data_puts.record(trigger, object_bytes);
+    }
+
+    /// One attempt of a flush's `put` call ended after `requests` HTTP
+    /// requests.
+    pub(crate) fn record_flush_store_requests(&self, put: FlushPut, requests: u64) {
+        self.flush_store_requests.record(put, requests);
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -893,6 +907,7 @@ impl SpanIngestMetrics {
             pending_ack_shed: 0,
             acked_rows: self.acked_rows.snapshot(),
             data_puts: self.data_puts.snapshot(),
+            flush_store_requests: self.flush_store_requests.snapshot(),
         }
     }
 }

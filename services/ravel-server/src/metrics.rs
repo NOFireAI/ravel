@@ -11,13 +11,13 @@
 //! # Label allowlist
 //!
 //! [`Label`] is the only way to attach a label to a rendered sample, and it
-//! renders exactly thirty-one label keys (a build with the `agents` feature adds
+//! renders exactly thirty-two label keys (a build with the `agents` feature adds
 //! `list` and `cap`):
 //! `tenant_hash`, `signal`, `mode`, `op`, `error_kind`, `workload_class`,
 //! `level`, `reason`, `shard`, `cache`, `tier`, `intent`, `kind`, `outcome`,
 //! `allocator`, `stat`, `component`, `class`, `carrier`, `gate`, `site`,
 //! `worker`, `family`, `variant`, `phase`, `source`, `cause`, `stage`,
-//! `ack_mode`, `task`, and `sent` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
+//! `ack_mode`, `task`, `sent`, and `put` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
 //! admission-rejection family and reused by ADR-0059 section 2 for the scrub
 //! seal-divergence family, `shard` added by ADR-1692 decision 2 as the ninth
 //! key for the per-shard ingest-skew family, `cache` to split the read-cache
@@ -47,9 +47,10 @@
 //! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
 //! decision 2 for the acknowledgement counter, and `task` added by ADR-5559
 //! decision 1 for the per-operation store counters, and `sent` added by issue
-//! #5567 for the store request histogram). The keys come from
-//! sixty-eight `Label` variants, seventy-one in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and seventy-two in a `flight-sql` build,
+//! #5567 for the store request histogram, and `put` added by issue #5998 for
+//! the flush request counter). The keys come from
+//! sixty-nine `Label` variants, seventy-two in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and seventy-three in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -110,10 +111,11 @@ use axum::routing::get;
 use ravel_cache::CacheMetricsSnapshot;
 use ravel_catalog::Catalog;
 use ravel_ingest::{
-    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, HandBackReason,
-    IngestMetricsSnapshot, IngestRouter, LatencyHistogramSnapshot, LogIngestMetricsSnapshot,
-    LogIngestRouter, LogLatencySnapshot, ProvisioningReadCause, SpanIngestMetricsSnapshot,
-    SpanIngestRouter, StrictAckPhase, TenantPutAttribution, TenantUsage,
+    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, FlushPut,
+    FlushStoreRequestsSnapshot, HandBackReason, IngestMetricsSnapshot, IngestRouter,
+    LatencyHistogramSnapshot, LogIngestMetricsSnapshot, LogIngestRouter, LogLatencySnapshot,
+    ProvisioningReadCause, SpanIngestMetricsSnapshot, SpanIngestRouter, StrictAckPhase,
+    TenantPutAttribution, TenantUsage,
 };
 use ravel_maintain::ScrubLevel;
 use ravel_maintain::UnreadableReason;
@@ -595,6 +597,11 @@ pub enum Label {
     /// owned by `ravel_ingest`, which also owns the spelling. Shares the
     /// `cause` key with `ProvisioningReadCause`.
     AckedLossCause(ravel_ingest::AckedLossCause),
+    /// Which of a flush's two store calls sent a request
+    /// (`ravel_ingest::FlushPut`, ADR-5567 task 1b): `data` or `commit`. A
+    /// closed enum owned by `ravel_ingest`, which also owns the spelling. The
+    /// only variant with the `put` key.
+    FlushPut(FlushPut),
     /// The rule that refused a merge of small columnar pieces in a log shard
     /// buffer (`ravel_ingest::PieceMergeRefusal`). A closed enum owned by
     /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
@@ -926,6 +933,7 @@ impl Label {
             Label::LogsDirectFallbackReason(_) => "reason",
             Label::LinesRefusedReason(_) => "reason",
             Label::AckedLossCause(_) => "cause",
+            Label::FlushPut(_) => "put",
             Label::PieceMergeRefusal(_) => "reason",
             Label::CountIndexOutcome(_) => "reason",
             Label::AckMode(_) => "ack_mode",
@@ -1017,6 +1025,7 @@ impl Label {
             Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
             Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
             Label::AckedLossCause(cause) => cause.as_str().to_string(),
+            Label::FlushPut(put) => put.as_str().to_string(),
             Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
             Label::CountIndexOutcome(outcome) => outcome.name().to_string(),
             Label::AckMode(mode) => mode.as_str().to_string(),
@@ -1654,6 +1663,9 @@ pub struct IngestPipelineSnapshot {
     /// the adaptive one included, which stays zero for logs and spans.
     pub data_puts: DataPutsSnapshot,
     pub put_retries: u64,
+    /// HTTP requests sent by the flushes' data and commit calls (ADR-5567 task
+    /// 1b). Carried for every signal.
+    pub flush_store_requests: FlushStoreRequestsSnapshot,
     pub abandoned_retry_exhausted: u64,
     /// Flushes abandoned by their flush-open deadline while queued for a
     /// `max_inflight_flushes` permit, before any store call (issue #1739).
@@ -1920,6 +1932,7 @@ impl IngestPipelineSnapshot {
             flushes_manual: snapshot.flushes_manual,
             data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
+            flush_store_requests: snapshot.flush_store_requests,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
             abandoned_hour_bound: snapshot.abandoned_hour_bound,
@@ -1989,6 +2002,7 @@ impl IngestPipelineSnapshot {
             flushes_manual: snapshot.flushes_manual,
             data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
+            flush_store_requests: snapshot.flush_store_requests,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
             abandoned_hour_bound: snapshot.abandoned_hour_bound,
@@ -2057,6 +2071,7 @@ impl IngestPipelineSnapshot {
             flushes_manual: snapshot.flushes_manual,
             data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
+            flush_store_requests: snapshot.flush_store_requests,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
             abandoned_hour_bound: snapshot.abandoned_hour_bound,
@@ -2383,6 +2398,36 @@ fn render_data_put_families(out: &mut String, mode: Mode, pipelines: &[IngestPip
     }
 }
 
+/// `ravel_ingest_flush_store_requests_total` (ADR-5567 task 1b), one sample per
+/// pipeline and [`FlushPut`], zeros included.
+fn render_flush_store_requests(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
+    const NAME: &str = "ravel_ingest_flush_store_requests_total";
+    write_header(
+        out,
+        NAME,
+        "HTTP requests sent inside the flushes' store calls, by signal and by put: data is the \
+         PUT of the data object, commit the publish of the commit record, with the read of the \
+         stored record when its PUT finds the key taken. Requests, not calls: the store client's \
+         own retries are in it. A call is added when it ends, a call cut off at the flush \
+         deadline included.",
+        "counter",
+    );
+    for pipeline in pipelines {
+        for put in FlushPut::ALL {
+            write_sample(
+                out,
+                NAME,
+                &[
+                    Label::Mode(mode),
+                    Label::Signal(pipeline.signal),
+                    Label::FlushPut(put),
+                ],
+                pipeline.flush_store_requests.of(put),
+            );
+        }
+    }
+}
+
 fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
     fn labels(mode: Mode, signal: Signal) -> [Label; 2] {
         [Label::Mode(mode), Label::Signal(signal)]
@@ -2508,6 +2553,8 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             pipeline.put_retries,
         );
     }
+
+    render_flush_store_requests(out, mode, pipelines);
 
     write_header(
         out,
@@ -13913,6 +13960,7 @@ mod tests {
             Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
             Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
             Label::AckedLossCause(ravel_ingest::AckedLossCause::ALL[0]),
+            Label::FlushPut(FlushPut::Data),
             Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
             Label::CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome::Covered),
             Label::AckMode(crate::ingest_mode::AckMode::Buffered),
@@ -14005,6 +14053,7 @@ mod tests {
                 Label::LogsDirectFallbackReason(_) => "reason",
                 Label::LinesRefusedReason(_) => "reason",
                 Label::AckedLossCause(_) => "cause",
+                Label::FlushPut(_) => "put",
                 Label::PieceMergeRefusal(_) => "reason",
                 Label::CountIndexOutcome(_) => "reason",
                 Label::AckMode(_) => "ack_mode",
@@ -14149,6 +14198,9 @@ mod tests {
                 "reason",
                 // AckedLossCause (ADR-5479 decision 5) reuses the `cause` key.
                 "cause",
+                // FlushPut (ADR-5567 task 1b) is the thirty-second key, for the
+                // flush request counter only.
+                "put",
                 // PieceMergeRefusal (issue #5304) reuses the `reason` key.
                 "reason",
                 // CountIndexOutcome (ADR-5255 decision 12) reuses the `reason`
@@ -14169,18 +14221,18 @@ mod tests {
              `component`, ADR-0071's `class` (issue #1722), ADR-0873 decision 2's `carrier`, \
              ADR-1702 decision 11's `gate`/`site`/`worker`, ADR-1746's `family`, ADR-2993's \
              `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, \
-             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, issue #5567's `sent`, and issue #1686's `level` reuse by `ScrubLevel`"
+             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, issue #5567's `sent`, issue #5998's `put`, and issue #1686's `level` reuse by `ScrubLevel`"
         );
         assert_eq!(
             one_of_each.len(),
-            68,
-            "exactly 68 label variants every build has, 31 distinct keys (sql adds DdlKind, \
+            69,
+            "exactly 69 label variants every build has, 32 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
             keys.iter().collect::<HashSet<_>>().len(),
-            31,
-            "exactly 31 distinct keys"
+            32,
+            "exactly 32 distinct keys"
         );
     }
 
@@ -15981,6 +16033,52 @@ mod tests {
             .filter(|line| line.starts_with("ravel_ingest_data_put"))
             .collect();
         assert_eq!(rendered, expected);
+    }
+
+    /// ADR-5567 task 1b: each signal's two counts reach their own sample. The
+    /// six figures are distinct and come from the ingest crate's snapshots.
+    #[test]
+    fn flush_store_requests_render_by_signal_and_put() {
+        let requests = |data, commit| FlushStoreRequestsSnapshot { data, commit };
+        let mut body = String::new();
+        render_ingest_family(
+            &mut body,
+            Mode::Gateway,
+            &[
+                IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot {
+                    flush_store_requests: requests(1, 2),
+                    ..Default::default()
+                }),
+                IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot {
+                    flush_store_requests: requests(3, 4),
+                    ..Default::default()
+                }),
+                IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot {
+                    flush_store_requests: requests(5, 6),
+                    ..Default::default()
+                }),
+            ],
+        );
+        let family = "ravel_ingest_flush_store_requests_total";
+        assert_eq!(
+            body.matches(&format!("# TYPE {family} counter\n")).count(),
+            1
+        );
+        let rendered: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix(family))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "{mode=\"gateway\",signal=\"metrics\",put=\"data\"} 1",
+                "{mode=\"gateway\",signal=\"metrics\",put=\"commit\"} 2",
+                "{mode=\"gateway\",signal=\"logs\",put=\"data\"} 3",
+                "{mode=\"gateway\",signal=\"logs\",put=\"commit\"} 4",
+                "{mode=\"gateway\",signal=\"spans\",put=\"data\"} 5",
+                "{mode=\"gateway\",signal=\"spans\",put=\"commit\"} 6",
+            ]
+        );
     }
 
     /// Issue #4363: a buffer dropped after `max_flush_lifetime` on an

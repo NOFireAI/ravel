@@ -22,6 +22,7 @@ mod data_puts;
 mod deferral;
 mod delta;
 mod error;
+mod flush_requests;
 mod flush_share;
 mod format_floor;
 mod generation;
@@ -76,6 +77,7 @@ pub use config::{
 pub use data_puts::{DataPutTotals, DataPutsSnapshot};
 pub use delta::DeltaRefusal;
 pub use error::WriteError;
+pub use flush_requests::{FlushPut, FlushStoreRequestsSnapshot};
 pub use format_floor::{
     BelowFormatFloor, FloorAboveWriter, FloorAdmission, FormatFamily, FormatFloorFamilySnapshot,
     FormatFloorMetrics, FormatFloorPolicy, global_metrics as format_floor_metrics,

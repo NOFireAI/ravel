@@ -2929,6 +2929,17 @@ Counters recorded today:
   that trigger. Exported as `ravel_ingest_data_puts_by_size_total` and
   `ravel_ingest_data_put_bytes_by_size_total`, and the same two names for each
   other trigger, by `{mode, signal}`.
+- `flush_store_requests`: HTTP requests sent inside a flush's two store calls,
+  one count for the PUT of the data object and one for the publish of the commit
+  record (ADR-5567, task 1b). Each attempt of ingest's own retry loop runs its
+  store call under a request tally of its own, and the tally is added when the
+  race of that call against the flush deadline ends, so a call that failed or
+  was cut off is counted too. The store client's retries inside a call are in
+  it, and so is the read of the stored record after an `AlreadyExists` on the
+  commit PUT. The activation check before an attempt and the backoff after it
+  are outside the tally. A store that sends no HTTP request leaves both counts
+  at 0. Exported as `ravel_ingest_flush_store_requests_total` by
+  `{mode, signal, put}`, with `put` `data` or `commit`.
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
   result for: the job, or one of a log flush's page jobs, panicked, or the
   runtime cancelled it while shutting down. Nothing is stored and the buffered rows are dropped. Such a flush is
