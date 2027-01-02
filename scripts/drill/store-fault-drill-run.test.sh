@@ -272,19 +272,19 @@ PY
 check() {
   local want=$1 text=$2 name=$3 code=0
   shift 3
-  "$@" > "$TMP/out" 2>&1 || code=$?
-  if [ "$code" -eq "$want" ] && grep -qF -- "$text" "$TMP/out"; then
+  "$@" > "$W/out" 2>&1 || code=$?
+  if [ "$code" -eq "$want" ] && grep -qF -- "$text" "$W/out"; then
     ok "$name"
   else
     bad "$name: exit $code, want $want with \"$text\""
-    head -40 "$TMP/out" | cut -c1-300 | sed 's/^/     /'
+    head -40 "$W/out" | cut -c1-300 | sed 's/^/     /'
   fi
 }
 also() {
-  if grep -qF -- "$2" "${3:-$TMP/out}"; then ok "$1"; else bad "$1: no \"$2\""; fi
+  if grep -qF -- "$2" "${3:-$W/out}"; then ok "$1"; else bad "$1: no \"$2\""; fi
 }
 not_also() {
-  if grep -qF -- "$2" "${3:-$TMP/out}"; then bad "$1: there is \"$2\""; else ok "$1"; fi
+  if grep -qF -- "$2" "${3:-$W/out}"; then bad "$1: there is \"$2\""; else ok "$1"; fi
 }
 same() {
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: \"$2\" and not \"$3\""; fi
@@ -305,7 +305,7 @@ record() {
 }
 new() {
   runs=$((runs + 1))
-  D="$TMP/record$runs"
+  D="$W/record$runs"
 }
 # converted CODE TEXT NAME CELL: the real converter reads the directory as that of
 # each of the three servers of CELL today.
@@ -336,7 +336,6 @@ also "  stamp.json has the startup line of the performance settings" 'performanc
 also "  and the one of the permits" 'logs_refund_rule=request' "$D/raw/stamp.json"
 also "  and the images" '"server_image": "r/server@sha256:0000' "$D/raw/stamp.json"
 absent "  a load generator that counts no answers gives no writer-answers.json" "$D/raw/writer-answers.json"
-CANNED=$D
 
 new
 check 0 "recorded $D/raw" "a cell with no fault is recorded" record '[]' pass --length-s=60
@@ -431,7 +430,376 @@ new
 check 64 "--warmup-s is under the 30 scrapes" "a warm-up under the quiet check's 30 scrapes" record "$N1" pass --warmup-s=29
 }
 
-recorder_cases
+# --- The driver --------------------------------------------------------------
+
+mkdir "$TMP/bin"
+printf '#!/bin/sh\nexec python3 -S "%s" "$@"\n' "$TMP/kubectl.py" > "$TMP/bin/kubectl"
+chmod +x "$TMP/bin/kubectl"
+# A kubectl that keeps its objects as files under $FAKE, and each call as a line
+# of $FAKE/calls. A recorder that is started in a pod is the real one in fake.py,
+# with the world changed by $FAKE_EDIT. With $FAKE_CANNED it is a copy of that raw
+# directory. $FAKE_FAILS is a pattern of the calls that fail, and $FAKE_SIGNAL the
+# signal that the driver gets while the first recorder runs.
+cat > "$TMP/kubectl.py" << 'PY'
+import json, os, re, shutil, signal, sys, time
+
+fake, here = os.environ["FAKE"], os.path.dirname(os.path.realpath(__file__))
+assert sys.argv[1:5] == ["--context", "gke_p_z_c", "--namespace", "drill"], sys.argv
+verb, *args = sys.argv[5:]
+objects = os.path.join(fake, "objects")
+stdin = sys.stdin.read() if verb == "create" else ""
+
+def note(text):
+    with open(os.path.join(fake, "calls"), "a") as f:
+        f.write(text + "\n")
+    if os.environ.get("FAKE_FAILS") and re.search(os.environ["FAKE_FAILS"], text):
+        sys.exit("fake kubectl: refused")
+
+def steps(more=0):
+    path = os.path.join(fake, "steps")
+    number = int(open(path).read()) if os.path.exists(path) else 0
+    if more:
+        with open(path, "w") as f:
+            f.write(str(number + more))
+    return number + more
+
+if verb == "create":
+    assert args == ["-f", "-"], args
+    for text in [stdin] if stdin.startswith("{") else stdin.split("\n---\n"):
+        if stdin.startswith("{"):
+            one = json.loads(stdin)
+            kind, name = one["kind"].lower(), one["metadata"]["name"]
+            with open(os.path.join(fake, "rules"), "a") as f:
+                f.write(one["data"]["rules.json"] + "\n")
+            assert one["data"]["bands.toml"] == open(os.environ["FAKE_BANDS"]).read()
+            steps(1)
+        else:
+            kind, name = re.search(r"^kind: (\w+)$", text, re.M)[1].lower(), re.search(r'^  name: "?([a-z0-9-]+)"?$', text, re.M)[1]
+        with open(os.path.join(objects, kind + "." + name), "x") as f:
+            f.write(text)
+        shutil.copyfile(os.path.join(objects, kind + "." + name), os.path.join(fake, "made." + name))
+        note("create %s %s" % (kind, name))
+elif verb == "get":
+    assert args[0] == "pod" and args[-2:] == ["-o", "json"], args
+    items = []
+    for name in args[1:-2]:
+        assert os.path.exists(os.path.join(objects, "pod." + name)), name
+        phase = os.environ.get("FAKE_PHASE", "Running")
+        items.append({"metadata": {"name": name}, "status": {"phase": phase, "podIP": "10.0.%d.%s" % ("writer" in name, name[-1]),
+                                                             "containerStatuses": [{"state": {"running": {}}}] * 3}})
+    print(json.dumps({"kind": "List", "items": items}))
+elif verb == "logs":
+    print("qualify: the store refused the request")
+elif verb == "delete":
+    note("delete " + " ".join(args))
+    if "-l" in args:
+        gone = [name for name in os.listdir(objects) if name.startswith(args[0] + ".") and
+                "store-fault-drill" in open(os.path.join(objects, name)).read()]
+    else:
+        gone = [args[0] + "." + name for name in args[1:] if not name.startswith("--")]
+    for name in gone:
+        os.unlink(os.path.join(objects, name))
+elif verb == "exec":
+    pod, command = args[0], args[args.index("--") + 1:]
+    assert os.path.exists(os.path.join(objects, "pod." + pod)), pod
+    own = os.path.join(fake, "pods", pod)
+    if command[0] == "tar":
+        assert command == ["tar", "-czf", "-", "-C", "/raw/out", "."], command
+        note("exec %s tar" % pod)
+        os.execvp("tar", ["tar", "-czf", "-", "-C", os.path.join(own, "raw"), "."])
+    note("exec %s recorder %s" % (pod, " ".join(command[2:])))
+    if os.environ.get("FAKE_SIGNAL"):
+        if pod.endswith("-1"):
+            os.kill(os.getppid(), getattr(signal, os.environ["FAKE_SIGNAL"]))
+        time.sleep(20)
+    if os.environ.get("FAKE_CANNED"):
+        shutil.copytree(os.environ["FAKE_CANNED"], os.path.join(own, "raw"))
+        sys.exit(0)
+    number = steps()
+    os.environ["FAKE_STEP"] = str(number)
+    rules = open(os.path.join(fake, "rules")).read().splitlines()[number - 1]
+    os.execvp("python3", ["python3", os.path.join(here, "fake.py"), own, rules, os.environ.get("FAKE_EDIT", "pass"), *command[2:]])
+else:
+    sys.exit("fake kubectl: %s" % verb)
+PY
+
+cat > "$TMP/flags" << 'EOF'
+# Of a start with no --gcs-endpoint.
+--cache-max-bytes=7516192768
+--logs-fetch-policy=cost-based
+
+--store-get-concurrency=128
+--sql-partition-count=128
+EOF
+cat > "$TMP/writer.yaml" << 'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{POD_NAME}}"
+spec:
+  containers:
+    - name: generator
+      env: [{name: TOKEN, value: "not-to-be-shown"}]
+      args: ["--target={{SERVER_IP}}:4317", "--system={{SYSTEM}}"]
+EOF
+
+# A new fake cluster, $FAKE, with one pod that is not the driver's and has the
+# label of its pods. $OUT is the driver's --out.
+cluster() {
+  runs=$((runs + 1))
+  export FAKE="$W/cluster$runs"
+  OUT="$W/out$runs"
+  mkdir -p "$FAKE/objects" "$FAKE/pods"
+  printf 'kind: Pod\nmetadata:\n  name: store-fault-drill-of-another\n  labels:\n    app.kubernetes.io/name: store-fault-drill\n' \
+    > "$FAKE/objects/pod.store-fault-drill-of-another"
+  : > "$FAKE/calls"
+}
+# drive CELLS ARMS [ARGUMENT...]. A later argument takes the place of an earlier.
+drive() {
+  local cells=$1 arms=$2
+  shift 2
+  PATH="$TMP/bin:$PATH" python3 "$HERE/store-fault-drill-run.py" --context gke_p_z_c --namespace drill --bands "$BANDS" \
+    --bands-sha256 "$SHA" --cells "$cells" --arms "$arms" --out "$OUT" "${IMAGES[@]}" --bucket drill-b1 --bucket drill-b2 \
+    --bucket drill-b3 --node-selector example.com/pool=n1 --node-selector example.com/pool=n2 \
+    --node-selector example.com/pool=n3 --service-account drill-sa --tenant-token-secret drill-tokens \
+    --tenant-prefix t/0123456789abcdef0123456789abcdef/ --writer-manifest "$TMP/writer.yaml" --writer-metrics-port 9100 \
+    --server-flags-file "$TMP/flags" --seed 5567 "$@"
+}
+started() { grep -c '^create configmap ' "$FAKE/calls" || true; }
+cleaned() {
+  same "  what it made is deleted, and the pod of another is not" "$(cd "$FAKE/objects" && echo *)" "pod.store-fault-drill-of-another"
+}
+
+run_cases() {
+echo "# the driver: a run"
+cluster
+# 180 MB is inside the band of both arms.
+check 0 "PASS: cells N1, arms today, after" "two steps are run and the checker's 0 comes through" drive N1 today,after
+also "  and its last line says so" "the run ends with 0"
+same "  each step is run once" "$(started)" 2
+cleaned
+same "  the load generators go first" "$(sed -n 's/^delete \([a-z]*\) store-fault-drill-[0-9a-f]*-1-\([a-z]*\)\b.*/\1 \2/p' "$FAKE/calls" | tr '\n' ' ')" \
+  "pod writer pod server configmap config "
+same "  the load generator's address reaches the recorder" \
+  "$(grep -c 'exec .*-1-server-2 recorder .*--writer=http://10.0.1.2:9100/metrics --system=drill-2 ' "$FAKE/calls")" 1
+same "  the rule and the permits of each arm do too" \
+  "$(sed -n 's/^exec .*-server-1 recorder .*\(--expect-refund=[a-z]* --expect-logs-permits=[0-9]*\).*/\1/p' "$FAKE/calls" | tr '\n' ' ')" \
+  "--expect-refund=request --expect-logs-permits=8 --expect-refund=piece --expect-logs-permits=16 "
+if grep -rqF not-to-be-shown "$OUT" "$W/out"; then bad "  the load generator's manifest is not kept"; else ok "  the load generator's manifest is not kept"; fi
+same "  an interrupted or finished run leaves no archive" "$(find "$OUT" -name '*.tar.gz' | wc -l | tr -d ' ')" 0
+check 64 "$OUT exists, and --resume was not given" "an --out that exists" drive N1 today,after
+check 0 "SKIP N1 after only, it is complete" "--resume runs no complete step" drive N1 today,after --resume
+same "  none at all here" "$(started)" 2
+check 64 "--resume: seed is not that of" "--resume with another argument" drive N1 today,after --resume --seed 1
+
+for server in 1 2 3; do
+  made="$FAKE/made.$(sed -n "s/^create pod \(.*-2-server-$server\)$/\1/p" "$FAKE/calls")"
+  if grep -qF "\"--gcs-bucket=drill-b$server\"" "$made" && grep -qF "\"example.com/pool\": \"n$server\"" "$made"; then
+    ok "  server $server has its bucket and its node"
+  else
+    bad "  server $server has its bucket and its node"
+  fi
+done
+also "  the server's flags are those of the file and of the arm" '"--ingest-budget-refund=piece",' "$made"
+also "  on one line for the file's" \
+  '"--cache-max-bytes=7516192768", "--logs-fetch-policy=cost-based", "--store-get-concurrency=128", "--sql-partition-count=128"' "$made"
+also "  the store is behind the proxy" '"--gcs-endpoint=http://127.0.0.1:9000"' "$made"
+not_also "  the pod has no limit" "limits" "$made"
+same "  one container mounts the container logs, read-only" \
+  "$(grep -A3 -- '- name: container-logs' "$made" | grep -c 'readOnly: true')" 1
+
+}
+
+verdict_cases() {
+echo "# the driver: the exit codes"
+cluster
+FAKE_EDIT='w.peak = 100 * MB' check 1 "FAIL: cells N1, arms today" "the checker's 1 comes through" drive N1 today
+same "  a miss is not run again" "$(started)" 1
+cluster
+FAKE_EDIT='w.upstream_errors = int(server == 2)' check 3 "VOID: cells N1, arms today" "the checker's 3 comes through" drive N1 today
+also "  the void step is run once more" "VOID N1 today only, it is run once more"
+same "  and not a third time" "$(started)" 2
+same "  on all three servers" "$(grep -c -- '-2-server-[123] recorder' "$FAKE/calls")" 3
+same "  both raw directories are kept" "$(cd "$OUT/steps/N1/today/only" && echo */*/metrics.prom)" \
+  "attempt-1/1/metrics.prom attempt-1/2/metrics.prom attempt-1/3/metrics.prom attempt-2/1/metrics.prom attempt-2/2/metrics.prom attempt-2/3/metrics.prom"
+cluster
+FAKE_EDIT='w.upstream_errors = int(server == 2 and n == 1)' check 0 "PASS: cells N1, arms today" \
+  "a void step that is good the second time passes" drive N1 today
+same "  it is run twice" "$(started)" 2
+cluster
+FAKE_EDIT='w.fails = lambda t, s: s == 40' check 1 "the converter refused the record" "a record that the converter refuses" drive N1 today
+also "  ends with 1" "the run ends with 1"
+
+}
+
+stop_cases() {
+echo "# the driver: a lost row"
+cluster
+FAKE_EDIT='
+if n == 1 and server == 2:
+    w.rises = [(LOST + "{mode=\"all\",signal=\"logs\",cause=\"gate_fault\"}", 150000, 2)]
+    w.fails = lambda t, s: s == 40' \
+  check 1 "STOP N1 today only server 2: ravel_ingest_acknowledged_rows_lost_total rose by 2" "a lost row stops the run" drive N1 today,after
+same "  before the next step" "$(started)" 1
+cleaned
+absent "  and before the converter, which would refuse this record" "$OUT/judged-1"
+check 1 "this run is not gone on with" "  --resume does not go on with it" drive N1 today,after --resume
+same "  and starts nothing" "$(started)" 1
+cluster
+FAKE_EDIT='w.gone = (LOST,) if server == 3 else ()' \
+  check 1 "STOP N1 today only server 3: ravel_ingest_acknowledged_rows_lost_total cannot be read: scrape 1 of metrics.prom has no" \
+  "a count of lost rows that cannot be read stops it too" drive N1 today,after
+same "  before the next step" "$(started)" 1
+
+echo "# the driver: a step that fails"
+cluster
+FAKE_EDIT='w.quiet = lambda t: (5 if n == 2 and server == 1 else 45) * MB' \
+  check 1 "N1 after only server 1 was not recorded, its recorder ended with 3: NOT ARMED" "a cell that may not start ends the run with 1" \
+  drive N1 today,after
+cleaned
+check 0 "SKIP N1 today only, it is complete" "--resume skips the complete step" drive N1 today,after --resume
+also "  and starts the other over in a new directory" "RUN N1 after only, attempt-2"
+same "  and nothing else" "$(started)" 3
+if [ -e "$OUT/steps/N1/after/only/attempt-1/1/metrics.prom" ]; then ok "  the first one is kept"; else bad "  the first one is kept"; fi
+cluster
+FAKE_FAILS='^create pod .*-writer-2$' check 1 "kubectl create ended with 1: fake kubectl: refused" "a load generator that cannot be made" \
+  drive N1 today
+cleaned
+cluster
+FAKE_PHASE=Failed check 1 "ended before its containers ran" "a pod that ends at once" drive N1 today
+also "  its log is shown" "qualify: the store refused the request"
+cleaned
+cluster
+FAKE_CANNED="$CANNED/raw" FAKE_FAILS='^delete pod .*-writer-' check 1 "LEFT BEHIND pod store-fault-drill-" \
+  "what cannot be deleted is named" drive N1 today
+for stop in "SIGINT 130" "SIGTERM 143"; do
+  cluster
+  FAKE_SIGNAL=${stop% *} check "${stop#* }" "interrupted by signal" "${stop% *} ends the run" drive N1 today,after
+  cleaned
+  same "  before the next step" "$(started)" 1
+done
+
+}
+
+plan_cases() {
+echo "# the driver: cells A and B are one run"
+cluster
+check 0 "PASS: cells A, B, arms today" "A and B pass" drive A,B today
+same "  from one step" "$(started)" 1
+also "  B's stamp says that it is a copy" '"copy_of": "A today only"' "$OUT/judged-1/raw/B/today/only/2/stamp.json"
+not_also "  and A's does not" copy_of "$OUT/judged-1/raw/A/today/only/2/stamp.json"
+if cmp -s "$OUT/judged-1/raw/B/today/only/2/metrics.prom" "$OUT/steps/A/today/only/attempt-1/2/metrics.prom"; then
+  ok "  it is a copy"
+else
+  bad "  it is a copy"
+fi
+check 0 "step 1: B today only" "B alone is a step of its own" drive B today --out "$W/none" --dry-run
+also "  as long as cell A" "length 1020 s, 120 s of warm-up and 900 s of the cell"
+
+echo "# the driver: the rules of the six cells"
+# A raw directory that the converter refuses, so that no step is run again.
+cp -r "$CANNED/raw" "$W/canned"
+rm "$W/canned/writer-after.prom"
+sed -i.old '/"writer-after.prom"/d' "$W/canned/stamp.json" && rm "$W/canned/stamp.json.old"
+cluster
+FAKE_CANNED="$W/canned" check 1 "the converter refused the record" "one step for each fault of the arm today" \
+  drive A,B,S,O,N1,N4 today
+hold() {
+  printf '[{"key_prefix": "%s", "window": {"start_ms": 0, "end_ms": %d}, "ordinal": "any", "action": {"hold": "to_window_end", "then": "forward"}}]\n' "$1" "$2"
+}
+share() {
+  printf '[{"key_prefix": "", "window": {"start_ms": 0, "end_ms": %d}, "ordinal": "any", "share": {"held": %d, "block": 20}, "action": {"hold": {"hold_ms": 5000}, "then": {"status": 503}}}]\n' "$1" "$2"
+}
+{
+  echo '[]'
+  hold t/0123456789abcdef0123456789abcdef/l/l0/0002/ 8000
+  for ms in 3000 4000 5000 6000 8000; do hold "" $ms; done
+  share 18000 1
+  for held in 1 2 4; do share 180000 $held; done
+} > "$W/rules"
+if cmp -s "$W/rules" "$FAKE/rules"; then ok "  their rules are the typed ones"; else
+  bad "  their rules are not the typed ones"
+  diff "$W/rules" "$FAKE/rules" | head -8 | cut -c1-250 | sed 's/^/     /' || true
+fi
+
+echo "# the driver: the plan"
+cluster
+check 0 "total: 11 steps, 3412 s = 0 h 56 min" "--dry-run has the time of the arm today" drive A,B,S,O,N1,N4 today --dry-run
+also "  the flags of a step" "flags --ingest-budget-refund=request --max-inflight-flushes-logs=8"
+also "  and its rules" '"key_prefix": "t/0123456789abcdef0123456789abcdef/l/l0/0002/"'
+check 0 "total: 31 steps, 9028 s = 2 h 30 min" "and of all three" drive A,B,S,O,N1,N4 today,after,piece_at_8 --dry-run
+also "  the third arm is by piece at 8 permits" "flags --ingest-budget-refund=piece --max-inflight-flushes-logs=8"
+absent "  it makes no directory" "$OUT"
+same "  and calls no kubectl" "$(wc -c < "$FAKE/calls" | tr -d ' ')" 0
+
+echo "# the driver: usage"
+# refused TEXT NAME ARGUMENT...
+refused() {
+  local text=$1 name=$2
+  shift 2
+  check 64 "$text" "$name" drive N1 today "$@"
+}
+refused "the SHA-256 of $BANDS is $SHA and not 0000" "another hash, before all else" --bands-sha256 "$(printf '%064d' 0)" --seed x
+refused "an image is given by its digest" "a server image by tag" --server-image r/server:v1
+refused "an image is given by its digest" "a drill image by tag" --drill-image r/drill:v1
+refused "--service-account: 'a\"b' is refused" "a value with a quote" --service-account 'a"b'
+refused "--service-account: 'a\\n' is refused" "a value with a line end" --service-account $'a\n'
+refused "--bucket has to be given 3 times" "a fourth bucket" --bucket drill-b4
+refused "cell 'N2' is not supported, only A, B, S, O, N1, N4 are" "a cell that it does not cover" --cells N2
+refused "cell A has the arms today, after, and --arms has none of them" "an arm that the cell does not have" --cells A --arms piece_at_8
+# flagged TEXT NAME LINE: a flags file with one line more.
+flagged() {
+  { cat "$TMP/flags"; echo "$3"; } > "$W/flags.more"
+  refused "$1" "$2" --server-flags-file "$W/flags.more"
+}
+flagged "--tenant-token is not one that can be given there" "a token in the flags file" "--tenant-token=a=b"
+not_also "  which is not printed" "a=b"
+flagged "--ingest-hold-queued-flushes is not one that can be given there" "the hold's bound in the flags file" "--ingest-hold-queued-flushes=32"
+flagged "flag 5 is not --name=value of plain characters" "a flag with a quote" '--mode="all"'
+grep -v logs-fetch-policy "$TMP/flags" > "$W/flags.less"
+refused "--logs-fetch-policy is missing" "a flags file without one of the four" --server-flags-file "$W/flags.less"
+# manifest TEXT NAME SED
+manifest() {
+  sed "$3" "$TMP/writer.yaml" > "$W/writer.other"
+  refused "$1" "$2" --writer-manifest "$W/writer.other"
+}
+manifest "--writer-manifest has no {{SYSTEM}}" "a load generator without its system" 's/{{SYSTEM}}/x/'
+manifest 'the lines "kind: Pod" and "  name: {{POD_NAME}}"' "one of another kind" 's/^kind: Pod/kind: Deployment/'
+manifest 'the lines "kind: Pod" and "  name: {{POD_NAME}}"' "one of another name" 's/^  name: .*/  name: x # {{POD_NAME}}/'
+manifest "'{{OTHER}}\"]', which is not filled in" "one with an unknown name" 's/{{SYSTEM}}/{{SYSTEM}} {{OTHER}}/'
+absent "no usage error makes the directory" "$OUT"
+check 64 "needs Python 3.11 or later (tomllib); this is 3.10" "an older Python" \
+  python3 -c 'import runpy, sys; sys.version_info = (3, 10, 0); runpy.run_path(sys.argv[1], run_name="__main__")' "$HERE/store-fault-drill-run.py"
+}
+
+# A raw directory for the cases that need no more than one.
+W="$TMP/first"
+mkdir "$W"
+new
+CANNED=$D
+record "$N1" pass > /dev/null
+
+# The groups share nothing but the files above, and run at the same time. Each
+# has a directory of its own, $W.
+GROUPS_OF_CASES=(recorder_cases run_cases verdict_cases stop_cases plan_cases)
+for group in "${GROUPS_OF_CASES[@]}"; do
+  (
+    W="$TMP/$group"
+    mkdir "$W"
+    "$group"
+    echo "$pass $fail" > "$W/counts"
+  ) > "$TMP/$group.log" 2>&1 &
+done
+wait
+for group in "${GROUPS_OF_CASES[@]}"; do
+  cat "$TMP/$group.log"
+  if read -r passed failed 2> /dev/null < "$TMP/$group/counts"; then
+    pass=$((pass + passed))
+    fail=$((fail + failed))
+  else
+    bad "$group ended before its last case"
+  fi
+done
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

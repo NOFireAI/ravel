@@ -1,0 +1,141 @@
+# One server of one step of the store fault drill (issue #6032, ADR-5567).
+# scripts/drill/store-fault-drill-run.py fills in the names in double braces and
+# creates one such pod for each of the three servers. Every value is checked
+# against a pattern that has no quote, no backslash and no line end before it is
+# put here.
+#
+# The pod reads the host's container logs, so its namespace has to allow a
+# hostPath volume and a container that runs as root. A pod whose server ends is
+# not started again.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{POD_NAME}}"
+  labels:
+    app.kubernetes.io/name: store-fault-drill
+spec:
+  restartPolicy: Never
+  serviceAccountName: "{{SERVICE_ACCOUNT}}"
+  terminationGracePeriodSeconds: 60
+  nodeSelector:
+    "{{NODE_KEY}}": "{{NODE_VALUE}}"
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    # Talks to the store itself: the proxy does not run yet.
+    - name: qualify
+      image: "{{SERVER_IMAGE}}"
+      command: ["/usr/local/bin/ravel-cli"]
+      args: ["--store", "gcs", "--gcs-bucket", "{{BUCKET}}", "store", "qualify"]
+      securityContext: &restricted
+        runAsNonRoot: true
+        runAsUser: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+  containers:
+    # First, because the server asks the store for its startup objects through it.
+    - name: proxy
+      image: "{{DRILL_IMAGE}}"
+      command: ["/usr/local/bin/store_fault_proxy"]
+      args:
+        - "--listen=127.0.0.1:9000"
+        - "--admin=127.0.0.1:9001"
+        - "--upstream=https://storage.googleapis.com"
+        - "--rules=/etc/drill/rules.json"
+        - "--seed={{SEED}}"
+        - "--log=/proxy-log/faults.jsonl"
+      securityContext: *restricted
+      volumeMounts:
+        - name: config
+          mountPath: /etc/drill
+          readOnly: true
+        - name: proxy-log
+          mountPath: /proxy-log
+    - name: server
+      image: "{{SERVER_IMAGE}}"
+      command: ["/usr/local/bin/ravel-server"]
+      args: [
+        "--store=gcs",
+        "--gcs-bucket={{BUCKET}}",
+        "--gcs-endpoint=http://127.0.0.1:9000",
+        "--listen-http=0.0.0.0:4318",
+        "--listen-grpc=0.0.0.0:4317",
+        "--tenant-token-file=/etc/ravel-tokens/tokens",
+        "--ingest-budget-refund={{REFUND}}",
+        "--max-inflight-flushes-logs={{LOGS_PERMITS}}",
+        {{SERVER_FLAGS}}
+      ]
+      env:
+        - name: RUST_LOG
+          value: "info,ravel_ingest::flush_log=debug,ravel_object_store::s3::connector=debug"
+        - name: TMPDIR
+          value: /scratch
+      workingDir: /scratch
+      securityContext: *restricted
+      volumeMounts:
+        - name: scratch
+          mountPath: /scratch
+        - name: tenant-tokens
+          mountPath: /etc/ravel-tokens
+          readOnly: true
+    - name: recorder
+      image: "{{DRILL_IMAGE}}"
+      # Waits to be deleted. The driver runs the recorder in it with kubectl exec,
+      # when it knows the address of the load generator.
+      command:
+        - python3
+        - -c
+        - "import signal as s; s.pthread_sigmask(s.SIG_BLOCK, [s.SIGTERM]); s.sigwait([s.SIGTERM])"
+      env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+      securityContext:
+        # The runtime's log files can be read by their owner, root, alone.
+        runAsUser: 0
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: config
+          mountPath: /etc/drill
+          readOnly: true
+        - name: proxy-log
+          mountPath: /proxy-log
+          readOnly: true
+        - name: raw
+          mountPath: /raw
+        - name: container-logs
+          mountPath: /container-logs
+          subPathExpr: $(POD_NAMESPACE)_$(POD_NAME)_$(POD_UID)
+          readOnly: true
+  volumes:
+    - name: config
+      configMap:
+        name: "{{CONFIG_MAP}}"
+    - name: tenant-tokens
+      secret:
+        secretName: "{{TENANT_TOKEN_SECRET}}"
+    - name: proxy-log
+      emptyDir: {}
+    - name: raw
+      emptyDir: {}
+    - name: scratch
+      emptyDir: {}
+    - name: container-logs
+      hostPath:
+        path: /var/log/pods
+        type: Directory
