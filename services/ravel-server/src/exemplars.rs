@@ -117,7 +117,7 @@ use ravel_promql::{LabelMatcher, MatchOp, plan_selectors};
 use ravel_query::exemplar_read::{
     ExemplarDedupKey, ExemplarReader, ExemplarSelection, SegmentExemplars, exemplar_dedup_key,
 };
-use ravel_query::http::TenantResolver;
+use ravel_query::http::{LiveUsage, TenantResolver};
 use ravel_query::{
     ByteLimit, EngineConfig, FetchError, QueryAdmissionController, QueryConcurrencyLimit,
     QueryEngine, QueryError, RequestLimit, admit, request_budget_exceeded,
@@ -555,7 +555,8 @@ async fn collect_once(
         },
         &accounting,
     );
-    let collected = read_segments(&reads, &snapshot.segments, &state.engine_config).await?;
+    let spent = live.snapshot();
+    let collected = read_segments(&reads, &snapshot.segments, &state.engine_config, &spent).await?;
 
     let spend = accounting.snapshot();
     let stats = QueryStatsJson {
@@ -711,8 +712,9 @@ impl MergedExemplars {
     }
 }
 
-/// What an attempt has spent and will spend once every started read is done,
-/// so a read is started ahead of its turn only when it fits the limits.
+/// What a query has spent and will spend once every started read is done, so a
+/// read is started ahead of its turn only when it fits the limits. A retried
+/// attempt counts the spend of the first one too, as the MCP budgets do.
 struct ReadAheadBudget {
     requests: u64,
     bytes: u64,
@@ -755,7 +757,8 @@ impl ReadAheadBudget {
 ///
 /// # Limits
 ///
-/// The request limit is checked after each merged segment. A read starts ahead
+/// The request limit is checked after each merged segment, on this attempt's
+/// own requests. `spent` is what the whole query has spent so far. A read starts ahead
 /// of its turn only while [`ReadAheadBudget::has_room`], so the GET that passes
 /// the limit is issued with no other read in flight, and none follows it. The
 /// same holds for a store in front of the reads that refuses GETs by the same
@@ -785,9 +788,10 @@ async fn read_segments(
     reads: &SegmentReads<'_>,
     segments: &[SegmentRef],
     config: &EngineConfig,
+    spent: &QueryAccountingSnapshot,
 ) -> Result<Vec<CollectedExemplar>, CollectError> {
     let mut fan_out = config.promql_fetch_fanout().max(1);
-    let mut budget = ReadAheadBudget::new(&reads.accounting.snapshot(), config);
+    let mut budget = ReadAheadBudget::new(spent, config);
     let mut merged = MergedExemplars::new(reads.max_exemplars);
 
     let mut waiting = segments.iter().peekable();
@@ -3622,10 +3626,7 @@ mod tests {
                     let id = gets.arrived.len() as u64;
                     gets.arrived.push(key.to_string());
                     gets.open += 1;
-                    gets.parked.push(ParkedGet {
-                        id,
-                        release,
-                    });
+                    gets.parked.push(ParkedGet { id, release });
                     OpenGet {
                         id,
                         gets: Arc::clone(&self.gets),
@@ -4071,6 +4072,39 @@ mod tests {
             assert_eq!(cut.series.len(), 2, "a series with no record left goes");
         }
 
+        /// The segment read itself applies the cut.
+        #[tokio::test]
+        async fn a_segment_read_is_bounded_by_the_cap() {
+            let store = Arc::new(MemoryStore::new());
+            let (sid, series) = scalar_series(&tenant(), "m", &[], &[(NOW - 60 * NS_PER_SEC, 1.0)]);
+            let exemplars = (1u8..=9).map(|t| traced(sid, t, 1.0)).collect();
+            publish_segment(&store, 1, vec![series], exemplars).await;
+            let config = EngineConfig::default();
+            let state = build_state(store, Duration::from_secs(30), config, 3);
+            let accounting = QueryAccounting::new();
+            let window = TimeRange {
+                start_ns: START,
+                end_ns: NOW,
+            };
+            let hash = tenant().hash();
+            let (snapshot, _) = state
+                .catalog
+                .resolve_pruned_with_admission(
+                    &hash,
+                    Signal::Metrics,
+                    window,
+                    &[],
+                    NOW,
+                    None,
+                    &accounting,
+                )
+                .await
+                .expect("resolve");
+            let reads = SegmentReads::new(&state, hash, every_series(), &accounting);
+            let read = reads.read(&snapshot.segments[0]).await.expect("read");
+            assert_eq!(read.records.len(), 4);
+        }
+
         /// The limit is on the resolve's requests and one GET per segment. Past
         /// it, one GET is issued and no other follows, at any fan-out.
         #[tokio::test]
@@ -4252,6 +4286,28 @@ mod tests {
             assert_eq!(refusal(ran).message, expected.message);
         }
 
+        /// A retry reads ahead only within what the first attempt left of the
+        /// request limit, and the check counts the retry's own requests alone.
+        #[tokio::test]
+        async fn a_retry_reads_ahead_within_what_the_first_attempt_left() {
+            let store = simple(8).await;
+            let keys = object_keys(&store).await;
+            let run = |inner: Arc<dyn ObjectStoreBackend>, config| {
+                run_gated(inner, config, DEFAULT_MAX_EXEMPLARS, Order::FirstFirst)
+            };
+            let free = run(store.clone(), fan_out(8)).await;
+            let total = free.result.expect("answers").1.spend().total_s3_requests();
+            let inner = faulted(&store, &[(&keys[0], ScriptedFault::NotFoundBlip)]);
+            let config = EngineConfig {
+                max_s3_requests: RequestLimit::Bounded(total),
+                ..fan_out(8)
+            };
+            let ran = run(inner.clone(), config).await;
+            assert_eq!(inner.fault_count(Op::Get, FaultKind::NotFoundBlip), 1);
+            assert!(ran.result.is_ok(), "the retry is within the limit");
+            assert_eq!(ran.open, [8, 1, 1, 1, 1, 1, 1, 1, 1]);
+        }
+
         #[tokio::test]
         async fn erasure_gives_the_same_answer_at_any_fan_out() {
             let store = uneven().await;
@@ -4296,7 +4352,9 @@ mod tests {
             assert_eq!(store.open(), 8);
             tokio::time::advance(deadline + Duration::from_millis(1)).await;
             let out = query.settle().await.expect("the deadline ends the query");
-            let err = out.err().expect("the deadline is an error");
+            let Err(err) = out else {
+                panic!("the deadline is an error");
+            };
             assert_eq!(err.status, StatusCode::GATEWAY_TIMEOUT);
             // `query` is still alive here.
             assert_eq!(store.open(), 0);
@@ -4386,7 +4444,8 @@ mod tests {
             let accounting = QueryAccounting::new();
             let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
             let neighbour = tight.reserve(room).expect("the budget is free");
-            let mut query = Driven::new(&store, read_segments(&reads, &segments, &config));
+            let spent = accounting.snapshot();
+            let mut query = Driven::new(&store, read_segments(&reads, &segments, &config, &spent));
             for left in (1..=8usize).rev() {
                 assert!(query.settle().await.is_none());
                 assert_eq!(store.open(), left);
@@ -4418,7 +4477,8 @@ mod tests {
             let accounting = QueryAccounting::new();
             let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
             let config = fan_out(8);
-            let mut query = Driven::new(&store, read_segments(&reads, &segments, &config));
+            let spent = accounting.snapshot();
+            let mut query = Driven::new(&store, read_segments(&reads, &segments, &config, &spent));
             let Err(CollectError::Api(err)) = query.finish(Order::FirstFirst).await else {
                 panic!("the budget has no room for one segment");
             };
@@ -4455,7 +4515,8 @@ mod tests {
             for _ in 0..200 {
                 let accounting = QueryAccounting::new();
                 let reads = SegmentReads::new(&state, tenant().hash(), every_series(), &accounting);
-                let Ok(collected) = read_segments(&reads, &segments, &config).await else {
+                let spent = accounting.snapshot();
+                let Ok(collected) = read_segments(&reads, &segments, &config, &spent).await else {
                     panic!("each segment alone fits the budget");
                 };
                 assert_eq!(metric_names(&collected), PART_NAMES);
