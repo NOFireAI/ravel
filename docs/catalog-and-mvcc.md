@@ -1849,8 +1849,9 @@ budget" below. Any other entry costs a footer suffix GET of the last
 `min(8 KiB, object size)` bytes (a second footer GET when the footer is
 longer) and one ranged GET of the LABEL_DICT section in each pass of the
 build, counted in `key_index_ranged_gets` and `key_index_bytes_read`. A
-fold that merges the previous postings forward fetches only the new
-entries' objects. The entries it merges take their pairs from the
+fold that keeps names from the previous postings (see "Postings" under
+"Fold reconcile pass") fetches for its postings only the objects those do not
+cover. The entries whose names it keeps take their pairs from the
 `label_value` leaves of the previous parts they sat in, with no section
 GET, as the incremental tail build below describes; the carry costs one
 GET per previous leaf a pass reaches. The entries those leaves listed as
@@ -2327,8 +2328,20 @@ the charged decoder, so an L1 object's per-sample provenance (32 B per
 sample, and in a chunked catalog 64 B of columns more) is charged to the
 fold's memory budget before it is allocated (the catalog's
 `memory_budget()`, the process budget on the server) and released once the
-entries are taken. A refused charge aborts that postings build like any
-decode error, and the snapshot is published without a postings ref.
+entries are taken. The build decodes one catalog at a time, in entry order,
+while up to `fold_bucket_concurrency` objects are read. The bytes of the
+reads in flight are bounded by 64 MiB together
+(`POSTINGS_IN_FLIGHT_MAX_BYTES`, test `the_bytes_read_ahead_are_bounded`),
+except that the read whose names are taken next starts whatever the others
+hold. They count as the entry's object size for a whole read, and as the
+footer suffix and then the catalog sections for a ranged one. A read started
+ahead of its turn also reserves those bytes from the memory budget, and waits
+for its turn when the budget has no room. When a decode is refused while
+reads are in flight, the build drops them, decodes again and reads the rest
+one object at a time (test
+`a_budget_for_one_decoded_catalog_builds_the_postings`). A charge refused
+with nothing else in flight aborts that postings build like any decode error,
+and the snapshot is published without a postings ref.
 
 A metrics fold holds one more set of pairs, against an allowance of its
 own: the `label_value` pairs its postings build read from objects it
@@ -2342,8 +2355,8 @@ held, and the leaf build reads it by range in every pass, as it does an
 object the postings build did not fetch. A part's held pairs are released
 once its leaf is built. Tests
 `a_reconciled_metrics_fold_holds_no_pairs_for_reused_parts` (a reconciled
-fold that fetches all five entries whole and reuses four of its five parts
-holds only the tail's 9 pairs) and
+fold that reuses four of its five parts fetches and holds only the tail's
+object, 9 pairs) and
 `held_label_dict_pairs_stay_within_key_index_build_max_pairs` (at a budget
 of 20, two of six objects held, 18 pairs at the peak, the other four read
 by range in each pass, 0 held after the build) pin it.
@@ -2894,18 +2907,19 @@ A carried `.kidx` leaf is version-checked from the first bytes
 `fetch_carried_leaf` reads, before this part's leaves are PUT, so a leaf a
 newer build wrote is refused even when its frames would not verify under this
 build's reader. But the fold also *replaces* previous objects it never reads:
-a from-scratch postings rebuild (a rebuild or a reconcile) writes a fresh
-`.npost` without reading the old one, a `.cstat` is skipped for a dirty hour,
-a rebuild, or an untyped tenant, a `.kidx` carry may stop before it reads a
-slice (a failed field, a slice past a pass cut, a source sharing no data
+a rebuild writes a fresh `.npost` without reading the old one, a `.cstat` is
+skipped for a dirty hour, a rebuild, or an untyped tenant, a `.kidx` carry may
+stop before it reads a slice (a failed field, a slice past a pass cut, a source sharing no data
 object, or the leaf switch off), and an error-triggered rebuild stops reading
 previous `.csnap` parts at the first failure. So before its first PUT the
 fold peeks every such object of a part it does **not** carry forward by
 reference, and refuses the cycle with the same `NewerPart` on any above its
 read set:
 
-- the previous `.npost` on a from-scratch postings rebuild, by a ranged GET
-  of its envelope prefix, which holds its only version;
+- the previous `.npost` on a rebuild, by a ranged GET of its envelope prefix,
+  which holds its only version (every other fold over a HEAD with postings,
+  a reconciled one included, reads the object and refuses it there,
+  `newer_postings_fail_a_reconciled_fold`);
 - each `.cstat` no statistics baseline reads, by a full GET and decode, since
   a column's `declared_type` is in the body
   (`newer_cstat_on_a_dirty_hour_fails_the_cycle`);
@@ -4019,10 +4033,42 @@ already-sealed hours:
 - **One CAS.** Reconcile findings fold into the same fold attempt's single
   HEAD `CasVersion` write. There is never a second CAS: HEAD remains the only
   mutable object and the only unit of atomic visibility.
-- **Postings.** A reconcile that changed any hour forces a full postings
-  rebuild this fold, since the forward postings merge assumes append-only,
-  stable-ordinal growth that a supersession or removal breaks. A level-1 entry
-  is decoded for it like a level-0 one.
+- **Postings.** A fold keeps the names of every entry the previous HEAD also
+  held, moved to the entry's new ordinal, and reads only the objects of the
+  entries it did not hold: the newly sealed ones and those a reconcile put in
+  place of what it superseded. This holds with and without a changed hour. Two
+  entries are the same when every field the data object's key and footer
+  identity are derived from is equal (level, shard, ingest hour, writer id or
+  input set hash, epoch or part index, sequence, content hash); the ordinal
+  does not count. An entry that is gone takes its names with it, so a
+  tombstone costs no object GET. Tests
+  `a_late_compaction_reads_only_its_merged_objects`,
+  `a_retention_tombstone_reads_no_object`,
+  `an_erasure_rewrite_reads_only_its_output` and
+  `every_fold_publishes_the_postings_of_a_build_from_nothing` pin the reads
+  and that the `.npost` is byte for byte that of a build from nothing.
+
+  Every entry's object is read when there is nothing to keep: HEAD names no
+  postings, the fold is a rebuild, or the previous `.npost` is not found, does
+  not match its hash, does not decode, or does not cover the previous parts
+  and their entry count
+  (`a_reconcile_over_postings_of_other_parts_reads_every_entry`). A level-1
+  entry is read like a level-0 one. An object of at most 512 KiB
+  (`POSTINGS_WHOLE_OBJECT_MAX_BYTES`, the size up to which the query path opens
+  a metrics segment whole) is read with one whole GET. A larger one costs a
+  footer suffix GET of 8 KiB (a second footer GET when the footer is longer)
+  and one GET of the range that spans LABEL_DICT, SERIES_IDS and SERIES_META,
+  or SERIES_IDX and SERIES_META_CHUNKS in a sparse object. An object whose
+  LABEL_DICT this fold's leaf build wants is read whole at any size. A tenant
+  whose HEAD has no postings therefore pays for one read of each object in the
+  first fold that publishes a new HEAD, and the next fold reads none of them
+  again (`missing_postings_are_read_back_once_by_ranges_above_the_threshold`).
+  If a read or a decode fails, the HEAD is published without postings and the
+  next such fold starts over.
+
+  A reconciled fold reads the previous `.npost` whole, and answers a store
+  error, a refused decode reservation, another tenant's object or a newer
+  version as any other fold does: the fold fails.
 
 Invariant this closes: a compaction record or retention tombstone landing in
 an already-folded hour is now eventually applied, once that hour's own
