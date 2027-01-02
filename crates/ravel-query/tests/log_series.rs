@@ -18,7 +18,9 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ravel_cache::{Cache, CacheLimits};
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef};
+use ravel_cpu_gate::{CpuGateConfig, InstantClock, JobSize, ReadGate, ReadSite};
 use ravel_logseg::footer::kind;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
@@ -2147,10 +2149,10 @@ async fn fan_out_segments_are_open_at_once_and_never_more() {
             assert_eq!(steps[0].0, first, "fan_out {fan_out}, {release:?}");
             let most = steps.iter().map(|(held, _)| held.len()).max();
             assert_eq!(most, Some(fan_out), "fan_out {fan_out}, {release:?}");
-            assert_eq!(steps.len(), 32, "one plan GET and one scan GET each");
+            assert_eq!(steps.len(), 16, "one plan GET each, and no scan GET");
             if matches!(release, Release::Oldest) {
                 let open: Vec<usize> = steps.iter().map(|(held, _)| held.len()).collect();
-                let want: Vec<usize> = (0..32).map(|s| fan_out.min(16 - s / 2)).collect();
+                let want: Vec<usize> = (0..16).map(|s| fan_out.min(16 - s)).collect();
                 assert_eq!(open, want, "a merged segment frees its place at once");
             }
         }
@@ -2661,14 +2663,11 @@ async fn accounting_limits_admit_the_exact_total_and_refuse_one_below() {
         .await;
         assert_eq!(
             requests,
-            20 + others as u64,
-            "two GETs per matching segment, one per other"
+            10 + others as u64,
+            "one GET per segment, matching or not"
         );
         let sizes: Vec<u64> = refs.iter().map(|r| r.object_size).collect();
-        assert_eq!(
-            bytes,
-            2 * sizes[..10].iter().sum::<u64>() + sizes[10..].iter().sum::<u64>()
-        );
+        assert_eq!(bytes, sizes.iter().sum::<u64>());
 
         for fan_out in [1usize, 8] {
             for release in [Release::Oldest, Release::Newest] {
@@ -2708,9 +2707,9 @@ async fn an_accounting_limit_overshoots_by_at_most_the_fan_out() {
     let mem = Arc::new(MemoryStore::new());
     let refs = equal_segments(&mem, 16).await;
     for (fan_out, release, issued) in [
-        (1usize, Release::Oldest, 2u64),
-        (4, Release::Oldest, 2 + 3),
-        (4, Release::Newest, 2 * 4),
+        (1usize, Release::Oldest, 1u64),
+        (4, Release::Oldest, 4),
+        (4, Release::Newest, 4),
     ] {
         let (out, _, spent) = run_limited(
             &mem,
@@ -2718,11 +2717,11 @@ async fn an_accounting_limit_overshoots_by_at_most_the_fan_out() {
             fan_out,
             release,
             ByteLimit::Unlimited,
-            RequestLimit::Bounded(1),
+            RequestLimit::Bounded(0),
         )
         .await;
         match out.expect_err("the first segment is over the limit") {
-            LogSeriesError::RequestsExceeded { requests, max: 1 } => {
+            LogSeriesError::RequestsExceeded { requests, max: 0 } => {
                 assert_eq!(requests, issued, "fan_out {fan_out}, {release:?}");
             }
             other => panic!("expected RequestsExceeded, got {other:?}"),
@@ -2871,8 +2870,8 @@ async fn a_memory_budget_for_one_object_answers_at_every_fan_out() {
             let run = run_budgeted(&mem, &refs, &budget, fan_out, release, false).await;
             assert_eq!(budget.reserved(), 0, "{case}");
             assert_eq!(budget.accounted_refusals() > 0, fan_out > 1, "{case}");
-            assert_eq!(run.steps.len(), 32, "{case}");
-            assert_eq!(gets_by_key(&run.steps), each_segment(16, 2), "{case}");
+            assert_eq!(run.steps.len(), 16, "{case}");
+            assert_eq!(gets_by_key(&run.steps), each_segment(16, 1), "{case}");
             let got = run.answer(&case);
             assert_eq!(got.records_scanned, 64, "{case}");
             assert_eq!(got.fetched_segments, (0..16).collect::<Vec<_>>(), "{case}");
@@ -2909,7 +2908,7 @@ async fn a_memory_budget_for_three_objects_answers_at_a_fan_out_of_eight() {
         );
         assert_eq!(budget.reserved(), 0, "{case}");
         assert_eq!(run.steps[0].0.len(), 3, "{case}: three objects fit");
-        assert_eq!(gets_by_key(&run.steps), each_segment(16, 2), "{case}");
+        assert_eq!(gets_by_key(&run.steps), each_segment(16, 1), "{case}");
         assert_eq!(run.answer(&case), want, "{case}");
     }
 }
@@ -3053,9 +3052,11 @@ async fn one_segment_is_in_flight_after_a_memory_refusal() {
                 .iter()
                 .map(|(held, _)| held.len())
                 .collect();
-            assert!(open.len() > 2 * 16, "{case}: most segments come after it");
+            // Before it: the `room` segments that fit and the one each of them
+            // started when it was merged.
+            assert_eq!(open.len(), 32 - 2 * room, "{case}: one GET each");
             assert!(open.iter().all(|n| *n == 1), "{case}: {open:?}");
-            assert_eq!(gets_by_key(&steps), each_segment(32, 2), "{case}");
+            assert_eq!(gets_by_key(&steps), each_segment(32, 1), "{case}");
             assert_eq!(budget.accounted_refusals(), 8 - room as u64, "{case}");
         }
     }
@@ -3132,7 +3133,7 @@ async fn the_sample_limit_reports_the_same_count_at_every_fan_out() {
             let case = format!("fan_out {fan_out}, {release:?}");
             let limits = (13, 1_000, RequestLimit::Unlimited);
             let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
-            assert_eq!(gets_by_key(&run.steps)[&segment_key(0)], 2, "{case}");
+            assert_eq!(gets_by_key(&run.steps)[&segment_key(0)], 1, "{case}");
             let err = run.out.expect_err(&case);
             assert!(
                 matches!(err, LogSeriesError::SamplesExceeded { count: 14, max: 13 }),
@@ -3162,8 +3163,8 @@ async fn a_corrupt_segment_wins_over_later_ones_that_pass_the_sample_limit() {
             let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
             if fan_out >= 8 && matches!(release, Release::Newest) {
                 let gets = gets_by_key(&run.steps);
-                assert_eq!(gets[&segment_key(1)], 4, "{case}: stopped, read again");
-                assert_eq!(gets[&segment_key(2)], 4, "{case}: stopped, read again");
+                assert_eq!(gets[&segment_key(1)], 2, "{case}: stopped, read again");
+                assert_eq!(gets[&segment_key(2)], 2, "{case}: stopped, read again");
             }
             match run.out.expect_err(&case) {
                 LogSeriesError::Fetch(LogFetchError::Corrupt { key, .. }) => {
@@ -3213,7 +3214,7 @@ async fn exactly_max_samples_answers_without_a_second_read() {
             let case = format!("fan_out {fan_out}, {release:?}");
             let limits = (64, 1_000, RequestLimit::Unlimited);
             let run = run_counted(&mem, &refs, &unlimited, fan_out, release, limits).await;
-            assert_eq!(gets_by_key(&run.steps), each_segment(16, 2), "{case}");
+            assert_eq!(gets_by_key(&run.steps), each_segment(16, 1), "{case}");
             let got = run.answer(&case);
             assert_eq!(got.records_scanned, 64, "{case}");
             match &want {
@@ -3249,7 +3250,7 @@ async fn a_memory_refusal_and_a_stopped_segment_end_as_at_a_fan_out_of_one() {
     let limit = refs[1].object_size;
     assert!(others <= limit, "the others fit together, not beside it");
 
-    for (fan_out, requests, opened) in [(1usize, 8u64, 4u64), (4, 10, 5), (64, 10, 5)] {
+    for (fan_out, requests, opened) in [(1usize, 4u64, 4u64), (4, 5, 5), (64, 5, 5)] {
         let case = format!("fan_out {fan_out}");
         let run = async |max_s3_requests| {
             let budget = Arc::new(MemoryBudget::new(limit));
@@ -3264,9 +3265,9 @@ async fn a_memory_refusal_and_a_stopped_segment_end_as_at_a_fan_out_of_one() {
             run
         };
         let out = run(RequestLimit::Unlimited).await;
-        let mut gets = each_segment(4, 2);
+        let mut gets = each_segment(4, 1);
         if fan_out > 1 {
-            gets.insert(segment_key(2), 4);
+            gets.insert(segment_key(2), 2);
         }
         assert_eq!(gets_by_key(&out.steps), gets, "{case}");
         let spent = out.accounting.snapshot().pooled();
@@ -3278,7 +3279,7 @@ async fn a_memory_refusal_and_a_stopped_segment_end_as_at_a_fan_out_of_one() {
             "{case}: {err:?}"
         );
 
-        let err = run(RequestLimit::Bounded(8)).await.out.expect_err(&case);
+        let err = run(RequestLimit::Bounded(4)).await.out.expect_err(&case);
         if fan_out == 1 {
             assert!(
                 matches!(err, LogSeriesError::SamplesExceeded { count: 11, max: 10 }),
@@ -3289,8 +3290,8 @@ async fn a_memory_refusal_and_a_stopped_segment_end_as_at_a_fan_out_of_one() {
                 matches!(
                     err,
                     LogSeriesError::RequestsExceeded {
-                        requests: 10,
-                        max: 8
+                        requests: 5,
+                        max: 4
                     }
                 ),
                 "{case}: {err:?}"
@@ -3356,7 +3357,9 @@ async fn a_memory_refusal_repeats_only_the_refused_segments() {
 
 /// A segment with an undecodable blob waits for the earlier ones to merge.
 /// When one of those was refused, the read of the refused one must not wait
-/// for it, and its blob is still judged in segment order.
+/// for it, and its blob is still judged in segment order. The refused one fits
+/// only because the waiting ones dropped their objects, so those are read again
+/// for their scan; one that is next to merge has nothing to wait for and is not.
 #[tokio::test]
 async fn a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge() {
     let mem = Arc::new(MemoryStore::new());
@@ -3404,7 +3407,11 @@ async fn a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge() {
                     assert!(matches!(err, LogSeriesError::Decode(_)), "{case}: {err:?}");
                     continue;
                 }
-                assert_eq!(gets_by_key(&run.steps), each_segment(6, 2), "{case}");
+                let mut gets = each_segment(6, 1);
+                for waited in [2usize, 4].into_iter().filter(|i| *i < fan_out) {
+                    gets.insert(segment_key(waited), 2);
+                }
+                assert_eq!(gets_by_key(&run.steps), gets, "{case}");
                 let got = run.answer(&case);
                 assert_eq!((got.records_scanned, got.series.len()), (55, 3), "{case}");
                 match &want {
@@ -3535,5 +3542,460 @@ async fn an_error_and_a_drop_release_the_reserved_bytes() {
             drop(fetch);
             assert_eq!(budget.reserved(), 0, "a drop drops what was in flight");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One read per object at or below `plan_whole_object_bound`: the scan uses the
+// bytes of the plan read.
+// ---------------------------------------------------------------------------
+
+fn sizes(refs: &[SegmentRef]) -> u64 {
+    refs.iter().map(|r| r.object_size).sum()
+}
+
+/// With no cache each matching object costs one GET and its stored bytes once,
+/// under `plan`. `scan` reports no request and no wire byte, and the same bytes
+/// as reused.
+#[tokio::test]
+async fn a_small_object_is_read_once_and_under_plan() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = equal_segments(&mem, 16).await;
+    let stored = sizes(&refs);
+    let matchers = lines_matchers();
+    for fan_out in [1usize, 8] {
+        let counting = Arc::new(CountingStore::new(Arc::clone(&mem)));
+        let fetcher = LogSegmentFetcher::new(counting.clone() as Arc<dyn ObjectStoreBackend>);
+        assert!(largest_object(&refs) <= fetcher.plan_whole_object_bound());
+        let req = LogSeriesRequest {
+            fan_out,
+            ..lines_request(&matchers, full_window())
+        };
+        let accounting = PhaseAccounting::new();
+        let out = fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting)
+            .await
+            .expect("fetch_log_series");
+        assert_eq!((out.records_scanned, out.segments_fetched), (64, 16));
+        assert_eq!(
+            counting.requests(),
+            [GetRange::Full; 16],
+            "fan_out {fan_out}"
+        );
+
+        let snap = accounting.snapshot();
+        let (plan, scan) = (snap.phase(QueryPhase::Plan), snap.phase(QueryPhase::Scan));
+        assert_eq!(plan.total_s3_requests(), 16, "fan_out {fan_out}");
+        assert_eq!(plan.total_s3_bytes(), stored, "fan_out {fan_out}");
+        assert_eq!(scan.total_s3_requests(), 0, "fan_out {fan_out}");
+        assert_eq!(scan.total_s3_bytes(), 0, "fan_out {fan_out}");
+        assert_eq!((plan.bytes_reused, scan.bytes_reused), (0, stored));
+        let pooled = snap.pooled();
+        assert_eq!(pooled.total_s3_requests(), 16, "fan_out {fan_out}");
+        assert_eq!(pooled.total_s3_bytes(), stored, "fan_out {fan_out}");
+    }
+}
+
+/// An object with no matching stream costs its one GET and is not opened for a
+/// scan, although its bytes are in hand.
+#[tokio::test]
+async fn a_small_object_without_a_matching_stream_is_read_once_and_not_scanned() {
+    let mem = Arc::new(MemoryStore::new());
+    let mut refs = equal_segments(&mem, 16).await;
+    let other: Vec<LogRecord> = (0..4)
+        .map(|r| record("pay", "other", "i-1", 70 + r, "INFO", "ok"))
+        .collect();
+    refs[7] = write_object(&mem, &segment_key(7), &other).await;
+    let matching = sizes(&refs) - refs[7].object_size;
+    let matchers = [
+        LabelMatcher::equal(METRIC_NAME_LABEL, LOG_LINES_METRIC),
+        LabelMatcher::equal("job", "pay/api"),
+    ];
+    for fan_out in [1usize, 8] {
+        let counting = Arc::new(CountingStore::new(Arc::clone(&mem)));
+        let fetcher = LogSegmentFetcher::new(counting.clone() as Arc<dyn ObjectStoreBackend>);
+        let req = LogSeriesRequest {
+            fan_out,
+            ..lines_request(&matchers, full_window())
+        };
+        let accounting = PhaseAccounting::new();
+        let out = fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting)
+            .await
+            .expect("fetch_log_series");
+        assert_eq!(counting.get_count(), 16, "fan_out {fan_out}");
+        assert_eq!((out.segments_fetched, out.segments_pruned), (15, 1));
+        assert!(!out.fetched_segments.contains(&7), "fan_out {fan_out}");
+        assert_eq!(out.records_scanned, 60, "fan_out {fan_out}");
+        // 4 records in blocks of 3: two blocks per scanned object.
+        assert_eq!((out.blocks_scanned, out.blocks_total), (30, 30));
+        let scan = *accounting.snapshot().phase(QueryPhase::Scan);
+        assert_eq!(scan.bytes_reused, matching, "fan_out {fan_out}");
+        assert_eq!(scan.total_s3_requests(), 0, "fan_out {fan_out}");
+    }
+}
+
+/// An object one byte above the bound keeps its ranged reads: the requests,
+/// their bytes and the phase of each. At the bound it is one whole read.
+#[tokio::test]
+async fn an_object_above_the_bound_keeps_its_ranged_reads() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = wide_segments(&mem, 1).await;
+    let size = refs[0].object_size;
+    let matchers = lines_matchers();
+    let run = async |bound: u64| {
+        let counting = Arc::new(CountingStore::new(Arc::clone(&mem)));
+        let fetcher = LogSegmentFetcher::new(counting.clone() as Arc<dyn ObjectStoreBackend>)
+            .with_block_range_threshold(bound)
+            .with_suffix_len(300);
+        assert_eq!(fetcher.plan_whole_object_bound(), bound);
+        let req = lines_request(&matchers, full_window());
+        let accounting = PhaseAccounting::new();
+        let out = fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting)
+            .await
+            .expect("fetch_log_series");
+        assert_eq!(out.records_scanned, 4);
+        let snap = accounting.snapshot();
+        let of = |phase| {
+            let phase = snap.phase(phase);
+            (
+                phase.total_s3_requests(),
+                phase.total_s3_bytes(),
+                phase.bytes_reused,
+            )
+        };
+        (
+            counting.requests(),
+            of(QueryPhase::Plan),
+            of(QueryPhase::Scan),
+        )
+    };
+
+    let (requests, plan, scan) = run(size - 1).await;
+    assert_eq!(size, 9148, "fixture precondition of the ranges below");
+    assert_eq!(
+        requests,
+        [
+            GetRange::Suffix(300),
+            GetRange::Suffix(300),
+            GetRange::Range(8674, 8850),
+            GetRange::Range(0, 22),
+        ]
+    );
+    assert_eq!((plan, scan), ((1, 300, 0), (3, 300 + 176 + 22, 0)));
+
+    let (requests, plan, scan) = run(size).await;
+    assert_eq!(requests, [GetRange::Full]);
+    assert_eq!((plan, scan), ((1, size, 0), (0, 0, size)));
+}
+
+/// A fetcher whose scan opens wait for the gate's one permit, which the
+/// returned sender's job holds until it is sent to.
+async fn gated_fetcher(
+    mem: &Arc<MemoryStore>,
+    budget: &Arc<MemoryBudget>,
+) -> (
+    LogSegmentFetcher,
+    Arc<ReadGate>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let gate = Arc::new(ReadGate::new(
+        CpuGateConfig {
+            inline_floor_bytes: 0,
+            ..CpuGateConfig::with_permits(1)
+        },
+        Arc::new(InstantClock::new()),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = Arc::clone(&gate);
+    tokio::spawn(async move {
+        holder
+            .run(ReadSite::LogBlock, JobSize::Bytes(1), move || held.recv())
+            .await
+    });
+    while gate.free_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let fetcher = LogSegmentFetcher::new(Arc::clone(mem) as Arc<dyn ObjectStoreBackend>)
+        .with_memory_budget(Arc::clone(budget))
+        .with_read_gate(Arc::clone(&gate));
+    (fetcher, gate, release)
+}
+
+/// The bytes the plan step hands over stay reserved while the scan uses them,
+/// one reservation per object, and go with the future when it is dropped there.
+#[tokio::test]
+async fn handed_over_bytes_are_reserved_during_the_scan_and_released_by_a_drop() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = equal_segments(&mem, 16).await;
+    let matchers = lines_matchers();
+    for fan_out in [1usize, 8] {
+        for dropped in [true, false] {
+            let case = format!("fan_out {fan_out}, dropped {dropped}");
+            let budget = Arc::new(MemoryBudget::new(sizes(&refs)));
+            let (fetcher, gate, release) = gated_fetcher(&mem, &budget).await;
+            let req = LogSeriesRequest {
+                fan_out,
+                ..lines_request(&matchers, full_window())
+            };
+            let accounting = PhaseAccounting::new();
+            let mut fetch = Box::pin(fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting));
+            assert!(settle(&mut fetch.as_mut()).await.is_pending(), "{case}");
+            assert_eq!(gate.queued(), fan_out as u64, "{case}: in their scans");
+            let plan = *accounting.snapshot().phase(QueryPhase::Plan);
+            assert_eq!(plan.total_s3_requests(), fan_out as u64, "{case}");
+            assert_eq!(budget.reserved(), sizes(&refs[..fan_out]), "{case}");
+
+            if dropped {
+                drop(fetch);
+            } else {
+                release.send(()).expect("the holder waits");
+                let out = fetch.await.expect("fetch_log_series");
+                assert_eq!(out.records_scanned, 64, "{case}");
+            }
+            assert_eq!(budget.reserved(), 0, "{case}");
+            assert_eq!(budget.accounted_refusals(), 0, "{case}");
+        }
+    }
+}
+
+/// Nothing stays reserved after a query that ends in an error once the plan
+/// read handed its bytes over: a block that does not decode, and each limit.
+#[tokio::test]
+async fn an_error_after_the_plan_read_releases_the_handed_over_bytes() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = equal_segments(&mem, 16).await;
+    let broken = Arc::new(MemoryStore::new());
+    let broken_refs = equal_segments(&broken, 16).await;
+    let object = broken
+        .get(&segment_key(2), GetRange::Full)
+        .await
+        .expect("segment 2")
+        .data;
+    let blocks = *ravel_logseg::footer::open(&object)
+        .expect("footer")
+        .section(kind::BLOCKS)
+        .expect("BLOCKS");
+    let mut bytes = object.to_vec();
+    for byte in &mut bytes[blocks.offset as usize..(blocks.offset + blocks.len) as usize] {
+        *byte ^= 0xA5;
+    }
+    broken
+        .put(&segment_key(2), bytes.into(), PutOptions::default())
+        .await
+        .expect("put broken");
+
+    let matchers = lines_matchers();
+    let base = || lines_request(&matchers, full_window());
+    for fan_out in [1usize, 8] {
+        let cases = [
+            ("broken block", &broken, &broken_refs, base()),
+            (
+                "samples",
+                &mem,
+                &refs,
+                LogSeriesRequest {
+                    max_samples: 5,
+                    ..base()
+                },
+            ),
+            (
+                "series",
+                &mem,
+                &refs,
+                LogSeriesRequest {
+                    max_series: 1,
+                    ..base()
+                },
+            ),
+            (
+                "bytes",
+                &mem,
+                &refs,
+                LogSeriesRequest {
+                    max_bytes_scanned: ByteLimit::Bounded(1),
+                    ..base()
+                },
+            ),
+            (
+                "requests",
+                &mem,
+                &refs,
+                LogSeriesRequest {
+                    max_s3_requests: RequestLimit::Bounded(0),
+                    ..base()
+                },
+            ),
+        ];
+        for (name, store, refs, req) in cases {
+            let case = format!("{name}, fan_out {fan_out}");
+            let budget = Arc::new(MemoryBudget::new(sizes(refs)));
+            let fetcher = LogSegmentFetcher::new(Arc::clone(store) as Arc<dyn ObjectStoreBackend>)
+                .with_memory_budget(Arc::clone(&budget));
+            let req = LogSeriesRequest { fan_out, ..req };
+            let accounting = PhaseAccounting::new();
+            let mut fetch = Box::pin(fetch_log_series(&fetcher, TENANT, refs, &req, &accounting));
+            let err = fetch.as_mut().await.expect_err(&case);
+            let expected = match name {
+                "broken block" => matches!(
+                    &err,
+                    LogSeriesError::Fetch(LogFetchError::Corrupt { key, .. })
+                        if *key == segment_key(2)
+                ),
+                "samples" => matches!(err, LogSeriesError::SamplesExceeded { .. }),
+                "series" => matches!(err, LogSeriesError::SeriesExceeded { .. }),
+                "bytes" => matches!(err, LogSeriesError::BytesScannedExceeded { .. }),
+                _ => matches!(err, LogSeriesError::RequestsExceeded { .. }),
+            };
+            assert!(expected, "{case}: {err:?}");
+            let reused = accounting.snapshot().phase(QueryPhase::Scan).bytes_reused;
+            assert!(reused > 0, "{case}: fails after the hand-over");
+            // The finished future still exists: the bytes go with the return.
+            assert_eq!(budget.reserved(), 0, "{case}");
+        }
+    }
+}
+
+/// A read cache changes no field of the answer. On a cold cache every object is
+/// one miss and no hit, on a warm one it is one hit: the scan asks the cache
+/// for nothing.
+#[tokio::test]
+async fn the_answer_is_equal_with_a_read_cache_and_each_object_is_looked_up_once() {
+    let mem = Arc::new(MemoryStore::new());
+    let (mut refs, _) = uneven_segments(&mem).await;
+    for (i, seg) in refs.iter_mut().enumerate() {
+        seg.content_hash = [i as u8 + 1; 32];
+    }
+    // Segment 6 is outside the window and is not read.
+    let read = sizes(&refs) - refs[6].object_size;
+    let matchers = [
+        LabelMatcher::equal(METRIC_NAME_LABEL, LOG_BYTES_METRIC),
+        LabelMatcher::equal("job", "pay/api"),
+    ];
+    let run = async |fetcher: &LogSegmentFetcher, fan_out: usize| {
+        let req = LogSeriesRequest {
+            metric: LogMetric::Bytes,
+            fan_out,
+            ..lines_request(&matchers, full_window())
+        };
+        let accounting = PhaseAccounting::new();
+        let out = fetch_log_series(fetcher, TENANT, &refs, &req, &accounting)
+            .await
+            .expect("fetch_log_series");
+        (
+            comparable(out, &PhaseAccounting::new()),
+            accounting.snapshot(),
+        )
+    };
+    let uncached = LogSegmentFetcher::new(Arc::clone(&mem) as Arc<dyn ObjectStoreBackend>);
+    let (want, _) = run(&uncached, 1).await;
+    assert_eq!((want.segments_fetched, want.segments_pruned), (8, 2));
+    for fan_out in [1usize, 8] {
+        assert_eq!(run(&uncached, fan_out).await.0, want, "fan_out {fan_out}");
+        let limits = CacheLimits::new(16 << 20, 100, 16 << 20);
+        let cached = uncached.clone().with_cache(Arc::new(Cache::new(limits)));
+        for (warm, gets, misses, hits, cache_bytes) in
+            [(false, 9u64, 9u64, 0u64, 0u64), (true, 0, 0, 9, read)]
+        {
+            let case = format!("fan_out {fan_out}, warm {warm}");
+            let (got, cost) = run(&cached, fan_out).await;
+            assert_eq!(got, want, "{case}");
+            let (plan, scan) = (cost.phase(QueryPhase::Plan), cost.phase(QueryPhase::Scan));
+            assert_eq!(plan.total_s3_requests(), gets, "{case}");
+            assert_eq!(
+                (plan.cache_misses, plan.cache_hits, plan.cache_bytes),
+                (misses, hits, cache_bytes),
+                "{case}"
+            );
+            assert_eq!(
+                (scan.cache_misses, scan.cache_hits, scan.cache_bytes),
+                (0, 0, 0),
+                "{case}"
+            );
+            assert_eq!(scan.total_s3_requests(), 0, "{case}");
+        }
+    }
+}
+
+/// With room for exactly the eight objects a fan-out of 8 holds, nothing is
+/// refused and the peak is those eight: holding an object from its plan read to
+/// its scan reserves it once. One byte less and the eighth is refused, and the
+/// query answers the same.
+#[tokio::test]
+async fn a_budget_for_eight_objects_is_enough_for_a_fan_out_of_eight() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = wide_segments(&mem, 16).await;
+    let room = refs.windows(8).map(sizes).max().expect("windows");
+    let first = sizes(&refs[..8]);
+    let unlimited = Arc::new(MemoryBudget::unlimited());
+    let want = run_budgeted(&mem, &refs, &unlimited, 1, Release::Oldest, false)
+        .await
+        .answer("fan_out 1");
+    for release in RELEASES {
+        let case = format!("{release:?}");
+        let budget = Arc::new(MemoryBudget::new(room));
+        let run = run_budgeted(&mem, &refs, &budget, 8, release, false).await;
+        assert_eq!(budget.accounted_refusals(), 0, "{case}");
+        assert!((first..=room).contains(&run.peak), "{case}: {}", run.peak);
+        assert_eq!(budget.reserved(), 0, "{case}");
+        assert_eq!(run.answer(&case), want, "{case}");
+
+        let budget = Arc::new(MemoryBudget::new(first - 1));
+        let run = run_budgeted(&mem, &refs, &budget, 8, release, false).await;
+        assert!(budget.accounted_refusals() > 0, "{case}");
+        assert_eq!(budget.reserved(), 0, "{case}");
+        assert_eq!(run.answer(&case), want, "{case}");
+    }
+}
+
+/// A segment that waits for an earlier one to merge has given its object back,
+/// and its scan reads the object again under `scan`. At a fan-out of 1 it has
+/// nothing to wait for and reads it once.
+#[tokio::test]
+async fn a_segment_that_waits_for_its_merge_holds_no_object_bytes() {
+    let mem = Arc::new(MemoryStore::new());
+    let good: Vec<LogRecord> = (0..4)
+        .map(|ts| record("pay", "api", "late", ts, "INFO", "ok"))
+        .collect();
+    let bad = with_undecodable_attrs(record("pay", "api", "late", 100, "INFO", "ok"));
+    let refs = [
+        write_object(&mem, &segment_key(0), &good).await,
+        write_object_unchecked(&mem, &segment_key(1), &[bad]).await,
+    ];
+    let matchers = lines_matchers();
+    for fan_out in [1usize, 2] {
+        let budget = Arc::new(MemoryBudget::new(sizes(&refs)));
+        let (fetcher, gate, _) = held_fetcher(&mem, FaultPlan::empty());
+        let fetcher = fetcher.with_memory_budget(Arc::clone(&budget));
+        let req = LogSeriesRequest {
+            fan_out,
+            ..lines_request(&matchers, full_window())
+        };
+        let accounting = PhaseAccounting::new();
+        let mut reserved = Vec::new();
+        let (out, steps) = drive_watching(
+            fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting),
+            &gate,
+            Release::Newest,
+            10,
+            || reserved.push(budget.reserved()),
+        )
+        .await;
+        assert_eq!(out.expect("fetch_log_series").records_scanned, 5);
+        let (first, second) = (refs[0].object_size, refs[1].object_size);
+        let keys: Vec<&str> = steps.iter().map(|(_, key)| key.as_str()).collect();
+        let (s0, s1) = (segment_key(0), segment_key(1));
+        let scan = *accounting.snapshot().phase(QueryPhase::Scan);
+        if fan_out == 1 {
+            assert_eq!(keys, [&s0, &s1]);
+            assert_eq!(reserved, [first, second]);
+            assert_eq!((scan.total_s3_requests(), scan.total_s3_bytes()), (0, 0));
+        } else {
+            assert_eq!(keys, [&s1, &s0, &s1]);
+            assert_eq!(reserved, [first + second, first, second]);
+            assert_eq!(
+                (scan.total_s3_requests(), scan.total_s3_bytes()),
+                (1, second)
+            );
+        }
+        assert_eq!(budget.reserved(), 0);
     }
 }
