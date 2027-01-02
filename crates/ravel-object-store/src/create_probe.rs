@@ -11,7 +11,7 @@
 //! - `object_store`'s retries are set to none, which also ends its
 //!   continuation of a GET body that was cut.
 //! - Requests to the store go through a reqwest client that follows no
-//!   redirect ([`list_http_client`]); the adapters' client follows up to ten.
+//!   redirect (`list_http_client`); the adapters' client follows up to ten.
 //! - The answer is read where the request is sent, below `object_store`, so
 //!   its error mapping decides nothing.
 //!
@@ -28,7 +28,7 @@
 //! [`CreateProbe::create_with_held_tail`] sends the headers and all of the
 //! body but its last [`HELD_TAIL_BYTES`], and the rest when the caller
 //! releases it. `object_store` builds and signs the whole request as it does
-//! any other. The hold is in the body handed to reqwest ([`HeldBody`]), whose
+//! any other. The hold is in the body handed to reqwest (`HeldBody`), whose
 //! frames up to the tail are ready at once and whose tail is pending. The
 //! `Content-Length` `object_store` set is the full length, so the transfer is
 //! not chunked.

@@ -2476,13 +2476,13 @@ enum StoreCommand {
     /// prefix, the arm, the rate and the most it may send. It deletes the
     /// single uploads that were stored as it goes, unless `--keep-objects` is
     /// given, and leaves the objects of the pairs and of the creates that were
-    /// dropped, refused or got no answer. Ctrl-C ends the run with the report of what there is. S3 and
-    /// GCS only. Exit codes: 0, the counts decide; 1, they do not, which
-    /// includes two rows that contradict each other, a 412 whose name could not
-    /// be read, every run of the forced arm, a run with fewer pairs than were
-    /// asked for or fewer than 100, and one that was interrupted; 3, the store
-    /// broke the contract (two 2xx for one name, or a 412 with no object),
-    /// which ends the run at once. In the late arm 0 means that `--late-count`
+    /// dropped or got no 2xx. Ctrl-C ends the run with the report of what there
+    /// is. S3 and GCS only. Exit codes: 0, the counts decide; 1, they do not,
+    /// which includes no row that applies, two rows that contradict each other,
+    /// a 412 whose name could not be read, every run of the forced arm, a run
+    /// with fewer pairs than were asked for or fewer than 100, and one that was
+    /// interrupted; 3, the store broke the contract (two 2xx for one name, or a
+    /// 412 with no object), which ends the run at once. In the late arm 0 means that `--late-count`
     /// dropped creates were followed for the whole 70 minutes, with no failed
     /// read that leaves a landing after 60 s open. An error ends the command
     /// with 1 too, with `Error:` on stderr and no report, and a usage error

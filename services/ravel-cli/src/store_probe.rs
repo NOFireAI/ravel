@@ -1,10 +1,11 @@
 //! `ravel-cli store probe-create`: how a second create of a name fares while
 //! the first is open (ADR-5567, "The prober, for the second request").
 //!
-//! The three arms are written over [`ProbeClient`] and [`ProbeClock`], so
-//! their timing is tested with neither HTTP nor real time. Every upload is a
-//! task of its own that reports what happened to [`Run`], which is the only
-//! place that counts; an upload that hangs holds up no other.
+//! The three arms are written over `ProbeClient` and `ProbeClock`, so
+//! their timing is tested with neither HTTP nor real time. In the natural and
+//! the late arm every upload is a task of its own, so one that hangs holds up
+//! no other; the forced arm makes one pair after another. The tasks report what
+//! happened as an `Event`, and only the `Ledger` counts.
 
 use std::collections::BTreeMap;
 use std::future::Future;

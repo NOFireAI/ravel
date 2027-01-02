@@ -1514,7 +1514,7 @@ It writes to the bucket, and it costs money. Give it an empty bucket of its own:
 - It writes only under its prefix, `probe/` and a run id unless you give one.
 - It deletes each single upload that was stored, as it goes. `--keep-objects`
   leaves them. It leaves the objects of the pairs, and those of a create that was
-  dropped, refused or got no answer. A run that Ctrl-C or a broken contract ends
+  dropped or got no 2xx. A run that Ctrl-C or a broken contract ends
   can leave the uploads that were open at that moment. Delete the bucket, or the
   prefix, when you are done.
 - On GCS, turn soft delete off for the bucket first. On S3, leave versioning off.
@@ -1555,19 +1555,21 @@ After every 409 and every 412 the command reads the name and keeps the answer:
 `absent`, `same`, `other` bytes, or `failed`.
 
 An upload that hangs does not lower the rate. In an outage where every upload
-hangs for the 20 s request timeout, 50 a second are 1,000 open connections and
-780 MB of memory. Raise the open file limit (`ulimit -n`) above that.
+hangs for the 20 s request timeout, 50 a second are 1,000 open uploads and
+780 MB of memory, and each pair adds two connections. Raise the open file limit
+(`ulimit -n`) above that.
 
 ### What a run costs
 
 Before the first upload the command prints, to stderr, the bucket, the prefix,
-the arm, the rate, and the most requests and bytes it may send.
+the arm, the rate, and the most requests and bytes it may send. Retries of the
+deletes, and the listing at the start, are not in those figures.
 
 If one upload in 7,000 is open for 1 s, a natural run finds its 100 pairs in
 about 700,000 uploads. With no `--max-puts` it stops at 1,000,000 PUTs whatever
-it has found. At 50 a second that is 3 h 53 min and 5 h 33 min. With the list prices of
-S3 Standard and of GCS Standard in one region, $5.00 for a million PUTs and $0.40
-for a million GETs:
+it has found. At 50 a second that is 3 h 53 min and 5 h 33 min. With the list
+prices of S3 Standard and of GCS Standard in one region, $5.00 for a million PUTs
+and $0.40 for a million GETs:
 
 | | 700,000 PUTs | 1,000,000 PUTs |
 |---|---|---|
@@ -1619,7 +1621,7 @@ removes or renames a field, or changes what one means, raises it.
 | Exit code | Meaning |
 |---|---|
 | 0 | The counts decide. In the late arm: as many dropped creates as you asked for were followed for the whole 70 minutes, and no failed read leaves open whether one landed more than 60 s after the drop. |
-| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
+| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, `no row applies`, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
 | 2 | A usage error. |
 | 3 | The store broke the contract: `refused-without-object` or `created-twice`. The run stops at once. |
 
