@@ -2936,10 +2936,16 @@ Counters recorded today:
   race of that call against the flush deadline ends, so a call that failed or
   was cut off is counted too. The store client's retries inside a call are in
   it, and so is the read of the stored record after an `AlreadyExists` on the
-  commit PUT. The activation check before an attempt and the backoff after it
+  commit PUT. On S3 and Azure a create that settles a conflict with a HEAD
+  counts that HEAD too, under either put, so a second request is not always a
+  retry. The activation check before an attempt and the backoff after it
   are outside the tally. A store that sends no HTTP request leaves both counts
   at 0. Exported as `ravel_ingest_flush_store_requests_total` by
-  `{mode, signal, put}`, with `put` `data` or `commit`.
+  `{mode, signal, put}`, with `put` `data` or `commit`. The flush writes the
+  same tallies to two log lines: INFO `flush upload slow`, for one call that
+  was open 1 s or more, and DEBUG `flush committed`, for a flush whose commit
+  record is published
+  ([fields](guides/observability.md#flush-log-lines)).
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
   result for: the job, or one of a log flush's page jobs, panicked, or the
   runtime cancelled it while shutting down. Nothing is stored and the buffered rows are dropped. Such a flush is

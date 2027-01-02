@@ -70,6 +70,7 @@ use crate::config::{
     size_trigger_fires, store_clock_lag,
 };
 use crate::deferral::{DEFERRAL_CAP_ABANDONED, DeferralCapFlag, deferral_cap_reached};
+use crate::flush_log::{CommittedFlush, EndedCall, FlushLog, outcome_of};
 use crate::flush_requests::FlushPut;
 use crate::flush_share::TenantFlushShares;
 use crate::format_floor::{
@@ -344,6 +345,8 @@ struct SpanPinnedFlush {
     /// The buffer's `est_bytes`, which sizes the encode against the write
     /// gate's inline floor.
     input_bytes: u64,
+    /// The buffer's `deferred_since_ns`, for the `flush committed` line.
+    deferred_since_ns: Option<i64>,
     waiters: Vec<SpanAck>,
     /// The global ingest-byte-budget charges this flush's buffer held (ADR-0069).
     /// Carried into the flush task purely so they are dropped -- and the bytes
@@ -372,6 +375,7 @@ impl SpanFlushCtx {
             spans,
             buffered_rows,
             input_bytes,
+            deferred_since_ns,
             waiters,
             charges,
         } = pinned;
@@ -495,8 +499,15 @@ impl SpanFlushCtx {
             return;
         }
 
+        let mut log = FlushLog::new(
+            Signal::Spans,
+            self.shard,
+            tenant_hash,
+            seq,
+            self.metrics.slow_lines(),
+        );
         match self
-            .put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant)
+            .put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant, &mut log)
             .await
         {
             Ok(()) => self.metrics.record_data_put(trigger, data.len() as u64),
@@ -546,7 +557,10 @@ impl SpanFlushCtx {
             }
         };
 
-        match self.publish_with_retry(&record, deadline_ns, &grant).await {
+        match self
+            .publish_with_retry(&record, deadline_ns, &grant, &mut log)
+            .await
+        {
             Ok(token) => {
                 // Both PUTs landed: attribute this flush's PUT cost to the
                 // tenant (ADR-0076 decision 2, success-time). `tenant_hash` is
@@ -554,6 +568,13 @@ impl SpanFlushCtx {
                 self.metrics.record_flush_puts(tenant_hash);
                 self.metrics.acked_rows().record_written(buffered_rows);
                 self.ack_waiters(waiters, Ok(token));
+                log.committed(CommittedFlush {
+                    rows: record.sample_count,
+                    input_bytes,
+                    trigger,
+                    flush_open_ns,
+                    deferred_since_ns,
+                });
             }
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
@@ -726,6 +747,7 @@ impl SpanFlushCtx {
         bytes: Bytes,
         deadline_ns: i64,
         grant: &PublishGrant,
+        log: &mut FlushLog<'_>,
     ) -> Result<(), PutAbort> {
         let mut attempt: u32 = 0;
         loop {
@@ -739,9 +761,18 @@ impl SpanFlushCtx {
                 key,
                 bytes.clone(),
             ));
+            let started_ns = self.clock.now_ns();
             let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            let ended_ns = self.clock.now_ns();
             self.metrics
                 .record_flush_store_requests(FlushPut::Data, tally.requests());
+            log.call_ended(EndedCall {
+                put: FlushPut::Data,
+                started_ns,
+                ended_ns,
+                requests: tally.requests(),
+                outcome: outcome_of(&outcome),
+            });
             match outcome {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
@@ -774,6 +805,7 @@ impl SpanFlushCtx {
         record: &CommitRecord,
         deadline_ns: i64,
         grant: &PublishGrant,
+        log: &mut FlushLog<'_>,
     ) -> Result<CommitToken, PutAbort> {
         let single_attempt = RetryPolicy {
             max_attempts: 0,
@@ -792,9 +824,18 @@ impl SpanFlushCtx {
                 record,
                 &single_attempt,
             ));
+            let started_ns = self.clock.now_ns();
             let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            let ended_ns = self.clock.now_ns();
             self.metrics
                 .record_flush_store_requests(FlushPut::Commit, tally.requests());
+            log.call_ended(EndedCall {
+                put: FlushPut::Commit,
+                started_ns,
+                ended_ns,
+                requests: tally.requests(),
+                outcome: outcome_of(&outcome),
+            });
             match outcome {
                 Some(Ok(token)) => {
                     // After the race, so the instrumented build's evidence
@@ -2263,6 +2304,7 @@ impl SpanShardActor {
             max_ingest_ts_ns,
             waiters,
             charges,
+            deferred_since_ns,
             ..
         } = buf;
         self.metrics.record_flush(trigger);
@@ -2304,6 +2346,7 @@ impl SpanShardActor {
             spans,
             buffered_rows: acked.buffered_rows(),
             input_bytes: est_bytes as u64,
+            deferred_since_ns,
             waiters,
             charges,
         };

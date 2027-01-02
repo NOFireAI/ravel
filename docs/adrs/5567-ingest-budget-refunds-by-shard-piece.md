@@ -783,8 +783,11 @@ tally as the counter, with the same contents.
   counted in the next line that is written. On a healthy server in the run
   this would have fired about 20 times an hour.
 - `DEBUG flush committed`, written by the flush task when its commit record
-  is published: signal, shard, `writer_seq`, rows, charged bytes, trigger,
-  time deferred, `seal_to_commit_ms`, and the requests of each PUT. The
+  is published: signal, shard, `writer_seq`, rows, `input_bytes`, trigger,
+  time deferred, `seal_to_commit_ms`, and the requests of each PUT.
+  `input_bytes` is the buffer's estimated size and not its charged bytes,
+  because under the refund by request one charge is shared by the shards of a
+  request. The
   existing `commit record published` line is written by the commit crate
   (`crates/ravel-commit/src/publish.rs:126`), which does not know when the
   buffer was sealed.
@@ -1533,9 +1536,9 @@ the table only names.
 Tasks 1a, 2, 8b, 9a and 13 have landed (#5692, #5967, #5693, #5694, #5695).
 Test A2t of task 2 passed. Task 3 has landed (#5977 and #5982), and no default
 has moved: the new rule applies only when the hidden flag
-`--ingest-budget-refund piece` is given. The counter of task 1b,
-`ravel_ingest_flush_store_requests_total`, has landed (#5998). Its two log
-lines, `flush upload slow` and `flush committed`, have not.
+`--ingest-budget-refund piece` is given. Task 1b has landed: the counter
+`ravel_ingest_flush_store_requests_total` (#5998) and the two log lines,
+`flush upload slow` and `flush committed` (#6005).
 
 | # | Task | Acceptance tests |
 |---|---|---|
