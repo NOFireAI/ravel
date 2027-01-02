@@ -962,6 +962,10 @@ jobs:
       # Raw directories typed in the suite: no store, no proxy, no toolchain.
       - name: Store-fault-drill figures cases (issue #6029)
         run: bash scripts/drill/store-fault-drill-figures.test.sh
+      # The recorder and the driver against HTTP fakes on loopback and a stub
+      # kubectl, on a faked clock: no cluster, no store, no toolchain.
+      - name: Store-fault-drill runner cases (issue #6032)
+        run: bash scripts/drill/store-fault-drill-run.test.sh
       # fetch-pinned-tool/action.yml's download retry logic (issue #4093): a
       # stubbed curl, no network and no cache action needed.
       - name: Fetch-pinned-tool download retry cases (issue #4093)

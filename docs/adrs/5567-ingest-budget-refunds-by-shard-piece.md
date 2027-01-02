@@ -1579,9 +1579,11 @@ permits still the default for logs. Task 8 has landed (#6033). Task 1b has lande
 `flush upload slow` and `flush committed` (#6005). Tasks 5 and 6 have landed
 (#6026), with every figure inside its band. Task 7a has landed (#6009).
 Task 7b has landed (#6014). The prober of task 9b has landed (#6010), and its
-rule on the excess with #6021. Of task 9d the band file and the checker have
-landed (#6006). Its runner, the scrape by second, the pod manifest, the check
-of the load generator, and the figures of cells M and K are open.
+rule on the excess with #6021. Of task 9d the band file and the checker
+(#6006), the converter of the raw record (#6029), and the runner with the
+scrape by second and the pod manifest (#6032) have landed, for cells A, B, S,
+O, N1 and N4. Nothing has run on a cluster yet. The check of the load
+generator, and the figures of the other cells, M and K among them, are open.
 
 | # | Task | Acceptance tests |
 |---|---|---|

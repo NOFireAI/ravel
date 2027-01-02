@@ -76,6 +76,8 @@ class Raw:
         self.report = None
         self.faults = []
         self.gone = []
+        # Changes to a finished file: edited[NAME](text) gives its text.
+        self.edited = {}
         for name in (SHED, "ravel_ingest_concurrency_shed_total", "ravel_ingest_pending_ack_shed_total",
                      "ravel_log_lines_dropped_total"):
             self.counter(one(name), 4)
@@ -157,7 +159,7 @@ class Raw:
         def save(name, text):
             if name not in self.gone:
                 with open(os.path.join(where, name), "w", encoding="utf-8") as f:
-                    f.write(text)
+                    f.write(self.edited.get(name, lambda text: text)(text))
         save("cell.json", json.dumps(self.cell))
         text = ""
         for k in self.scrapes:
@@ -685,6 +687,13 @@ refused "$ANSWERS" "the server refused 5 requests and the load generator shows n
 refused "$ANSWERS" "writer-answers.json counts 5 and neither" "a count of answers with no retry" A after "$A2"'raw.answers = 5'
 refused "A after only server 2 client_dropped_lines" 'the counter logbench_lines_dropped_total{system="ravel-1"} falls from 40 in writer-before.prom to 39' \
   "a load generator's counter that falls" A after "$A2"'raw.writer["logbench_lines_dropped_total"] = (40, 39)'
+# 1440289 lines, cut to 1440.
+refused "A after only server 2 client_dropped_lines" "writer-after.prom does not end with a line end, so its last line is cut" \
+  "a writer-after.prom that is cut in the middle of a number" A after \
+  "$A2"'raw.writer["logbench_lines_dropped_total"] = (40, 1440289); raw.edited["writer-after.prom"] = lambda text: text[:text.index("1440289") + 4]'
+refused "A after only server 2 client_dropped_lines" "writer-before.prom does not end with a line end, so its last line is cut" \
+  "and a writer-before.prom" A after \
+  "$A2"'raw.writer["logbench_lines_dropped_total"] = (1440, 1440289); raw.edited["writer-before.prom"] = lambda text: text[:text.index("1440") + 2]'
 refused "A after only server 2 client_dropped_lines" 'writer-before.prom has no logbench_lines_dropped_total' "an absent family of it" \
   A after "$A2"'del raw.writer["logbench_lines_dropped_total"]'
 
