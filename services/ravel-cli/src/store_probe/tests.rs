@@ -19,15 +19,28 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// What the store does with one create.
 #[derive(Debug, Clone, Copy)]
 struct Plan {
-    /// How long it is open. Past [`TIMEOUT`] it ends with a timeout there.
+    /// How long after the call the request is handed over.
+    waits: u64,
+    /// Whether it is. Otherwise the create ends at that moment.
+    sent: bool,
+    /// How long the request is open. Past [`TIMEOUT`] it ends with a timeout
+    /// there.
     takes: u64,
     status: u16,
-    /// When the object is there, from the send.
+    /// When the object is there, from the hand-over.
     lands: Option<u64>,
+}
+
+impl Plan {
+    const fn after(self, waits: u64) -> Plan {
+        Plan { waits, ..self }
+    }
 }
 
 const fn answers(status: u16, takes: u64) -> Plan {
     Plan {
+        waits: 0,
+        sent: true,
         takes,
         status,
         lands: None,
@@ -36,17 +49,33 @@ const fn answers(status: u16, takes: u64) -> Plan {
 
 const fn stores(takes: u64) -> Plan {
     Plan {
-        takes,
-        status: 200,
         lands: Some(takes),
+        ..answers(200, takes)
+    }
+}
+
+/// The object is there at once, so a 412 for its name is right all the time
+/// the create is open.
+const fn stores_early(takes: u64) -> Plan {
+    Plan {
+        lands: Some(0),
+        ..answers(200, takes)
     }
 }
 
 const HANGS: Plan = answers(200, u64::MAX);
 
+/// Gets no token.
+const NEVER_SENT: Plan = Plan {
+    sent: false,
+    ..answers(200, 0)
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
+    /// The call. The request follows at `HandOver`.
     Create,
+    HandOver,
     Release,
     Read,
     Delete,
@@ -89,6 +118,35 @@ impl Double {
         (self.plan)(name, *nth - 1)
     }
 
+    /// Waits as `plan` says and hands the request over. `Err` is the end of a
+    /// create that sent none.
+    async fn hand_over(
+        &self,
+        name: &str,
+        plan: Plan,
+        told: Option<oneshot::Sender<u64>>,
+    ) -> Result<u64, CreateAnswer> {
+        let called = self.log(Op::Create, name);
+        if plan.waits > 0 {
+            self.clock.sleep_until(called + plan.waits).await;
+        }
+        if !plan.sent {
+            return Err(CreateAnswer {
+                sent_nanos: called,
+                ended_nanos: self.clock.now_nanos(),
+                result: CreateResult::Failed {
+                    kind: FailureKind::NotSent,
+                    detail: "no token".to_string(),
+                },
+            });
+        }
+        let sent = self.log(Op::HandOver, name);
+        if let Some(told) = told {
+            let _ = told.send(sent);
+        }
+        Ok(sent)
+    }
+
     async fn answer(&self, name: &str, sent: u64, from: u64, plan: Plan) -> CreateAnswer {
         if let Some(lands) = plan.lands {
             let mut map = self.lands.lock().expect("lands");
@@ -114,10 +172,17 @@ impl Double {
 
 #[async_trait]
 impl ProbeClient for Arc<Double> {
-    async fn create(&self, name: &str, _data: Bytes) -> CreateAnswer {
-        let sent = self.log(Op::Create, name);
+    async fn create(
+        &self,
+        name: &str,
+        _data: Bytes,
+        handed_over: Option<oneshot::Sender<u64>>,
+    ) -> CreateAnswer {
         let plan = self.next_plan(name);
-        self.answer(name, sent, sent, plan).await
+        match self.hand_over(name, plan, handed_over).await {
+            Ok(sent) => self.answer(name, sent, sent, plan).await,
+            Err(not_sent) => not_sent,
+        }
     }
 
     async fn create_with_held_tail(
@@ -125,9 +190,13 @@ impl ProbeClient for Arc<Double> {
         name: &str,
         _data: Bytes,
         release: oneshot::Receiver<()>,
+        handed_over: Option<oneshot::Sender<u64>>,
     ) -> CreateAnswer {
-        let sent = self.log(Op::Create, name);
         let plan = self.next_plan(name);
+        let sent = match self.hand_over(name, plan, handed_over).await {
+            Ok(sent) => sent,
+            Err(not_sent) => return not_sent,
+        };
         if plan.status == 503 {
             // Refused before the body is in.
             return self.answer(name, sent, sent, plan).await;
@@ -496,12 +565,278 @@ async fn max_puts_is_not_passed() {
 async fn run_with_slow_seconds(flags: &[&str], slow: u64) -> Value {
     let (_, report) = run_plan(flags, 0, None, move |name, nth| match nth {
         _ if is_control(name) => stores(10 * MS),
-        0 => stores(8 * S),
-        _ if upload_of(name) % 100 < slow => answers(503, 1001 * MS),
-        _ => answers(503, 1000 * MS),
+        0 => stores_early(8 * S),
+        _ if upload_of(name) % 100 < slow => answers(412, 1001 * MS),
+        _ => answers(412, 1000 * MS),
     })
     .await;
     report
+}
+
+/// 100 pairs whose second requests all end at once, before the first. They
+/// decide when 90 of them were answered, and a failure is no answer.
+#[tokio::test(start_paused = true)]
+async fn second_requests_that_fail_fast_do_not_decide() {
+    for (answered, rows, code) in [
+        (100, &["like-another-key"][..], EXIT_DECIDED),
+        (90, &["like-another-key"], EXIT_DECIDED),
+        (89, &[], EXIT_UNDECIDED),
+        (0, &[], EXIT_UNDECIDED),
+    ] {
+        let (_, report) = run_plan(&[], 0, None, move |name, nth| match nth {
+            _ if is_control(name) => stores(10 * MS),
+            0 => stores_early(8 * S),
+            _ if upload_of(name) % 100 < answered => answers(412, 20 * MS),
+            _ => answers(503, 20 * MS),
+        })
+        .await;
+        let counts = &report["first_100"];
+        assert_eq!(counts["pairs"], 100);
+        assert_eq!(counts["second_ended_before_first"], 100);
+        assert_eq!(counts["second_answered_before_first"], answered);
+        assert_eq!(counts["second_failed"], 100 - answered);
+        assert_eq!(row_names(&report), rows, "{answered}");
+        assert_eq!(report["exit_code"], code, "{answered}");
+        assert_eq!(report["stopped"], "completed");
+    }
+}
+
+/// For 3 s every upload waits 3 s for a token, all of them together. Those
+/// that then take 10 ms make no pair, and the one that hangs makes its pair 1 s
+/// after its own request was handed over. The uploads go on every 20 ms.
+#[tokio::test(start_paused = true)]
+async fn the_second_request_waits_from_the_hand_over() {
+    let flags = ["--pairs", "1", "--max-puts", "2000"];
+    let (double, report) = run_plan(&flags, 0, None, |name, nth| {
+        let waits = match upload_of(name) {
+            150..300 if nth == 0 && !is_control(name) => 3 * S,
+            _ => 0,
+        };
+        match (upload_of(name), is_control(name), nth) {
+            (200, false, 0) => HANGS.after(waits),
+            _ => stores(10 * MS).after(waits),
+        }
+    })
+    .await;
+    let handed_over = 200 * 20 * MS + 3 * S;
+    assert_eq!(
+        double.times(Op::HandOver, ".00000200"),
+        [handed_over, handed_over + S]
+    );
+    assert_eq!(
+        double.times(Op::Create, ".00000200"),
+        [200 * 20 * MS, handed_over + S]
+    );
+    let pairs = report["pairs"].as_array().expect("pairs");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0]["name"], "probe/r/0/r.00000200");
+    assert_eq!(pairs[0]["first"]["sent_ns"], handed_over);
+    assert_eq!(pairs[0]["second"]["sent_ns"], handed_over + S);
+    assert_eq!(double.times(Op::Create, ".control").len(), 1);
+    assert_eq!(report["not_overlapping"], json!([]));
+    assert_eq!(report["stopped"], "completed");
+    for upload in 0..1000 {
+        let suffix = format!(".{upload:08}");
+        assert_eq!(double.times(Op::Create, &suffix)[0], upload * 20 * MS);
+    }
+}
+
+/// A second request or a control that waits until the first create has ended
+/// makes no pair: it is listed apart with its reads, in no count, and another
+/// is made for it.
+#[tokio::test(start_paused = true)]
+async fn creates_that_do_not_overlap_are_no_pair_and_are_made_again() {
+    // The first create ends 500 ms after the second and the control are called.
+    let late = 600 * MS;
+    let flags = ["--pairs", "2", "--max-puts", "200"];
+    let (double, report) = run_plan(&flags, 0, None, move |name, nth| {
+        match (upload_of(name), is_control(name), nth) {
+            (0 | 1 | 100 | 101, false, 0) => stores(1500 * MS),
+            (0, false, 1) => answers(412, 10 * MS).after(late),
+            (0 | 1, true, _) => stores(10 * MS).after(late),
+            (_, false, 1) => answers(503, 10 * MS),
+            _ => stores(10 * MS),
+        }
+    })
+    .await;
+    let names = |list: &str| -> Vec<String> {
+        let pairs = report[list].as_array().expect("a list");
+        let name = |p: &Value| p["name"].as_str().expect("name").to_string();
+        pairs.iter().map(name).collect()
+    };
+    assert_eq!(
+        names("pairs"),
+        ["probe/r/0/r.00000100", "probe/r/1/r.00000101"]
+    );
+    // Listed in the order of the second request's hand-over.
+    assert_eq!(
+        names("not_overlapping"),
+        ["probe/r/1/r.00000001", "probe/r/0/r.00000000"]
+    );
+    let apart = &report["not_overlapping"][1];
+    assert_eq!(
+        (&apart["first"]["ended_ns"], &apart["second"]["sent_ns"]),
+        (&json!(1500 * MS), &json!(S + late))
+    );
+    assert_eq!(apart["second"]["read"], "same");
+    let only_the_control = &report["not_overlapping"][0];
+    assert_eq!(only_the_control["second"]["sent_ns"], 20 * MS + S);
+    assert_eq!(only_the_control["control"]["sent_ns"], 20 * MS + S + late);
+    assert_eq!(report["first_100"]["pairs"], 2);
+    assert_eq!(report["first_100"]["second_failed"], 2, "none of the 412");
+    assert_eq!(report["stopped"], "completed");
+    // All of their requests are in the totals: four first creates with two
+    // more each, and the single uploads.
+    let creates = double.times(Op::HandOver, "").len() as u64;
+    assert_eq!(report["requests"]["creates"], creates);
+    assert_eq!(report["uploads"]["sent"], creates - 8);
+    assert_eq!(report["requests"]["reads"], 1);
+}
+
+/// The rows about one answer hold for creates that do not overlap too.
+#[tokio::test(start_paused = true)]
+async fn creates_that_do_not_overlap_still_break_the_contract() {
+    for (second, lands, row, code) in [
+        (200, 0, "created-twice", EXIT_CONTRACT_BROKEN),
+        (
+            412,
+            u64::MAX / 2,
+            "refused-without-object",
+            EXIT_CONTRACT_BROKEN,
+        ),
+        (409, 0, "conflict-on-gcs", EXIT_UNDECIDED),
+    ] {
+        let flags = ["--pairs", "1", "--max-puts", "200"];
+        let (_, report) = run_plan(&flags, 0, None, move |name, nth| match nth {
+            _ if upload_of(name) > 0 => stores(10 * MS),
+            _ if is_control(name) => stores(10 * MS).after(S),
+            0 => Plan {
+                lands: Some(lands),
+                ..answers(200, 1500 * MS)
+            },
+            _ => answers(second, 10 * MS).after(S),
+        })
+        .await;
+        assert_eq!(report["pairs"], json!([]), "{row}");
+        assert_eq!(report["pairs_unfinished"], 0, "{row}");
+        assert_eq!(row_names(&report), [row]);
+        assert_eq!(report["exit_code"], code, "{row}");
+        assert_eq!(report["answers_409"], u64::from(second == 409));
+    }
+}
+
+/// A create that ends with no request makes no pair and no drop, and one with
+/// no request for its second create or its control is no pair.
+#[tokio::test(start_paused = true)]
+async fn a_create_with_no_request_is_no_evidence() {
+    let flags = ["--pairs", "1", "--max-puts", "400"];
+    let (double, report) = run_plan(&flags, 0, None, |name, nth| {
+        match (upload_of(name), is_control(name), nth) {
+            (0, ..) => NEVER_SENT.after(6 * S),
+            (1, false, 1) | (100, true, _) => NEVER_SENT,
+            (1 | 100 | 200, false, 0) => stores(1500 * MS),
+            (_, false, 1) => answers(503, 10 * MS),
+            _ => stores(10 * MS),
+        }
+    })
+    .await;
+    assert_eq!(double.times(Op::Create, ".00000000").len(), 1);
+    assert_eq!(double.times(Op::Create, ".00000000.control").len(), 0);
+    assert_eq!(report["pairs"].as_array().expect("pairs").len(), 1);
+    assert_eq!(report["pairs"][0]["name"], "probe/r/0/r.00000200");
+    let apart = report["not_overlapping"].as_array().expect("a list");
+    assert_eq!(apart.len(), 2);
+    assert_eq!(apart[0]["second"]["failure"], "not_sent");
+    assert_eq!(apart[1]["control"]["failure"], "not_sent");
+    assert_eq!(report["uploads"]["failures"]["not_sent"], 1);
+    // Called, and so in the totals: three creates that sent nothing.
+    let called = double.times(Op::Create, "").len();
+    assert_eq!(double.times(Op::HandOver, "").len(), called - 3);
+    assert_eq!(report["requests"]["creates"], called);
+
+    let flags = ["--arm", "late", "--late-count", "1", "--max-puts", "10"];
+    let (_, report) = run_plan(&flags, 0, None, |_, _| NEVER_SENT.after(6 * S)).await;
+    assert_eq!(report["late"], json!([]));
+    assert_eq!(report["stopped"], "short");
+}
+
+/// The late arm drops a create 5 s after its request was handed over: a wait
+/// of 6 s before it drops nothing.
+#[tokio::test(start_paused = true)]
+async fn the_late_arm_waits_from_the_hand_over() {
+    let flags = ["--arm", "late", "--late-count", "1", "--max-puts", "20"];
+    let (_, report) = run_plan(&flags, 0, None, |_, _| stores(10 * MS).after(6 * S)).await;
+    assert_eq!(report["late"], json!([]));
+    assert_eq!(report["uploads"]["ended"], 20);
+
+    let (double, report) = run_plan(&flags, 0, None, |name, _| match upload_of(name) {
+        7 => HANGS.after(6 * S),
+        _ => stores(10 * MS).after(6 * S),
+    })
+    .await;
+    let dropped = 7 * 20 * MS + 6 * S + 5 * S;
+    assert_eq!(report["late"].as_array().expect("late").len(), 1);
+    assert_eq!(report["late"][0]["name"], "probe/r/3/r.00000007");
+    assert_eq!(report["late"][0]["dropped_ns"], dropped);
+    assert_eq!(double.times(Op::Read, ".00000007")[0], dropped);
+}
+
+/// The forced arm's waits run from the hand-over too: the second request is
+/// called 1 s after it, and a second that hangs has the first released at the
+/// request timeout, both counted from there.
+#[tokio::test(start_paused = true)]
+async fn the_forced_arm_waits_from_the_hand_over() {
+    let flags = ["--arm", "forced", "--pairs", "1"];
+    let (double, report) = run_plan(&flags, 0, None, |name, nth| match nth {
+        _ if is_control(name) => stores(10 * MS),
+        0 => stores(10 * MS).after(3 * S),
+        _ => HANGS,
+    })
+    .await;
+    let name = ".00000000";
+    assert_eq!(double.times(Op::HandOver, name), [3 * S, 4 * S]);
+    assert_eq!(double.times(Op::Release, name), [23 * S]);
+    assert_eq!(report["pairs"].as_array().expect("pairs").len(), 1);
+}
+
+/// Creates of the forced arm that do not overlap are made again while the PUTs
+/// it announced last, and then it ends short.
+#[tokio::test(start_paused = true)]
+async fn the_forced_arm_does_not_go_on_for_ever() {
+    // The second request and the control wait for longer than the first is open.
+    let never = |name: &str, nth: usize| match nth {
+        0 if !is_control(name) => stores(10 * MS),
+        _ => answers(503, 10 * MS).after(30 * S),
+    };
+    for (flags, creates, apart) in [
+        (&["--pairs", "2"][..], 6, 2),
+        (&["--pairs", "2", "--max-puts", "5"], 4, 1),
+        (&["--pairs", "2", "--max-puts", "3"], 3, 1),
+    ] {
+        let flags: Vec<&str> = ["--arm", "forced"].iter().chain(flags).copied().collect();
+        let (double, report) = run_plan(&flags, 0, None, never).await;
+        assert_eq!(double.times(Op::Create, "").len(), creates, "{flags:?}");
+        assert_eq!(report["requests"]["creates"], creates);
+        assert_eq!(report["pairs"], json!([]));
+        let listed = report["not_overlapping"].as_array().expect("a list");
+        assert_eq!(listed.len(), apart, "{flags:?}");
+        assert_eq!(report["stopped"], "short");
+        assert_eq!(report["exit_code"], EXIT_UNDECIDED);
+    }
+
+    // Three that end early leave the PUTs to make the fourth again.
+    let flags = ["--arm", "forced", "--pairs", "4"];
+    let (double, report) = run_plan(&flags, 0, None, move |name, nth| match upload_of(name) {
+        0..3 => answers(503, 50 * MS),
+        3 => never(name, nth),
+        _ if nth == 0 => stores(10 * MS),
+        _ => answers(503, 10 * MS),
+    })
+    .await;
+    assert_eq!(double.times(Op::Create, "").len(), 3 + 3 + 3);
+    assert_eq!(report["pairs"][0]["name"], "probe/r/0/r.00000004");
+    assert_eq!(report["not_overlapping"][0]["name"], "probe/r/3/r.00000003");
+    assert_eq!(report["stopped"], "short", "one pair of four");
 }
 
 /// The run goes on to 300 pairs for 6 to 9 slow second requests in the first

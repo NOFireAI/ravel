@@ -6,6 +6,10 @@
 //! the late arm every upload is a task of its own, so one that hangs holds up
 //! no other; the forced arm makes one pair after another. The tasks report what
 //! happened as an `Event`, and only the `Ledger` counts.
+//!
+//! The waits of an arm run from the moment a request is handed to the HTTP
+//! client, which the client tells it, and not from the call: a create can wait
+//! for an access token in between.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -27,7 +31,7 @@ use tokio::task::JoinSet;
 
 use self::report::{
     Attempt, ContractBreak, Late, LateRead, Pair, Record, Refused, Requests, Row, Stopped,
-    needs_more, read_name,
+    needs_more, overlapped, read_name,
 };
 pub use self::report::{
     EXIT_CONTRACT_BROKEN, EXIT_DECIDED, EXIT_UNDECIDED, REPORT_VERSION, Report,
@@ -92,13 +96,16 @@ pub struct ProbeCreateArgs {
     #[arg(long, value_name = "BYTES", default_value_t = 780_000,
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub object_bytes: usize,
-    /// How long the first create of a pair is open before the second is sent,
-    /// in the natural and the forced arm.
+    /// How long the request of the first create of a pair is open before the
+    /// second is sent, in the natural and the forced arm. A wait for an access
+    /// token before the request does not count.
     #[arg(long, value_name = "DURATION", default_value = "1s",
           value_parser = humantime::parse_duration)]
     pub overlap_after: Duration,
     /// Pairs to make. Omitted, 100 in the natural arm and 20 in the forced arm.
-    /// Fewer than 100 do not decide. The late arm makes none.
+    /// Fewer than 100 do not decide. A pair whose second request or control was
+    /// sent after the first create ended is not counted. The late arm makes
+    /// none.
     #[arg(long, value_name = "COUNT",
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub pairs: Option<usize>,
@@ -110,7 +117,8 @@ pub struct ProbeCreateArgs {
     #[arg(long, value_name = "COUNT", default_value_t = 1_000_000,
           value_parser = clap::value_parser!(u64).range(1..))]
     pub max_puts: u64,
-    /// How long an upload is open in the late arm before it is dropped.
+    /// How long the request of an upload is open in the late arm before it is
+    /// dropped. A wait for an access token before the request does not count.
     #[arg(long, value_name = "DURATION", default_value = "5s",
           value_parser = humantime::parse_duration)]
     pub late_after: Duration,
@@ -270,15 +278,23 @@ impl Settings {
 }
 
 /// The store, as the arms use it. Each create and each read is one request.
+/// `handed_over` gets the answer's `sent_nanos` as the request is handed to
+/// the HTTP client, and is dropped when a create ends without a request.
 #[async_trait]
 trait ProbeClient: Send + Sync + 'static {
-    async fn create(&self, name: &str, data: Bytes) -> CreateAnswer;
+    async fn create(
+        &self,
+        name: &str,
+        data: Bytes,
+        handed_over: Option<oneshot::Sender<u64>>,
+    ) -> CreateAnswer;
     /// The last 64 KiB of `data` are sent when `release` resolves.
     async fn create_with_held_tail(
         &self,
         name: &str,
         data: Bytes,
         release: oneshot::Receiver<()>,
+        handed_over: Option<oneshot::Sender<u64>>,
     ) -> CreateAnswer;
     async fn read(&self, name: &str, expected: &Bytes) -> ReadAnswer;
     async fn delete(&self, name: &str) -> Result<(), StoreError>;
@@ -328,8 +344,13 @@ struct StoreClient {
 
 #[async_trait]
 impl ProbeClient for StoreClient {
-    async fn create(&self, name: &str, data: Bytes) -> CreateAnswer {
-        self.probe.create(name, data).await
+    async fn create(
+        &self,
+        name: &str,
+        data: Bytes,
+        handed_over: Option<oneshot::Sender<u64>>,
+    ) -> CreateAnswer {
+        self.probe.create(name, data, handed_over).await
     }
 
     async fn create_with_held_tail(
@@ -337,8 +358,11 @@ impl ProbeClient for StoreClient {
         name: &str,
         data: Bytes,
         release: oneshot::Receiver<()>,
+        handed_over: Option<oneshot::Sender<u64>>,
     ) -> CreateAnswer {
-        self.probe.create_with_held_tail(name, data, release).await
+        self.probe
+            .create_with_held_tail(name, data, release, handed_over)
+            .await
     }
 
     async fn read(&self, name: &str, expected: &Bytes) -> ReadAnswer {
@@ -409,7 +433,10 @@ enum Event {
 #[derive(Debug, Default)]
 struct Taken {
     creates: AtomicU64,
+    /// Pairs started, those that turned out not to overlap included.
     pairs: AtomicU64,
+    /// Pairs that did not overlap. Another is made for each.
+    not_overlapping: AtomicU64,
     /// Pairs to start, raised when the run goes on.
     most_pairs: AtomicU64,
     drops: AtomicU64,
@@ -442,20 +469,44 @@ impl<C: ProbeClient, K: ProbeClock> Shared<C, K> {
     }
 
     fn take_create(&self) -> bool {
-        take(&self.taken.creates, 1, self.settings.max_puts)
+        take(&self.taken.creates, 1, self.settings.most_puts())
     }
 
     /// The second request and the control of one more pair.
     fn take_pair(&self) -> bool {
-        let most = self.taken.most_pairs.load(Ordering::SeqCst);
+        let most = self.taken.most_pairs.load(Ordering::SeqCst)
+            + self.taken.not_overlapping.load(Ordering::SeqCst);
         if !take(&self.taken.pairs, 1, most) {
             return false;
         }
-        let taken = take(&self.taken.creates, 2, self.settings.max_puts);
+        let taken = take(&self.taken.creates, 2, self.settings.most_puts());
         if !taken {
             self.taken.pairs.fetch_sub(1, Ordering::SeqCst);
         }
         taken
+    }
+
+    /// Waits until the request of `create` has been open for `wait`, and gives
+    /// the time it was handed over, or the answer when `create` ends first.
+    async fn open_for(
+        &self,
+        create: &mut (impl Future<Output = CreateAnswer> + Unpin),
+        handed_over: oneshot::Receiver<u64>,
+        wait: u64,
+    ) -> Result<u64, CreateAnswer> {
+        let due = async {
+            let Ok(sent) = handed_over.await else {
+                // No request was sent, and the end of `create` says so.
+                return std::future::pending().await;
+            };
+            self.clock.sleep_until(sent.saturating_add(wait)).await;
+            sent
+        };
+        tokio::select! {
+            biased;
+            answer = create => Err(answer),
+            sent = due => Ok(sent),
+        }
     }
 
     async fn read(&self, name: &str, expected: &Bytes) -> &'static str {
@@ -497,23 +548,24 @@ impl<C: ProbeClient, K: ProbeClock> Shared<C, K> {
         data: &Bytes,
         create: impl Future<Output = CreateAnswer>,
         ended: Option<oneshot::Sender<()>>,
-    ) {
+    ) -> Attempt {
         let answer = create.await;
         if let Some(ended) = ended {
             // Nobody waits when the first request was released already.
             let _ = ended.send(());
         }
-        let refused = Attempt::new(&answer, 0).is_refused();
+        let attempt = Attempt::new(&answer, 0);
         self.emit(Event::PairEnded { pair, role, answer });
-        if refused {
+        if attempt.is_refused() {
             let read = self.read(name, data).await;
             self.emit(Event::PairRead { pair, role, read });
         }
+        attempt
     }
 
-    /// Sends the second request and the control at one instant, and waits for
+    /// Calls the second create and the control at one instant, and waits for
     /// both and for `first`, which is open. `ended` learns when the second
-    /// request ended.
+    /// create ended.
     async fn pair(
         &self,
         pair: u64,
@@ -528,58 +580,59 @@ impl<C: ProbeClient, K: ProbeClock> Shared<C, K> {
             name: name.to_string(),
             control_name: control_name.clone(),
         });
-        let second = self.client.create(name, data.clone());
-        let control = self.client.create(&control_name, data.clone());
-        tokio::join!(
+        let second = self.client.create(name, data.clone(), None);
+        let control = self.client.create(&control_name, data.clone(), None);
+        let (second, control, first) = tokio::join!(
             self.pair_create(pair, Role::Second, name, data, second, ended),
             self.pair_create(pair, Role::Control, &control_name, data, control, None),
             self.pair_create(pair, Role::First, name, data, first, None),
         );
+        if !overlapped(&first, &second, &control) {
+            self.taken.not_overlapping.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// One upload of the natural arm.
     async fn natural(&self, upload: u64) {
         let name = self.settings.name(upload);
         let data = self.settings.bytes_of(&name);
-        let due = self.clock.now_nanos() + self.settings.overlap_after_ns;
-        let mut first = self.client.create(&name, data.clone());
-        let ended = tokio::select! {
-            biased;
-            answer = &mut first => Some(answer),
-            () = self.clock.sleep_until(due) => None,
-        };
-        let answer = match ended {
-            Some(answer) => answer,
-            None if self.take_pair() => {
+        let (hand_over, handed_over) = oneshot::channel();
+        let mut first = self.client.create(&name, data.clone(), Some(hand_over));
+        let wait = self.settings.overlap_after_ns;
+        let answer = match self.open_for(&mut first, handed_over, wait).await {
+            Err(answer) => answer,
+            Ok(_) if self.take_pair() => {
                 return self.pair(upload, &name, &data, first, None).await;
             }
-            None => first.await,
+            Ok(_) => first.await,
         };
         self.single(&name, &data, answer).await;
     }
 
-    /// The forced arm, one pair after another.
+    /// The forced arm, one pair after another. A pair that did not overlap is
+    /// made again as long as the PUTs of [`Settings::most_puts`] last.
     async fn forced(&self) {
-        for upload in 0..self.settings.pairs as u64 {
-            if !self.take_create() {
+        let asked = self.settings.pairs as u64;
+        for upload in 0.. {
+            let again = self.taken.not_overlapping.load(Ordering::SeqCst);
+            if upload >= asked + again || !self.take_create() {
                 return;
             }
             let name = self.settings.name(upload);
             let data = self.settings.bytes_of(&name);
-            let sent = self.clock.now_nanos();
             let (release, released) = oneshot::channel();
-            let mut first = self
-                .client
-                .create_with_held_tail(&name, data.clone(), released);
-            let ended = tokio::select! {
-                biased;
-                answer = &mut first => Some(answer),
-                () = self.clock.sleep_until(sent + self.settings.overlap_after_ns) => None,
+            let (hand_over, handed_over) = oneshot::channel();
+            let mut first =
+                self.client
+                    .create_with_held_tail(&name, data.clone(), released, Some(hand_over));
+            let wait = self.settings.overlap_after_ns;
+            let sent = match self.open_for(&mut first, handed_over, wait).await {
+                Ok(sent) => sent,
+                Err(answer) => {
+                    self.single(&name, &data, answer).await;
+                    continue;
+                }
             };
-            if let Some(answer) = ended {
-                self.single(&name, &data, answer).await;
-                continue;
-            }
             if !self.take_pair() {
                 let _ = release.send(());
                 let answer = first.await;
@@ -608,21 +661,17 @@ impl<C: ProbeClient, K: ProbeClock> Shared<C, K> {
     async fn late(self: Arc<Self>, upload: u64) {
         let name = self.settings.name(upload);
         let data = self.settings.bytes_of(&name);
-        let due = self.clock.now_nanos() + self.settings.late_after_ns;
-        let mut create = self.client.create(&name, data.clone());
-        let ended = tokio::select! {
-            biased;
-            answer = &mut create => Some(answer),
-            () = self.clock.sleep_until(due) => None,
-        };
+        let (hand_over, handed_over) = oneshot::channel();
+        let mut create = self.client.create(&name, data.clone(), Some(hand_over));
+        let wait = self.settings.late_after_ns;
         let most = self.settings.late_count as u64;
-        let answer = match ended {
-            Some(answer) => answer,
-            None if take(&self.taken.drops, 1, most) => {
+        let answer = match self.open_for(&mut create, handed_over, wait).await {
+            Err(answer) => answer,
+            Ok(_) if take(&self.taken.drops, 1, most) => {
                 drop(create);
                 return self.follow(name, data).await;
             }
-            None => create.await,
+            Ok(_) => create.await,
         };
         self.single(&name, &data, answer).await;
     }
@@ -694,6 +743,7 @@ struct Ledger {
     start: u64,
     open: BTreeMap<u64, OpenPair>,
     pairs: Vec<Pair>,
+    not_overlapping: Vec<Pair>,
     refused: Vec<Refused>,
     breaks: Vec<ContractBreak>,
     late: Vec<Late>,
@@ -823,7 +873,11 @@ impl Ledger {
     fn finish(&mut self, pair: u64) {
         if let Some(finished) = self.open.get(&pair).and_then(OpenPair::finished) {
             self.open.remove(&pair);
-            self.pairs.push(finished);
+            if overlapped(&finished.first, &finished.second, &finished.control) {
+                self.pairs.push(finished);
+            } else {
+                self.not_overlapping.push(finished);
+            }
         }
     }
 }
@@ -934,6 +988,7 @@ async fn probe<C: ProbeClient, K: ProbeClock>(
     };
     Ok(Record {
         pairs: ledger.pairs,
+        not_overlapping: ledger.not_overlapping,
         pairs_unfinished: ledger.open.len(),
         refused: ledger.refused,
         breaks: ledger.breaks,
