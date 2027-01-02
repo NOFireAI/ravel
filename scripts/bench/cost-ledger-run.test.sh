@@ -224,7 +224,7 @@ done
 # With a file `stubborn` the server ignores SIGTERM.
 # usage: fake.py DIR [PORT ROWS SERIES]
 cat > "$TMP/fake.py" << 'EOF'
-import http.server, json, os, signal, sys
+import http.server, json, os, signal, sys, time
 
 tmp, scrapes = sys.argv[1], 0
 mode_now, mode_scrapes = None, 0
@@ -287,6 +287,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         global scrapes
         mode = open(tmp + "/mode").read()
+        if mode == "slow" and self.path != "/metrics":
+            time.sleep(2)
         if self.path == "/metrics":
             scrapes += 1
             self.answer(metrics(mode).encode())
@@ -321,7 +323,7 @@ send() {
     --interval-ms 1 --window-max "$1" --out "$TMP/client.tsv" && cat "$TMP/client.tsv"
 }
 ask() {
-  python3 "$CLIENT" query --url "$URL" --token-file "$TMP/token" --rounds 2 --rows 10 --series 6 --out "$TMP/asked.tsv" \
+  python3 "$CLIENT" query --url "$URL" --token-file "$TMP/token" --rounds 2 --rows 10 --series 6 --timeout "${1:-20}" --out "$TMP/asked.tsv" \
     && cat "$TMP/asked.tsv"
 }
 expect "requests acknowledged in full are counted" 0 $'requests_acknowledged_logs\t2' send 20
@@ -340,6 +342,9 @@ else
 fi
 printf short > "$TMP/mode"
 expect "a query that misses a row fails" 1 "logs: got 9.0, want 10" ask
+printf slow > "$TMP/mode"
+expect "a query without an answer in time fails" 1 "no answer to the query metrics instant within 1 s" ask 1
+expect "a slow answer in time is counted" 0 $'queries_answered\t8' ask
 printf stuck > "$TMP/mode"
 expect "a flush that does not come fails the run" 1 "no flushed after 1 s" \
   python3 "$CLIENT" wait --url "$URL" --for flushed --timeout 1
@@ -574,6 +579,7 @@ if [ "\${2:-}" = send ]; then
   printf '%s\t600\n' requests_{sent,acknowledged}_{logs,metrics} > "\${@: -1}"
   exit 0
 fi
+if [ "\${2:-}" = query ]; then echo "\$*" > "\$FAKE_DIR/query-args"; fi
 PYTHONPATH="$TMP/clock-py" exec "$(command -v python3)" "\$@"
 EOF
 cat > "$TMP/clock-server" << EOF
@@ -688,6 +694,11 @@ if grep -qF -- "$text" "$TMP/hour/server-args"; then ok "its server has $text"; 
 for text in "--requests 600 --records 2048 --services 1024 --series 8000 --interval-ms 1000" "--body-words 80 --pod-hex 64"; do
   if grep -qF -- "$text" "$TMP/hour/send-args"; then ok "its sending has $text"; else bad "its sending has $text"; fi
 done
+if grep -qF -- "--rounds 1 --timeout 690 " "$TMP/hour/query-args"; then
+  ok "its queries wait longer than the deadline of the server"
+else
+  bad "its queries wait longer than the deadline of the server: $(cat "$TMP/hour/query-args")"
+fi
 for figure in merges_logs merges_metrics compaction_puts_besides_objects fold_compaction_records_read maintenance_pass_lists \
   maintenance_pass_delimited_lists compaction_pass_lists compaction_pass_delimited_lists fold_tick_delimited_lists \
   fold_tick_lists_metrics ledger_exit_sealed_json ledger_exit_sealed_markdown; do
