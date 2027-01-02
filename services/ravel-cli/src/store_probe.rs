@@ -96,8 +96,8 @@ pub struct ProbeCreateArgs {
     #[arg(long, value_name = "DURATION", default_value = "1s",
           value_parser = humantime::parse_duration)]
     pub overlap_after: Duration,
-    /// Pairs to make. The natural arm makes 100 and the forced arm 20 when it
-    /// is not given. Fewer than 100 do not decide.
+    /// Pairs to make. Omitted, 100 in the natural arm and 20 in the forced arm.
+    /// Fewer than 100 do not decide. The late arm makes none.
     #[arg(long, value_name = "COUNT",
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub pairs: Option<usize>,
@@ -117,8 +117,8 @@ pub struct ProbeCreateArgs {
     #[arg(long, value_name = "COUNT", default_value_t = 5,
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub late_count: usize,
-    /// Write under this prefix. A missing trailing slash is added. Without the
-    /// flag it is `probe/` and a run id. Refused under `t/` and `sys/`.
+    /// Write under this prefix. Omitted, `probe/` and a run id. A missing
+    /// trailing slash is added. Refused under `t/` and `sys/`.
     #[arg(long, value_name = "PREFIX")]
     pub prefix: Option<String>,
     /// Do not delete the single uploads that were stored.

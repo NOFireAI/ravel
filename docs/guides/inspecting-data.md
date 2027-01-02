@@ -1500,6 +1500,129 @@ The JSON form has no field for this reason. The `storage_classes` rows show it:
 the pages. It counts calls, not billed requests: a call that the client
 retried is one call. The calls count under the store task `harness`.
 
+## `store probe-create`
+
+The command measures how a second create of an object name fares while the first
+create of that name is still open. A server that wanted to send an upload again
+when the first request hangs would need that figure. Run it once for each store
+you want to know about, from a host in the zone of your servers.
+
+It writes to the bucket, and it costs money. Give it an empty bucket of its own:
+
+- It refuses to start when the bucket holds a key under `t/` or `sys/`, where
+  Ravel keeps its own objects, or when `--prefix` is under either.
+- It writes only under its prefix, `probe/` and a run id unless you give one.
+- It deletes each single upload that was stored, as it goes. `--keep-objects`
+  leaves them. It leaves the objects of the pairs, and those of a create that was
+  dropped, refused or got no answer. A run that Ctrl-C or a broken contract ends
+  can leave the uploads that were open at that moment. Delete the bucket, or the
+  prefix, when you are done.
+- On GCS, turn soft delete off for the bucket first. On S3, leave versioning off.
+  Otherwise the store keeps, and bills, every upload the run deleted.
+
+It works with `--store s3` and `--store gcs`, and refuses `--store azure`. Each
+create and each read is one HTTP request: nothing is retried, and no redirect is
+followed. Deletes and the listing at the start use the ordinary client, with its
+retries.
+
+There are three arms:
+
+```sh
+# Uploads at a steady rate. An upload open for 1 s makes a pair.
+ravel-cli --store gcs --gcs-bucket my-empty-bucket store probe-create
+
+# Stalls the first create of each pair before its last 64 KiB.
+ravel-cli --store gcs --gcs-bucket my-empty-bucket store probe-create --arm forced
+
+# Drops uploads open for 5 s, and reads each name for 70 minutes.
+ravel-cli --store gcs --gcs-bucket my-empty-bucket store probe-create --arm late \
+  --json > late.json
+```
+
+- **natural** sends 50 uploads a second. When one has been open for 1 s, it
+  sends the same bytes to the same name, and at the same moment to a fresh name,
+  the control. The three are a pair when all of them have ended. It stops at 100
+  pairs. When the second request took over 1 s in 6 to 9 of those, it goes on to
+  300.
+- **forced** makes 20 pairs, one after another. The first create is sent without
+  its last 64 KiB, the second request and the control follow 1 s later, and the
+  first gets its last bytes when the second has ended, or at the request timeout.
+- **late** sends uploads as natural does, and drops each that has been open for
+  5 s. It reads the name at once and then every 10 s for 70 minutes. It drops 5,
+  and then sends no more uploads.
+
+After every 409 and every 412 the command reads the name and keeps the answer:
+`absent`, `same`, `other` bytes, or `failed`.
+
+An upload that hangs does not lower the rate. In an outage where every upload
+hangs for the 20 s request timeout, 50 a second are 1,000 open connections and
+780 MB of memory. Raise the open file limit (`ulimit -n`) above that.
+
+### What a run costs
+
+Before the first upload the command prints, to stderr, the bucket, the prefix,
+the arm, the rate, and the most requests and bytes it may send.
+
+If one upload in 7,000 is open for 1 s, a natural run finds its 100 pairs in
+about 700,000 uploads. With no `--max-puts` it stops at 1,000,000 PUTs whatever
+it has found. At 50 a second that is 3 h 53 min and 5 h 33 min. With the list prices of
+S3 Standard and of GCS Standard in one region, $5.00 for a million PUTs and $0.40
+for a million GETs:
+
+| | 700,000 PUTs | 1,000,000 PUTs |
+|---|---|---|
+| PUTs | 0.7 x $5.00 = $3.50 | 1 x $5.00 = $5.00 |
+| GETs, about 100 after the 412s of 100 pairs | 0.0001 x $0.40 = $0.00004 | $0.00004 |
+| Deletes | free | free |
+| Bytes sent | 700,000 x 780,000 = 546 GB | 780 GB |
+| If soft delete is left on for 7 days, at $0.020 per GiB-month | 508.5 GiB x 7/30 x $0.020 = $2.37 | 726.4 GiB x 7/30 x $0.020 = $3.39 |
+
+Sending the bytes is free from a host in the bucket's region. The 200 objects
+that 100 pairs leave are 156 MB, less than one cent a month. Check your own
+region's prices.
+
+### The report
+
+The report has the counts over the first 100 pairs, in order of the second
+request's send, and over the first 300 when the run went on. Then it names the
+rows of the table below that the counts select, or says `no row applies`. Two
+rows can apply, and then both are named.
+
+| Row | The counts |
+|---|---|
+| `like-another-key` | The second request took over 1 s in at most 5 pairs of 100, and ended before the first in 90 or more. |
+| `held-by-the-first` | It took over 1 s in 10 pairs of 100 or more, or ended within 0.3 s of the first in 10 or more. |
+| `not-decided` | It took over 1 s in 6 to 9 of the first 100 pairs, and there are not 300. |
+| `both-slow` | The second request and the control both took over 1 s in 10 pairs of 100 or more. |
+| `conflict-on-gcs` | GCS answered a create with a 409, in a pair or not. |
+| `refused-without-object` | A create got a 412, and the name held no object. |
+| `created-twice` | Two creates of one name both got a 2xx. |
+| `late-landing` | A dropped create landed more than 60 s after it was dropped. |
+
+Over 300 pairs the same shares decide: 5 percent, 10 percent and 90 percent. The
+first four rows need 100 pairs and come from the natural arm only. In the forced
+arm the first request ends because the second did, so its times say nothing about
+chance.
+
+Compare `second ended within 0.3 s of the first` with the same line for the
+control, which is how often that happens by chance. `second failed` counts second
+requests that got no answer, or one other than a 2xx, a 409 or a 412. One that
+failed fast counts as fast, so a run with many of them says little.
+
+After the rows come a record for each pair, with its names, times in nanoseconds
+from the start of the run, statuses and reads, and then the uploads: how many, the
+failures by kind, and the p50, p99 and p99.9 of their time, failed ones included.
+
+With `--json` the report is one JSON object. Its `version` is 1. A change that
+removes or renames a field, or changes what one means, raises it.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The counts decide. In the late arm: as many dropped creates as you asked for were followed for the whole 70 minutes, and no failed read leaves open whether one landed more than 60 s after the drop. |
+| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
+| 2 | A usage error. |
+| 3 | The store broke the contract: `refused-without-object` or `created-twice`. The run stops at once. |
+
 ## `cost ledger`
 
 The command says what the store requests of one `ravel-server` process cost

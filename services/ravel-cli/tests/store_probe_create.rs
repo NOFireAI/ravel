@@ -7,11 +7,12 @@
 mod fake_s3;
 
 use std::future::Future;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output};
 use std::time::Duration;
 
 use ravel_object_store::gcs::fake::{FakeGcs, RecordedRequest};
 use serde_json::Value;
+use tempfile::NamedTempFile;
 
 const BUCKET: &str = "b";
 
@@ -42,16 +43,61 @@ fn ravel_cli(store: &[&str], tail: &[&str]) -> Command {
         .env("RAVEL_GCS_TEST_SKIP_SIGNATURE", "1")
         .args(store)
         .args(["store", "probe-create"])
-        .args(tail)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(tail);
     command
 }
 
-async fn run(mut command: Command) -> Output {
-    tokio::task::spawn_blocking(move || command.output().expect("ravel-cli runs"))
-        .await
-        .expect("join")
+/// The running command, killed if the test ends before it does: a run that
+/// finds nothing goes on for hours.
+struct Running {
+    child: Child,
+    stdout: NamedTempFile,
+    stderr: NamedTempFile,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Running {
+    fn start(mut command: Command) -> Running {
+        let stdout = NamedTempFile::new().expect("stdout file");
+        let stderr = NamedTempFile::new().expect("stderr file");
+        let child = command
+            .stdout(stdout.reopen().expect("stdout handle"))
+            .stderr(stderr.reopen().expect("stderr handle"))
+            .spawn()
+            .expect("ravel-cli starts");
+        Running {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    async fn output(mut self) -> Output {
+        let ended = async {
+            loop {
+                if let Some(status) = self.child.try_wait().expect("wait") {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let status = soon("the end of the command", ended).await;
+        Output {
+            status,
+            stdout: std::fs::read(self.stdout.path()).expect("stdout"),
+            stderr: std::fs::read(self.stderr.path()).expect("stderr"),
+        }
+    }
+}
+
+async fn run(command: Command) -> Output {
+    Running::start(command).output().await
 }
 
 fn report(output: &Output) -> Value {
@@ -124,7 +170,7 @@ async fn probe_reports_overlapping_creates() {
             "--json",
         ],
     );
-    let output = tokio::spawn(run(command));
+    let running = Running::start(command);
 
     soon("the first create", first.arrived()).await;
     soon("the second create of the name", second.arrived()).await;
@@ -153,7 +199,7 @@ async fn probe_reports_overlapping_creates() {
     second.release();
     control.release();
 
-    let output = output.await.expect("join");
+    let output = running.output().await;
     let report = report(&output);
     assert_eq!(output.status.code(), Some(1), "{report}");
     assert_eq!(report["exit_code"], 1);
