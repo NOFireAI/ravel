@@ -1513,10 +1513,10 @@ It writes to the bucket, and it costs money. Give it an empty bucket of its own:
   Ravel keeps its own objects, or when `--prefix` is under either.
 - It writes only under its prefix, `probe/` and a run id unless you give one.
 - It deletes each single upload that was stored, as it goes. `--keep-objects`
-  leaves them. It leaves the objects of the pairs, and those of a create that was
-  dropped or got no 2xx. A run that Ctrl-C or a broken contract ends
-  can leave the uploads that were open at that moment. Delete the bucket, or the
-  prefix, when you are done.
+  leaves them. It leaves the objects of the pairs, counted or not, and those of a
+  create that was dropped or got no 2xx. A run that Ctrl-C or a broken contract
+  ends can leave the uploads that were open at that moment. Delete the bucket, or
+  the prefix, when you are done.
 - On GCS, turn soft delete off for the bucket first. On S3, leave versioning off.
   Otherwise the store keeps, and bills, every upload the run deleted.
 
@@ -1539,24 +1539,37 @@ ravel-cli --store gcs --gcs-bucket my-empty-bucket store probe-create --arm late
   --json > late.json
 ```
 
-- **natural** sends 50 uploads a second. When one has been open for 1 s, it
-  sends the same bytes to the same name, and at the same moment to a fresh name,
-  the control. The three are a pair when all of them have ended. It stops at 100
-  pairs. When the second request took over 1 s in 6 to 9 of those, it goes on to
-  300.
+- **natural** starts 50 uploads a second. When the request of one has been open
+  for 1 s, it creates the same name again with the same bytes, and at the same
+  moment a fresh name, the control. It stops at 100 pairs. When the second request
+  took over 1 s in 6 to 9 of those, it goes on to 300.
 - **forced** makes 20 pairs, one after another. The first create is sent without
-  its last 64 KiB, the second request and the control follow 1 s later, and the
-  first gets its last bytes when the second has ended, or at the request timeout.
-- **late** sends uploads as natural does, and drops each that has been open for
-  5 s. It reads the name at once and then every 10 s for 70 minutes. It drops 5,
-  and then sends no more uploads.
+  its last 64 KiB, the second create and the control follow when its request has
+  been open for 1 s, and the first gets its last bytes when the second has ended,
+  or at its own request timeout.
+- **late** starts uploads as natural does, and drops each whose request has been
+  open for 5 s. It reads the name at once and then every 10 s for 70 minutes. It
+  drops 5, and then starts no more uploads.
+
+A create can wait for an access token before its request is sent, and then all
+creates wait together. That wait is not the store's: the 1 s, the 5 s and the
+request timeout run from the moment the request is handed to the HTTP client. An
+upload that gets no token makes no pair and no drop.
+
+Three creates are a pair when all of them have ended, and the requests of the
+second and of the control were both sent before the first ended. Otherwise they
+are in no count over the pairs, the report lists them as `not overlapping`, and
+the command makes another pair in their place. Their PUTs count toward
+`--max-puts`. The forced arm also sends no more than the three PUTs for each pair
+that it announced, so it can end with fewer pairs than you asked for.
 
 After every 409 and every 412 the command reads the name and keeps the answer:
 `absent`, `same`, `other` bytes, or `failed`.
 
 An upload that hangs does not lower the rate. In an outage where every upload
 hangs for the 20 s request timeout, 50 a second are 1,000 open uploads and
-780 MB of memory, and each pair adds two connections. Raise the open file limit
+780 MB of memory, and each pair adds two connections. Uploads that wait for an
+access token first are held in memory for that long too. Raise the open file limit
 (`ulimit -n`) above that.
 
 ### What a run costs
@@ -1592,11 +1605,11 @@ rows can apply, and then both are named.
 
 | Row | The counts |
 |---|---|
-| `like-another-key` | The second request took over 1 s in at most 5 pairs of 100, and ended before the first in 90 or more. |
+| `like-another-key` | The second request took over 1 s in at most 5 pairs of 100, and was answered with a 2xx, a 409 or a 412 before the first ended in 90 or more. |
 | `held-by-the-first` | It took over 1 s in 10 pairs of 100 or more, or ended within 0.3 s of the first in 10 or more. |
 | `not-decided` | It took over 1 s in 6 to 9 of the first 100 pairs, and there are not 300. |
 | `both-slow` | The second request and the control both took over 1 s in 10 pairs of 100 or more. |
-| `conflict-on-gcs` | GCS answered a create with a 409, in a pair or not. |
+| `conflict-on-gcs` | GCS answered a create with a 409, in a pair or not. In the natural arm this row decides nothing: one of the first four has to. |
 | `refused-without-object` | A create got a 412, and the name held no object. |
 | `created-twice` | Two creates of one name both got a 2xx. |
 | `late-landing` | A dropped create landed more than 60 s after it was dropped. |
@@ -1609,11 +1622,16 @@ chance.
 Compare `second ended within 0.3 s of the first` with the same line for the
 control, which is how often that happens by chance. `second failed` counts second
 requests that got no answer, or one other than a 2xx, a 409 or a 412. One that
-failed fast counts as fast, so a run with many of them says little.
+failed before the first ended is in `second ended before the first` and not in
+`second answered before the first ended`, which `like-another-key` is read from.
+One that hung until the request timeout is in `second over 1 s`.
 
 After the rows come a record for each pair, with its names, times in nanoseconds
-from the start of the run, statuses and reads, and then the uploads: how many, the
-failures by kind, and the p50, p99 and p99.9 of their time, failed ones included.
+from the start of the run, statuses and reads, the same for the creates that did
+not overlap, and then the uploads: how many, the failures by kind, and the p50, p99
+and p99.9 of their time, failed ones included. A create that ended before its
+request was sent, for want of a token for example, is listed as `not_sent`, and its
+time runs from the call.
 
 With `--json` the report is one JSON object. Its `version` is 1. A change that
 removes or renames a field, or changes what one means, raises it.
@@ -1621,7 +1639,7 @@ removes or renames a field, or changes what one means, raises it.
 | Exit code | Meaning |
 |---|---|
 | 0 | The counts decide. In the late arm: as many dropped creates as you asked for were followed for the whole 70 minutes, and no failed read leaves open whether one landed more than 60 s after the drop. |
-| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, `no row applies`, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
+| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, a natural run that selects none of the first four rows even when `conflict-on-gcs` applies, `not-decided`, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
 | 2 | A usage error. |
 | 3 | The store broke the contract: `refused-without-object` or `created-twice`. The run stops at once. |
 

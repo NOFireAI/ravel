@@ -514,20 +514,20 @@ Report the bytes and object counts at rest by state, key class, age and storage 
 
 ### store probe-create
 
-Measure how a second create of an object name fares while the first is open. Writes to the bucket and costs money: give it an empty bucket of its own. It refuses to start when the bucket holds a key under `t/` or `sys/`. Before the first upload it prints, to stderr, the bucket, the prefix, the arm, the rate and the most it may send. It deletes the single uploads that were stored as it goes, unless `--keep-objects` is given, and leaves the objects of the pairs and of the creates that were dropped or got no 2xx. Ctrl-C ends the run with the report of what there is. S3 and GCS only. Exit codes: 0, the counts decide; 1, they do not, which includes no row that applies, two rows that contradict each other, a 412 whose name could not be read, every run of the forced arm, a run with fewer pairs than were asked for or fewer than 100, and one that was interrupted; 3, the store broke the contract (two 2xx for one name, or a 412 with no object), which ends the run at once. In the late arm 0 means that `--late-count` dropped creates were followed for the whole 70 minutes, with no failed read that leaves a landing after 60 s open. An error ends the command with 1 too, with `Error:` on stderr and no report, and a usage error with 2
+Measure how a second create of an object name fares while the first is open. Writes to the bucket and costs money: give it an empty bucket of its own. It refuses to start when the bucket holds a key under `t/` or `sys/`. Before the first upload it prints, to stderr, the bucket, the prefix, the arm, the rate and the most it may send. It deletes the single uploads that were stored as it goes, unless `--keep-objects` is given, and leaves the objects of the pairs, counted or not, and of the creates that were dropped or got no 2xx. Ctrl-C ends the run with the report of what there is. S3 and GCS only. Exit codes: 0, the counts decide; 1, they do not, which includes shares of the pairs that select no row, also when a 409 on GCS selects one, two rows that contradict each other, a 412 whose name could not be read, every run of the forced arm, a run with fewer pairs than were asked for or fewer than 100, and one that was interrupted; 3, the store broke the contract (two 2xx for one name, or a 412 with no object), which ends the run at once. In the late arm 0 means that `--late-count` dropped creates were followed for the whole 70 minutes, with no failed read that leaves a landing after 60 s open. An error ends the command with 1 too, with `Error:` on stderr and no report, and a usage error with 2
 
 | Flag | Environment variable | Default | Help |
 | --- | --- | --- | --- |
 | `--arm` |  | `natural` | Which of the three measurements to make |
 | `--json` |  | off | Print the report as one JSON object instead of text |
 | `--keep-objects` |  | off | Do not delete the single uploads that were stored |
-| `--late-after` |  | `5s` | How long an upload is open in the late arm before it is dropped |
+| `--late-after` |  | `5s` | How long the request of an upload is open in the late arm before it is dropped. A wait for an access token before the request does not count |
 | `--late-count` |  | `5` | Dropped creates the late arm follows |
 | `--max-pairs` |  | `300` | Pairs the natural arm goes on to when the second request was over 1 s in 6 to 9 of the first 100. They are read over 300 |
 | `--max-puts` |  | `1000000` | PUTs after which no more are sent, whatever the run has found |
 | `--object-bytes` |  | `780000` | Bytes of each object. They do not compress. The forced arm needs more than 65536, which is what it holds back |
-| `--overlap-after` |  | `1s` | How long the first create of a pair is open before the second is sent, in the natural and the forced arm |
-| `--pairs` |  | derived | Pairs to make. Omitted, 100 in the natural arm and 20 in the forced arm. Fewer than 100 do not decide. The late arm makes none |
+| `--overlap-after` |  | `1s` | How long the request of the first create of a pair is open before the second is sent, in the natural and the forced arm. A wait for an access token before the request does not count |
+| `--pairs` |  | derived | Pairs to make. Omitted, 100 in the natural arm and 20 in the forced arm. Fewer than 100 do not decide. A pair whose second request or control was sent after the first create ended is not counted. The late arm makes none |
 | `--prefix` |  | derived | Write under this prefix. Omitted, `probe/` and a run id. A missing trailing slash is added. Refused under `t/` and `sys/` |
 | `--rate` |  | `50` | Uploads sent each second in the natural and the late arm, at least 25. An upload that hangs does not lower the rate |
 
