@@ -812,6 +812,10 @@ pub struct PutCounts {
     pub started_in_window: u64,
     /// The most calls open at once, by shard.
     pub most_open: BTreeMap<u32, u64>,
+    /// The most flushes at once, over all shards, that had sent their first
+    /// data PUT and had no commit record stored.
+    pub most_uncommitted: u64,
+    uncommitted: u64,
     open: BTreeMap<u32, u64>,
     calls_by_key: HashMap<String, u64>,
 }
@@ -830,6 +834,8 @@ pub struct WindowFaultStore {
     window: Range<i64>,
     rules: Vec<HoldRule>,
     counts: Mutex<PutCounts>,
+    data_objects: Mutex<BTreeMap<(u32, u64), Bytes>>,
+    stored_commits: Mutex<BTreeMap<String, i64>>,
 }
 
 /// Counts one call as open until it is dropped, so a cancelled call closes too.
@@ -863,7 +869,20 @@ impl WindowFaultStore {
             window,
             rules,
             counts: Mutex::new(PutCounts::default()),
+            data_objects: Mutex::new(BTreeMap::new()),
+            stored_commits: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The object of each flush's data PUT, stored or not, by shard and
+    /// `writer_seq`.
+    pub fn data_objects(&self) -> BTreeMap<(u32, u64), Bytes> {
+        self.data_objects.lock().expect("data objects").clone()
+    }
+
+    /// The reading of the clock at which each commit record was stored, by key.
+    pub fn stored_commits(&self) -> BTreeMap<String, i64> {
+        self.stored_commits.lock().expect("commits").clone()
     }
 
     pub fn inner(&self) -> &MemoryStore {
@@ -901,6 +920,10 @@ impl WindowFaultStore {
             call: *calls,
         };
         *counts.started.entry(class).or_insert(0) += 1;
+        if class == PutClass::Data && put.call == 1 {
+            counts.uncommitted += 1;
+            counts.most_uncommitted = counts.most_uncommitted.max(counts.uncommitted);
+        }
         let open = counts.open.entry(shard).or_insert(0);
         *open += 1;
         let open = *open;
@@ -964,9 +987,18 @@ impl ObjectStoreBackend for WindowFaultStore {
             PutClass::Commit => Self::COMMIT_PUT,
         };
         let (hold, _open) = self.arrive(key, flush);
+        if class == PutClass::Data {
+            let mut objects = self.data_objects.lock().expect("data objects");
+            objects.insert((flush.1, flush.2), data.clone());
+        }
         let answer = self.answer(hold, latency, key, data, opts).await;
         let mut counts = self.counts.lock().expect("counts");
         *counts.finished.entry(class).or_insert(0) += 1;
+        if class == PutClass::Commit && answer.is_ok() {
+            counts.uncommitted -= 1;
+            let mut commits = self.stored_commits.lock().expect("commits");
+            commits.insert(key.to_string(), self.clock.now_ns());
+        }
         drop(counts);
         answer
     }

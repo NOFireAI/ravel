@@ -403,6 +403,15 @@ impl FakeGcs {
         config
     }
 
+    /// As [`Self::config`], with the retries a production store has:
+    /// [`GcsConfig::new`] leaves them to `object_store`'s defaults.
+    pub fn config_with_production_retries(&self) -> GcsConfig {
+        GcsConfig {
+            retry: GcsConfig::new(self.bucket()).retry,
+            ..self.config()
+        }
+    }
+
     /// Every request received so far, in arrival order.
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.inner.requests.lock().clone()
