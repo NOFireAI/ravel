@@ -493,8 +493,9 @@ pub const DEFAULT_SNAPSHOT_PART_MAX_ENTRIES: usize = 250_000;
 /// Default `fold_bucket_concurrency`: the number of per-(shard, hour) bucket
 /// discovery LISTs a single fold keeps in flight at once, and the number of
 /// one bucket's L0 commit-record GETs it keeps in flight (ADR-0063 section 3,
-/// mirroring the resolve path's in-flight bound). 8 matches the resolve
-/// path's fan-out order without saturating a small backend.
+/// mirroring the resolve path's in-flight bound), and the most metrics objects
+/// it reads at once for name postings. 8 matches the resolve path's fan-out
+/// order without saturating a small backend.
 pub const DEFAULT_FOLD_BUCKET_CONCURRENCY: usize = 8;
 /// Default `key_index_build_max_pairs`: 8,000,000 (entry, key8) pairs (see
 /// [`CatalogConfig::key_index_build_max_pairs`] for the bound a pass holds
