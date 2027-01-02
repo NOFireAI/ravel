@@ -84,7 +84,8 @@
 #     sealed.prom, follows the merge of the hour for every shard of both signals,
 #     its fold for both, and one more maintenance pass and one more fold of each
 #     signal. A pass during which the scrubber ran is not that one. An hour can be
-#     merged 66 minutes after it ends and is folded from 80 minutes on, so a run takes 1 h 40 min to 2 h 50 min, predicted.
+#     merged 66 minutes after it ends and is folded from 80 minutes on, so a run
+#     takes 1 h 40 min to 2 h 50 min, predicted.
 #   - ledger.json and ledger.md price the first scrape to the second, and
 #     ledger-sealed.json and ledger-sealed.md the second to the third.
 #   - It also leaves fold-before.prom, folded.prom, pass-start.prom and
