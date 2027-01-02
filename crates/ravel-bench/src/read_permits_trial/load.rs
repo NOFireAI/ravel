@@ -1,26 +1,32 @@
 //! The parent's side of a cell: the query clients, the open-loop writer, the
 //! probes, the heartbeat scrapes and the `/proc` readings.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
     Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use ravel_cpu_gate::GateSite;
 use ravel_server::otlp_http::{EFFECTIVE_INGEST_MODE_HEADER, INGEST_MODE_HEADER};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use super::fixture::FixtureIndex;
+use super::fixture::{FixtureIndex, FixtureQuery};
+use super::log_lines::line;
+use super::logs_fixture::scanned_every_block;
 use super::server::{ServerProcess, WRITE_TENANT};
-use super::{Cell, Writes};
+use super::{Cell, TrialSignal, Writes};
 use crate::distrib_crossover::stat_cpu_ms;
 use crate::saturation::{self, HostStamp, PROBE_INTERVAL_MS, Probe, meminfo_kib};
 use crate::saturation_run as run;
@@ -29,6 +35,8 @@ use crate::saturation_run as run;
 pub const POINTS_PER_WRITE: usize = 2_000;
 /// Metrics those points are spread over.
 const WRITE_METRICS: usize = 20;
+/// Lines in one logs write request.
+pub const LINES_PER_WRITE: usize = 1_000;
 /// Most write requests in flight. A write due while the writer is at the cap
 /// waits for a slot, and its latency counts the wait.
 pub const MAX_WRITES_IN_FLIGHT: usize = 4_096;
@@ -91,7 +99,7 @@ pub struct CellRun {
     pub rss_at_start_mib: f64,
     pub rss_peak_mib: f64,
     pub server_cpu_s: f64,
-    /// `segment_section` jobs on the read gate, in the whole cell.
+    /// Jobs of the signal's decode site on the read gate, in the whole cell.
     pub decode_jobs: f64,
     /// The same site's jobs the gate ran inline.
     pub decode_inline: f64,
@@ -231,7 +239,51 @@ pub fn write_body(points: usize, ts_ns: i64, seq: u64) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// Posts one OTLP metrics request asking for `mode`, and holds the server to
+/// An OTLP logs request of `lines` lines at `ts_ns`, the lines of one service
+/// and host under one resource. Requests of other `seq` carry other lines.
+pub fn logs_write_body(lines: usize, ts_ns: i64, seq: u64) -> Vec<u8> {
+    let time_unix_nano = u64::try_from(ts_ns).unwrap_or(0);
+    let mut streams: BTreeMap<(&str, u64), Vec<LogRecord>> = BTreeMap::new();
+    for i in 0..lines as u64 {
+        let line = line(seq.wrapping_mul(lines as u64).wrapping_add(i));
+        let (number, text) = line.severity;
+        streams
+            .entry((line.service, line.host))
+            .or_default()
+            .push(LogRecord {
+                time_unix_nano,
+                observed_time_unix_nano: time_unix_nano,
+                severity_number: i32::from(number),
+                severity_text: text.to_owned(),
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(line.body)),
+                }),
+                ..Default::default()
+            });
+    }
+    ExportLogsServiceRequest {
+        resource_logs: streams
+            .into_iter()
+            .map(|((service, host), log_records)| ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![
+                        attribute("service.name", service.to_owned()),
+                        attribute("host.name", format!("node-{host}")),
+                    ],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect(),
+    }
+    .encode_to_vec()
+}
+
+/// Posts one OTLP request asking for `mode`, and holds the server to
 /// having acknowledged it under that mode.
 pub async fn post_write(
     client: reqwest::Client,
@@ -279,19 +331,27 @@ struct QueryRecord {
     result: Result<(), String>,
 }
 
-/// Runs the fixture's query once and holds the answer to its sample count.
+/// Runs the fixture's query once and holds the answer to its count and, for
+/// logs, to [`scanned_every_block`].
 pub async fn query(
     client: &reqwest::Client,
     http: SocketAddr,
     fixture: &FixtureIndex,
 ) -> Result<(), String> {
-    let url = format!(
-        "http://{http}/api/v1/query?query={}&time={}",
-        run::encode_param(&fixture.query),
-        fixture.time_s
-    );
-    let response = client
-        .get(url)
+    let request = match &fixture.query {
+        FixtureQuery::Promql { query, time_s } => client.get(format!(
+            "http://{http}/api/v1/query?query={}&time={time_s}",
+            run::encode_param(query),
+        )),
+        FixtureQuery::Sql {
+            query,
+            start_s,
+            end_s,
+        } => client
+            .post(format!("http://{http}/api/v1/sql"))
+            .json(&serde_json::json!({"query": query, "start": start_s, "end": end_s})),
+    };
+    let response = request
         .bearer_auth(run::token(super::server::QUERY_TENANT))
         .timeout(QUERY_TIMEOUT)
         .send()
@@ -304,15 +364,21 @@ pub async fn query(
         return Err(format!("HTTP {code}: {}", head()));
     }
     let doc: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let counted = doc["data"]["result"][0]["value"][1]
-        .as_str()
-        .and_then(|v| v.parse::<f64>().ok());
+    let counted = match &fixture.query {
+        FixtureQuery::Promql { .. } => doc["data"]["result"][0]["value"][1]
+            .as_str()
+            .and_then(|v| v.parse::<f64>().ok()),
+        FixtureQuery::Sql { .. } => doc["data"]["rows"][0][0].as_f64(),
+    };
     if counted != Some(fixture.expected_count as f64) {
         return Err(format!(
             "expected a count of {}, got {}",
             fixture.expected_count,
             head()
         ));
+    }
+    if matches!(fixture.query, FixtureQuery::Sql { .. }) {
+        scanned_every_block(&doc["stats"], fixture.shape.decodes_per_query())?;
     }
     Ok(())
 }
@@ -419,13 +485,21 @@ pub fn run_cell(
         .collect();
     let writer = (cell.writes != Writes::None).then(|| {
         let client = reqwest::Client::new();
-        let (url, mode) = (format!("http://{http}/v1/metrics"), cell.writes.name());
+        let signal = fixture.shape.signal();
+        let (url, mode) = (
+            format!("http://{http}/v1/{}", signal.name()),
+            cell.writes.name(),
+        );
         let rate = load.write_rate;
         runtime.spawn(async move {
             open_loop(start, rate, length, MAX_WRITES_IN_FLIGHT, |i| {
                 let (client, url) = (client.clone(), url.clone());
                 async move {
-                    let body = write_body(POINTS_PER_WRITE, run::wall_now_ns(), i);
+                    let now_ns = run::wall_now_ns();
+                    let body = match signal {
+                        TrialSignal::Metrics => write_body(POINTS_PER_WRITE, now_ns, i),
+                        TrialSignal::Logs => logs_write_body(LINES_PER_WRITE, now_ns, i),
+                    };
                     post_write(client, url, mode, body).await
                 }
             })
@@ -524,7 +598,8 @@ pub fn run_cell(
         saturation::family_delta(&before, &after, family, labels).map_err(anyhow::Error::msg)
     };
     let read = "gate=\"read\"";
-    let site = "site=\"segment_section\"";
+    let site = format!("site=\"{}\"", fixture.shape.signal().decode_site().name());
+    let site = site.as_str();
     let permits = saturation::family_sum(&after, "ravel_cpu_gate_permits", &[read]);
     if permits != cell.arm.read_permits() as f64 {
         bail!("{}: the read gate has {permits} permits", cell.name());
@@ -636,6 +711,27 @@ mod tests {
         let stat = "cpu  10 20 30 1000 500 1 2 3 40 50\ncpu0 1 1 1 1 1 1 1 1 1 1\n";
         assert_eq!(busy_ms(stat), Some(660.0));
         assert_eq!(busy_ms("intr 1"), None);
+    }
+
+    #[test]
+    fn a_logs_write_holds_its_lines_once_by_resource() {
+        let bodies = |seq| {
+            let body = logs_write_body(200, 7, seq);
+            let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            let mut resources = std::collections::HashSet::new();
+            let mut bodies = std::collections::HashSet::new();
+            for of_resource in &request.resource_logs {
+                assert!(resources.insert(format!("{:?}", of_resource.resource)));
+                for record in &of_resource.scope_logs[0].log_records {
+                    assert_eq!(record.time_unix_nano, 7);
+                    assert!(bodies.insert(format!("{:?}", record.body)));
+                }
+            }
+            bodies
+        };
+        let (first, second) = (bodies(1), bodies(2));
+        assert_eq!((first.len(), second.len()), (200, 200));
+        assert!(first.is_disjoint(&second));
     }
 
     #[test]

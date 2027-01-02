@@ -1,4 +1,5 @@
 //! The compacted parts a trial queries, built once and kept as files.
+//! [`super::logs_fixture`] holds what only the logs fixture needs.
 //!
 //! Part `p` of [`FixtureConfig::parts`] is one shard bucket in an ingest hour
 //! of its own: `series` series of `l1_listing_charge`'s mix on a
@@ -9,6 +10,7 @@
 //! of the fold that follows.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,13 +20,16 @@ use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_segment::{ReaderLimits, decode_catalog_matching_v4, open_from_full};
-use ravel_types::{LabelSet, METRIC_NAME_LABEL, Signal, TenantId};
+use ravel_types::{LabelSet, METRIC_NAME_LABEL, Signal, TenantId, TimeRange};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::TrialSignal;
+use super::logs_fixture::LogsFixtureConfig;
 use super::server::{QUERY_TENANT, server_cli};
 use crate::l1_listing_charge::{
-    BucketGrid, BucketPlace, NS_PER_HOUR, SECTION_LABEL_DICT, SECTION_SERIES_IDS,
+    BucketGrid, BucketPlace, L0Bucket, NS_PER_HOUR, SECTION_LABEL_DICT, SECTION_SERIES_IDS,
     SECTION_SERIES_META, build_bucket_at, compact_window_at, series_labels,
 };
 use crate::saturation_run::{catalog_decode_bytes, tenant, wall_now_ns};
@@ -34,7 +39,7 @@ const INSTANCE_LABEL: &str = "instance";
 /// Parts built at once; each holds its flushes and its merge in memory.
 const BUILDERS: usize = 4;
 
-/// The shape of a fixture.
+/// The shape of a metrics fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixtureConfig {
     pub parts: usize,
@@ -102,23 +107,61 @@ impl FixtureConfig {
     }
 }
 
+/// The shape of a fixture of either signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FixtureShape {
+    Metrics(FixtureConfig),
+    Logs(LogsFixtureConfig),
+}
+
+impl From<&FixtureConfig> for FixtureShape {
+    fn from(config: &FixtureConfig) -> Self {
+        FixtureShape::Metrics(*config)
+    }
+}
+
+impl FixtureShape {
+    pub fn signal(&self) -> TrialSignal {
+        match self {
+            FixtureShape::Metrics(_) => TrialSignal::Metrics,
+            FixtureShape::Logs(_) => TrialSignal::Logs,
+        }
+    }
+
+    /// Jobs one query runs at the signal's decode site on the read gate: one
+    /// to a part for metrics, one to a block for logs.
+    pub fn decodes_per_query(&self) -> usize {
+        match self {
+            FixtureShape::Metrics(config) => config.parts,
+            FixtureShape::Logs(config) => config.blocks(),
+        }
+    }
+}
+
+/// What every client asks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FixtureQuery {
+    /// An instant query and its evaluation time.
+    Promql { query: String, time_s: i64 },
+    /// A SQL statement and its time window.
+    Sql {
+        query: String,
+        start_s: i64,
+        end_s: i64,
+    },
+}
+
 /// What a saved fixture holds, beside its objects.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FixtureIndex {
-    pub config: FixtureConfig,
-    /// The instant query every client runs, and its evaluation time.
-    pub query: String,
-    pub time_s: i64,
-    /// Samples the query counts.
+    pub shape: FixtureShape,
+    pub query: FixtureQuery,
+    /// Samples or lines the query counts.
     pub expected_count: u64,
-    pub samples: u64,
-    /// Bytes of the smallest and of the largest part.
-    pub part_bytes: (u64, u64),
-    /// Decoded length of the catalog sections of the smallest and of the
-    /// largest part, the read gate's job size.
-    pub catalog_bytes: (u64, u64),
+    /// What the report states of the fixture.
+    pub stamp: Value,
     /// Every object's key; object `i` is the file `i`.
-    keys: Vec<String>,
+    pub(super) keys: Vec<String>,
 }
 
 fn object_file(dir: &Path, i: usize) -> PathBuf {
@@ -145,16 +188,20 @@ impl FixtureIndex {
     }
 }
 
-/// Uses the fixture in `dir` when it has `config`'s shape, else builds one
-/// there on `runtime`.
+/// Uses the fixture in `dir` when it has `shape`, else builds one there on
+/// `runtime`.
 pub fn ensure_fixture(
     dir: &Path,
-    config: &FixtureConfig,
+    shape: impl Into<FixtureShape>,
     runtime: &tokio::runtime::Runtime,
 ) -> anyhow::Result<FixtureIndex> {
-    config.validate()?;
+    let shape = shape.into();
+    match &shape {
+        FixtureShape::Metrics(config) => config.validate()?,
+        FixtureShape::Logs(config) => config.validate()?,
+    }
     if let Ok(index) = FixtureIndex::read(dir)
-        && index.config == *config
+        && index.shape == shape
     {
         return Ok(index);
     }
@@ -164,39 +211,102 @@ pub fn ensure_fixture(
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    runtime.block_on(build(dir, config))
+    let index = runtime.block_on(async {
+        match &shape {
+            FixtureShape::Metrics(config) => build(dir, config).await,
+            FixtureShape::Logs(config) => super::logs_fixture::build(dir, config).await,
+        }
+    })?;
+    // Written last, so an index names only objects that are there.
+    std::fs::write(dir.join(INDEX_FILE), serde_json::to_string(&index)?)?;
+    Ok(index)
 }
 
-struct BuiltPart {
+/// The newest ingest hour of a fixture built now.
+pub(super) fn last_ingest_hour() -> i64 {
+    wall_now_ns() / NS_PER_HOUR - 4
+}
+
+/// The smallest and the largest of `values`.
+pub(super) fn extremes(values: impl Iterator<Item = u64> + Clone) -> anyhow::Result<(u64, u64)> {
+    Ok((
+        values.clone().min().context("no part")?,
+        values.max().context("no part")?,
+    ))
+}
+
+/// One compacted part: the bytes of its data object, and what is left of its
+/// bucket's store once the flushes it replaces are gone.
+pub(super) struct CompactedPart {
+    pub(super) data: Bytes,
     objects: Vec<(String, Bytes)>,
-    wire_bytes: u64,
-    catalog_bytes: u64,
 }
 
-async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureIndex> {
-    let tenant = tenant(QUERY_TENANT);
-    let last_hour = wall_now_ns() / NS_PER_HOUR - 4;
-    let labels = series_labels(config.series)?;
-    let chosen = labels.first().context("the fixture holds no series")?;
+/// Compacts `bucket` into the one part it must give, holding `rows` samples or
+/// lines.
+pub(super) async fn compact_one_part(
+    bucket: &L0Bucket,
+    place: &BucketPlace,
+    window: TimeRange,
+    rows: u64,
+) -> anyhow::Result<CompactedPart> {
+    let compacted = compact_window_at(bucket, place, window, u64::MAX >> 1).await?;
+    let [part] = compacted.parts.as_slice() else {
+        bail!(
+            "compacted into {} parts, expected one",
+            compacted.parts.len()
+        );
+    };
+    ensure!(
+        part.sample_count == rows,
+        "the part holds {} samples or lines, expected {rows}",
+        part.sample_count,
+    );
+    let data = compacted
+        .store
+        .get(&part.data_object_key, GetRange::Full)
+        .await?
+        .data;
+    let superseded: HashSet<&str> = bucket.keys().collect();
+    let mut objects = Vec::new();
+    for object in list_all(compacted.store.as_ref(), "").await? {
+        if !superseded.contains(object.key.as_str()) {
+            let bytes = compacted.store.get(&object.key, GetRange::Full).await?.data;
+            objects.push((object.key, bytes));
+        }
+    }
+    Ok(CompactedPart { data, objects })
+}
+
+/// Builds `parts` parts of `tenant`, [`BUILDERS`] at once, folds the catalog
+/// over them, and writes every object to `dir`. `build` gives part `p` and its
+/// figures. Returns the objects' keys and the figures by part.
+pub(super) async fn save_parts<T, F>(
+    dir: &Path,
+    tenant: &TenantId,
+    signal: Signal,
+    parts: usize,
+    build: impl Fn(usize) -> F,
+) -> anyhow::Result<(Vec<String>, Vec<T>)>
+where
+    T: Send + 'static,
+    F: Future<Output = anyhow::Result<(CompactedPart, T)>> + Send + 'static,
+{
     let builders = Arc::new(tokio::sync::Semaphore::new(BUILDERS));
-    let mut tasks = Vec::with_capacity(config.parts);
-    for part in 0..config.parts {
-        let place = config.place(&tenant, part, last_hour)?;
-        let (config, chosen) = (*config, chosen.clone());
+    let mut tasks = Vec::with_capacity(parts);
+    for part in 0..parts {
+        let built = build(part);
         let builders = Arc::clone(&builders);
         tasks.push(tokio::spawn(async move {
             let _builder = builders.acquire_owned().await?;
-            build_part(&config, &place, &chosen)
-                .await
-                .with_context(|| format!("part {part}"))
+            built.await.with_context(|| format!("part {part}"))
         }));
     }
     let store = Arc::new(MemoryStore::new());
-    let (mut part_bytes, mut catalog_bytes) = (Vec::new(), Vec::new());
+    let mut figures = Vec::with_capacity(parts);
     for task in tasks {
-        let built = task.await??;
-        part_bytes.push(built.wire_bytes);
-        catalog_bytes.push(built.catalog_bytes);
+        let (built, of_part) = task.await??;
+        figures.push(of_part);
         for (key, bytes) in built.objects {
             store
                 .put(&key, bytes, PutOptions::create_if_absent())
@@ -212,7 +322,7 @@ async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureInde
     let folded = Catalog::new(backend, catalog_config)?
         .fold(
             &tenant.hash(),
-            Signal::Metrics,
+            signal,
             Uuid::new_v4(),
             wall_now_ns(),
             &[],
@@ -220,10 +330,9 @@ async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureInde
         )
         .await?;
     ensure!(
-        folded.entry_count == config.parts as u64,
-        "the fold holds {} entries for {} parts",
+        folded.entry_count == parts as u64,
+        "the fold holds {} entries for {parts} parts",
         folded.entry_count,
-        config.parts
     );
 
     let mut keys = Vec::new();
@@ -232,6 +341,27 @@ async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureInde
         std::fs::write(object_file(dir, keys.len()), &bytes)?;
         keys.push(object.key);
     }
+    Ok((keys, figures))
+}
+
+/// Bytes of a metrics part, and the decoded length of its catalog sections, the
+/// read gate's job size.
+struct PartBytes {
+    wire: u64,
+    catalog: u64,
+}
+
+async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureIndex> {
+    let tenant = tenant(QUERY_TENANT);
+    let last_hour = last_ingest_hour();
+    let labels = series_labels(config.series)?;
+    let chosen = labels.first().context("the fixture holds no series")?;
+    let (keys, parts) = save_parts(dir, &tenant, Signal::Metrics, config.parts, |part| {
+        let place = config.place(&tenant, part, last_hour);
+        let (config, chosen) = (*config, chosen.clone());
+        async move { build_part(&config, &place?, &chosen).await }
+    })
+    .await?;
     let of = |name: &str| {
         chosen
             .iter()
@@ -240,76 +370,55 @@ async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureInde
             .with_context(|| format!("the chosen series has no {name}"))
     };
     let span_s = config.parts as i64 * config.steps() * config.scrape_secs;
-    let extremes = |values: &[u64]| -> anyhow::Result<(u64, u64)> {
-        let min = values.iter().min().context("no part")?;
-        Ok((*min, *values.iter().max().unwrap_or(min)))
-    };
-    let index = FixtureIndex {
-        config: *config,
-        query: format!(
-            "count_over_time({}{{{INSTANCE_LABEL}=\"{}\"}}[{span_s}s])",
-            of(METRIC_NAME_LABEL)?,
-            of(INSTANCE_LABEL)?
-        ),
-        // The last scrape. The range reaches back to one interval before the
-        // first, and its start is open, so it holds every sample.
-        time_s: last_hour * 3_600 - config.scrape_secs,
-        expected_count: (config.parts as i64 * config.steps()).unsigned_abs(),
-        samples: config.parts as u64 * config.samples_per_part(),
-        part_bytes: extremes(&part_bytes)?,
-        catalog_bytes: extremes(&catalog_bytes)?,
+    let query = format!(
+        "count_over_time({}{{{INSTANCE_LABEL}=\"{}\"}}[{span_s}s])",
+        of(METRIC_NAME_LABEL)?,
+        of(INSTANCE_LABEL)?
+    );
+    let expected_count = (config.parts as i64 * config.steps()).unsigned_abs();
+    Ok(FixtureIndex {
+        shape: config.into(),
+        stamp: json!({
+            "shape": config,
+            "samples_per_part": config.samples_per_part(),
+            "part_bytes_min_max": extremes(parts.iter().map(|p| p.wire))?,
+            "catalog_decoded_bytes_min_max": extremes(parts.iter().map(|p| p.catalog))?,
+            "query": query,
+            "expected_count": expected_count,
+        }),
+        query: FixtureQuery::Promql {
+            query,
+            // The last scrape. The range reaches back to one interval before
+            // the first, and its start is open, so it holds every sample.
+            time_s: last_hour * 3_600 - config.scrape_secs,
+        },
+        expected_count,
         keys,
-    };
-    // Written last, so an index names only objects that are there.
-    std::fs::write(dir.join(INDEX_FILE), serde_json::to_string(&index)?)?;
-    Ok(index)
+    })
 }
 
 async fn build_part(
     config: &FixtureConfig,
     place: &BucketPlace,
     chosen: &LabelSet,
-) -> anyhow::Result<BuiltPart> {
+) -> anyhow::Result<(CompactedPart, PartBytes)> {
     let grid = config.grid();
     let bucket = build_bucket_at(&grid, place, None)?;
-    let compacted = compact_window_at(&bucket, place, place.window(&grid), u64::MAX >> 1).await?;
-    let [part] = compacted.parts.as_slice() else {
-        bail!(
-            "compacted into {} parts, expected one",
-            compacted.parts.len()
-        );
-    };
+    let part = compact_one_part(
+        &bucket,
+        place,
+        place.window(&grid),
+        config.samples_per_part(),
+    )
+    .await?;
+    check_provenance(&part.data, chosen, config)?;
+    let catalog = catalog_decode_bytes(&part.data)?;
     ensure!(
-        part.sample_count == config.samples_per_part(),
-        "the part holds {} samples, expected {}",
-        part.sample_count,
-        config.samples_per_part()
+        catalog >= ravel_cpu_gate::DEFAULT_INLINE_FLOOR_BYTES,
+        "a catalog of {catalog} bytes decodes inline, below the read gate's floor"
     );
-    let data = compacted
-        .store
-        .get(&part.data_object_key, GetRange::Full)
-        .await?
-        .data;
-    check_provenance(&data, chosen, config)?;
-
-    let superseded: HashSet<&str> = bucket.keys().collect();
-    let mut objects = Vec::new();
-    for object in list_all(compacted.store.as_ref(), "").await? {
-        if !superseded.contains(object.key.as_str()) {
-            let bytes = compacted.store.get(&object.key, GetRange::Full).await?.data;
-            objects.push((object.key, bytes));
-        }
-    }
-    let catalog_bytes = catalog_decode_bytes(&data)?;
-    ensure!(
-        catalog_bytes >= ravel_cpu_gate::DEFAULT_INLINE_FLOOR_BYTES,
-        "a catalog of {catalog_bytes} bytes decodes inline, below the read gate's floor"
-    );
-    Ok(BuiltPart {
-        objects,
-        wire_bytes: data.len() as u64,
-        catalog_bytes,
-    })
+    let wire = part.data.len() as u64;
+    Ok((part, PartBytes { wire, catalog }))
 }
 
 /// Refuses a part in which a sample of the `chosen` series carries no

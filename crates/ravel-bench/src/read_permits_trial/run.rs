@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::fixture::{FixtureIndex, ensure_fixture};
-use super::load::{self, CellLoad, CellRun, POINTS_PER_WRITE, host_before, run_cell};
+use super::load::{
+    self, CellLoad, CellRun, LINES_PER_WRITE, POINTS_PER_WRITE, host_before, run_cell,
+};
 use super::report::{Report, wants_more};
 use super::server::{Ready, ServerProcess};
-use super::{Arm, Cell, TrialConfig, WRITE_TARGET_CORES, Writes};
+use super::{Arm, Cell, TrialConfig, TrialSignal, WRITE_TARGET_CORES, Writes};
 use crate::saturation::HostStamp;
 
 /// Rate the calibration starts from, in writes a second.
@@ -261,15 +263,12 @@ pub fn run_trial(
         .build()?;
     let fixture = Arc::new(ensure_fixture(
         &config.fixture_dir,
-        &config.fixture,
+        config.fixture,
         &runtime,
     )?);
     eprintln!(
-        "fixture: {} parts of {} samples, {:?} bytes, catalogs of {:?} bytes, after {:.0} s",
-        fixture.config.parts,
-        fixture.config.samples_per_part(),
-        fixture.part_bytes,
-        fixture.catalog_bytes,
+        "fixture: {}, after {:.0} s",
+        fixture.stamp,
         started.elapsed().as_secs_f64()
     );
     let mut trial = Trial {
@@ -332,20 +331,19 @@ pub fn run_trial(
         .iter()
         .map(|w| (w.name().to_owned(), json!(progress.extra(config, *w))))
         .collect();
+    let signal = config.fixture.signal();
+    let (per_write, size) = match signal {
+        TrialSignal::Metrics => ("points_per_write", POINTS_PER_WRITE),
+        TrialSignal::Logs => ("lines_per_write", LINES_PER_WRITE),
+    };
     let stamp = json!({
+        "signal": signal.name(),
         "host": host_stamp(load_cores),
         "server": server,
-        "fixture": {
-            "shape": fixture.config,
-            "samples_per_part": fixture.config.samples_per_part(),
-            "part_bytes_min_max": fixture.part_bytes,
-            "catalog_decoded_bytes_min_max": fixture.catalog_bytes,
-            "query": fixture.query,
-            "expected_count": fixture.expected_count,
-        },
+        "fixture": fixture.stamp,
         "writes": {
             "rate_per_s": rate,
-            "points_per_write": POINTS_PER_WRITE,
+            per_write: size,
             "max_in_flight": load::MAX_WRITES_IN_FLIGHT,
             "server_cores_writes_alone": progress.alone,
         },
@@ -361,4 +359,130 @@ pub fn run_trial(
 
 fn ms(samples: &[Duration], q: f64) -> f64 {
     crate::ingest_query_trial::percentile(samples, q).map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::super::fixture::{FixtureConfig, FixtureShape};
+    use super::super::report::tests::a_run;
+    use super::*;
+
+    const CLIENTS: usize = 16;
+
+    fn config(writes: &[Writes], budget: Duration) -> TrialConfig {
+        TrialConfig {
+            fixture: FixtureShape::from(&FixtureConfig::PRODUCTION),
+            fixture_dir: std::path::PathBuf::new(),
+            clients: vec![CLIENTS],
+            writes: writes.to_vec(),
+            control_clients: Some(CLIENTS),
+            repetitions: 1,
+            max_extra_repetitions: 2,
+            warmup: Duration::from_secs(5),
+            window: Duration::from_secs(40),
+            write_rate: Some(1.0),
+            budget,
+            parts: None,
+            patience: Duration::ZERO,
+            min_cores: 0,
+        }
+    }
+
+    /// Runs every queued cell: 100 ms to every query and write, `control_ms`
+    /// in the control, with enough samples for every percentile.
+    fn run_queued(progress: &mut Progress, control_ms: u64) {
+        for (_, cell) in progress.queue.iter().skip(progress.runs.len()) {
+            let latency_ms = match cell.arm {
+                Arm::Control => control_ms,
+                Arm::One | Arm::Two => 100,
+            };
+            let mut run = a_run(*cell, latency_ms);
+            run.queries = vec![Duration::from_millis(latency_ms); 200];
+            run.acks.clone_from(&run.queries);
+            progress.runs.push(run);
+        }
+    }
+
+    /// A trial whose planned repetition is done.
+    fn planned(config: &TrialConfig, control_ms: u64) -> Progress {
+        let exe = std::env::current_exe().unwrap();
+        let mut progress = Progress::resume(config, &exe).unwrap();
+        assert_eq!(progress.queue.len(), 3 * config.writes.len());
+        run_queued(&mut progress, control_ms);
+        progress
+    }
+
+    /// The cells queued and not run.
+    fn waiting(progress: &Progress) -> Vec<(usize, String)> {
+        progress
+            .queue
+            .iter()
+            .skip(progress.runs.len())
+            .map(|(r, c)| (*r, c.name()))
+            .collect()
+    }
+
+    /// The set of repetition `repetition` under `writes`, in running order.
+    fn set(repetition: usize, writes: Writes) -> Vec<(usize, String)> {
+        let mut arms = ["p1", "p2", "p1_control"];
+        if repetition % 2 == 1 {
+            arms.reverse();
+        }
+        arms.map(|arm| (repetition, format!("{arm}/c16/{}", writes.name())))
+            .to_vec()
+    }
+
+    /// Both ratios are 1.0, 0.10 below the query limit: a control 20 % off
+    /// leaves the line undecided and one 5 % off does not.
+    #[test]
+    fn a_noisy_control_queues_repetitions_until_the_cap_or_the_budget() {
+        let hour = Duration::from_secs(3_600);
+        let noisy = 120;
+
+        let quiet_trial = config(&[Writes::None], hour);
+        let mut quiet = planned(&quiet_trial, 105);
+        quiet.queue_extra(&quiet_trial);
+        assert_eq!(waiting(&quiet), []);
+
+        // The cap of two stops a control that stays noisy.
+        let capped = config(&[Writes::None], hour);
+        let mut progress = planned(&capped, noisy);
+        for repetition in [1, 2] {
+            progress.queue_extra(&capped);
+            assert_eq!(waiting(&progress), set(repetition, Writes::None));
+            run_queued(&mut progress, noisy);
+        }
+        assert_eq!(progress.extra(&capped, Writes::None), 2);
+        progress.queue_extra(&capped);
+        assert_eq!(waiting(&progress), []);
+
+        // A set is three cells of 55 s. It is queued when it ends on the
+        // budget, and not when it ends past it.
+        let one_set = Duration::from_secs(3 * 55);
+        let spent = Duration::from_secs(1_000);
+        for (budget, queued) in [
+            (spent + one_set, set(1, Writes::None)),
+            (spent + one_set - Duration::from_millis(1), Vec::new()),
+        ] {
+            let bounded = config(&[Writes::None], budget);
+            let mut progress = planned(&bounded, noisy);
+            progress.spent = spent;
+            progress.queue_extra(&bounded);
+            assert_eq!(waiting(&progress), queued, "{budget:?}");
+        }
+
+        // Two noisy write modes share what the budget leaves.
+        let both = [Writes::None, Writes::Buffered];
+        for (sets, queued) in [
+            (1, set(1, Writes::None)),
+            (2, [set(1, Writes::None), set(1, Writes::Buffered)].concat()),
+        ] {
+            let shared = config(&both, spent + one_set * sets);
+            let mut progress = planned(&shared, noisy);
+            progress.spent = spent;
+            progress.queue_extra(&shared);
+            assert_eq!(waiting(&progress), queued, "{sets} sets");
+        }
+    }
 }

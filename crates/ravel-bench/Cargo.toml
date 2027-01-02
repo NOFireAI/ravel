@@ -185,7 +185,7 @@ pprof = { version = "0.15", optional = true, features = ["flamegraph"] }
 ravel-server = { path = "../../services/ravel-server", version = "0.42.0" }
 ravel-cpu-gate = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-# The OTLP metrics requests `read_permits_trial` writes (issue #5966). A
+# The OTLP requests `read_permits_trial` writes (issues #5966 and #5985). A
 # workspace pin ravel-otlp already links. No new external crate.
 opentelemetry-proto = { workspace = true, optional = true }
 # Gated behind `walk-expiry`: the MCP budget clamp and segment-set digest.
