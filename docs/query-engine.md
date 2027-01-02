@@ -2923,8 +2923,11 @@ ingest shards, so a share would fail a skewed query that is under its own
 total. What enforces the query budget is the coordinator's incremental
 re-check over the folded per-slice accounting, which it performs as each
 slice's summary arrives. The worst-case scan in flight before that fold trips
-is bounded by `slice_count` times the budget, and each worker also stops at
-its own limit.
+is bounded by `slice_count` times the budget plus what each slice overshoots
+it by, and each worker also stops at its own limit. A metrics slice checks its
+limit after each merged segment and overshoots by up to `promql_fetch_fanout`
+segments and one second read
+([How a worker reads a metrics slice](#how-a-worker-reads-a-metrics-slice)).
 
 Every worker clamps the budget it receives to its own `EngineConfig`: the
 effective byte limit for a slice is `min(wire, own max_bytes_scanned)`, and
@@ -3517,8 +3520,10 @@ method:
   [the aggregate partition count](#the-aggregate-partition-count)
   below).
 - `promql_fetch_fanout` / `promql_fetch_fanout()` -- the `buffer_unordered`
-  fan-out width PromQL's per-selector fetch streams use, and the number of log
-  segments a [log selector](#log-selectors) reads at once.
+  fan-out width PromQL's per-selector fetch streams use, and the number of
+  segments a [log selector](#log-selectors) and
+  [a worker's metrics slice](#how-a-worker-reads-a-metrics-slice) each read at
+  once.
 
 `ravel-server` exposes these as `--store-get-concurrency`,
 `--sql-partition-count`, and `--promql-fetch-fanout` (each unset derives from
@@ -4159,6 +4164,51 @@ slice on a worker with no log/span fetcher wired (both are opt-in builder
 extras, `with_log_fetcher`/`with_span_fetcher`), and a log/span slice carrying
 matchers (matcher pushdown for those signals has no mapping in this lane yet, so
 it fails closed rather than under-filter).
+
+### How a worker reads a metrics slice
+
+A worker reads up to its own `promql_fetch_fanout` segments of a metrics slice
+at once (`run_slice_metrics`; its tests are in
+`crates/ravel-query/tests/worker_slice_fanout.rs`). The coordinator runs several
+slices at once, and each slice has this fan-out to itself; the process-wide GET
+limiter holds for all of them together. A remote cluster that answers a
+federated query reads its snapshot the same way, as one slice.
+
+Reads can end in any order. Their results are merged in the order of the slice's
+identities, so the frames, their order, the page counters and the requests and
+bytes charged are the same at every fan-out
+(`raw_frames_are_the_same_at_every_fan_out`,
+`partial_aggregates_are_the_same_at_every_fan_out`), second reads apart. The
+slice report's times, `timer_reads` after a second read and
+`peak_reserved_bytes` can differ. A finished segment keeps its place in the
+fan-out until it is merged.
+
+When segments fail, the slice fails with the error of the first one in that
+order, unless it goes over its byte limit at a segment before it. The reads
+still in flight are dropped, and the summary's spend is taken after that. It
+holds every GET the slice issued, those of the dropped reads included; a dropped
+GET counts as a request and adds no bytes
+(`the_first_failing_segment_in_order_decides_and_the_spend_is_what_was_issued`).
+
+The byte limit is checked after each merged segment, against a counter that
+includes the segments in flight. A slice whose total is within the limit is not
+refused by it. A slice over it is refused, possibly at an earlier segment than
+at a fan-out of 1
+(`the_byte_limit_admits_a_slice_of_exactly_the_limit_and_refuses_one_over_it`).
+
+Each segment being read reserves its fetched bytes, its decoded catalog and the
+page group it is decoding against the worker's memory budget, which refuses a
+reservation that does not fit instead of waiting. At the turn of the first refused segment the worker
+starts no further one, lets the reads in flight end, and reads that segment
+again alone. It then reads the remaining segments one at a time, and only
+refused ones a second time (`a_refused_segment_is_read_alone_after_the_reads_in_flight`).
+So the slice answers `BudgetExceeded` for memory when one segment read alone
+does not fit beside what is reserved already. A second read starts over: without
+a read cache it repeats the GETs the segment had issued before it was refused,
+none if the first one was refused. They are part of the slice's spend and count
+against its byte limit (`a_second_read_is_charged_to_the_slice`), so under
+memory pressure a slice close to the limit can exceed it at a fan-out above 1.
+Samples already decoded hold no reservation, merged or not.
 
 ### Worker-side aggregation pushdown
 

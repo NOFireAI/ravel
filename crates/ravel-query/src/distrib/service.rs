@@ -1298,9 +1298,10 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
     /// Alive at once: the decoded runs of every merged segment, and up to the
     /// fan-out in segments that are being read or wait for their turn to merge. A
     /// segment being read holds its fetched bytes, its decoded catalog and its
-    /// runs so far; one that waits holds its runs only. Fetched bytes and catalogs
-    /// are reserved against the fetcher's memory budget. Decoded runs are not:
-    /// the slice's own segments bound them, as its answer holds them all.
+    /// runs so far; one that waits holds its runs only. Fetched bytes, catalogs and
+    /// the page group being decoded are reserved against the fetcher's memory
+    /// budget. Runs already decoded are not: the slice's own segments bound them,
+    /// as its answer holds them all.
     ///
     /// The budget refuses a reservation that does not fit and does not wait. At
     /// the turn of the first refused segment that was started at a fan-out above
