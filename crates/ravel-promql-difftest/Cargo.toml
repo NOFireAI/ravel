@@ -38,7 +38,9 @@ prost-build = { workspace = true }
 protox = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+futures = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true
