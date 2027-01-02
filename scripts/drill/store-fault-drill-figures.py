@@ -95,7 +95,8 @@ services/ravel-server/src/metrics.rs unless a path is given.
       counters above the first scrape, or -1. No log line has the time of one
       refusal: "ingest buffer refusing requests" is written by a ticker of 1 s
       (services/ravel-server/src/ingest_buffer_watch.rs). So the refusal came
-      between second k-1 and second k, and the figure is late by up to 1 s. It
+      between the scrapes of second k-1 and second k: the figure is late by up to
+      1 s, and by 0.4 s more or less when those scrapes are off their seconds. It
       is a whole number so that the checker's last second before the first
       refusal is k-1. A rise that only the last scrape shows is the second after
       the cell's last one.
