@@ -38,6 +38,8 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 const BASE_NS: i64 = 1_700_000_000_000_000_000;
 const SLOW: &str = "flush upload slow";
 const COMMITTED: &str = "flush committed";
+/// The target docs/guides/observability.md gives for both.
+const TARGET: &str = "ravel_ingest::flush_log";
 
 /// HTTP requests each data PUT and each commit PUT of [`TallyingStore`] tallies.
 const DATA_REQUESTS: u64 = 3;
@@ -95,8 +97,10 @@ impl Capture {
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() != TARGET {
+            return;
+        }
         let mut visitor = FieldVisitor::default();
-        visitor.0.insert("message".to_string(), String::new());
         event.record(&mut visitor);
         let mut events = self.events.lock().expect("events");
         events.push((*event.metadata().level(), visitor.0));

@@ -249,7 +249,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_data_puts_manual_total` | Data objects put by flushes opened by an explicit, shutdown, or drop-path drain. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
 | `ravel_ingest_data_put_bytes_manual_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_manual_total`: each object's size, once. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
-| `ravel_ingest_flush_store_requests_total` | HTTP requests sent inside the flushes' two store calls, by `put`: `data` is the PUT of the data object, `commit` the publish of the commit record. Both render for every signal, from 0. It counts requests, not calls and not retries: a call the store client sent three times adds 3, where `ravel_ingest_put_retries_total` counts only the calls ingest itself made again. `commit` includes the GET that reads the stored record back when the commit PUT finds its key taken. Left out are the other requests a flush can cause, such as a read of the provisioning record, and the requests of every other writer. A call is added when it ends, whether it succeeded, failed or was cut off at the flush deadline, so a call still waiting for its answer is not in the figure yet. |
+| `ravel_ingest_flush_store_requests_total` | HTTP requests sent inside the flushes' two store calls, by `put`: `data` is the PUT of the data object, `commit` the publish of the commit record. Both render for every signal, from 0. It counts requests, not calls and not retries: a call the store client sent three times adds 3, where `ravel_ingest_put_retries_total` counts only the calls ingest itself made again. `commit` includes the GET that reads the stored record back when the commit PUT finds its key taken. On S3 and Azure a create that settles a conflict with a HEAD counts that HEAD too, under either `put`, so a second request is not always a retry. Left out are the other requests a flush can cause, such as a read of the provisioning record, and the requests of every other writer. A call is added when it ends, whether it succeeded, failed or was cut off at the flush deadline, so a call still waiting for its answer is not in the figure yet. |
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned because a PUT did not land before the flush's deadline, because the store refused it for good, or because the retries `--flush-put-retry-max-attempts` allows ran out. |
 | `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
@@ -380,6 +380,40 @@ counted here.
   under an age trigger with that counter flat: a buffer left pending behind a
   strict write's flush that the age tick reaches first, and a size trigger put
   back because the clock lagged.
+
+#### Flush log lines
+
+An ingest flush writes two log lines about its two store calls, the PUT of the
+data object and the publish of the commit record. Both have the `tracing`
+target `ravel_ingest::flush_log`, so
+`RUST_LOG=info,ravel_ingest::flush_log=debug` shows both, and the default level
+`info` shows the first.
+
+`flush upload slow`, at `INFO`, says that one store call was open for 1 s or
+more. Each attempt of ingest's own retry loop is a call of its own.
+
+| Field | Meaning |
+|---|---|
+| `signal`, `shard`, `tenant_hash`, `writer_seq` | The flush. |
+| `put` | `data` or `commit`, as on `ravel_ingest_flush_store_requests_total`. |
+| `open_ms` | How long the call was open. |
+| `requests` | HTTP requests the call sent, the same count that it added to that counter. |
+| `outcome` | `ok`, `error`, or `deadline` when the flush deadline cut the call off. |
+| `left_out` | Lines dropped since the last one written. A signal writes at most 20 of these lines in any one second, over all its shards. |
+
+`flush committed`, at `DEBUG`, is written once for each flush whose publish of
+the commit record succeeded. An abandoned flush does not write it, not even one
+whose commit record landed with the reply lost.
+
+| Field | Meaning |
+|---|---|
+| `signal`, `shard`, `writer_seq` | The flush. |
+| `rows` | The `sample_count` of the commit record. |
+| `input_bytes` | The estimated size of the buffer that was flushed. It is not the size of the object. |
+| `trigger` | What opened the flush: `size`, `age`, `age_adaptive`, `age_floor`, `arrival` or `manual`. |
+| `deferred_ms` | How long before the flush opened it was first refused a slot (`ravel_ingest_flush_trigger_deferred_total`), or 0 when it was not refused. |
+| `seal_to_commit_ms` | From the moment the flush took the buffer to the published commit record, or 0 when the clock went back. It includes the wait for a permit, the encode and every retry. |
+| `data_requests`, `commit_requests` | HTTP requests of each store call, summed over the attempts of this flush. |
 
 #### The writer clock-lag alert
 
