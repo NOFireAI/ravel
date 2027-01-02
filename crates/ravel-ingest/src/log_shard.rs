@@ -57,7 +57,7 @@ use ravel_logseg::{
     BodyPathColumn, BodyPathType, ColumnarLogBatch, DynCells, DynColumn, FieldType, LogRowRef,
     LogSegError, ObjectIdentity, RlogConfig, RlogWriter, StrColumnDict, VAR_BYTES_MAX, VarBytes,
 };
-use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::{ObjectStoreBackend, RequestTally};
 use ravel_otlp::logs_normalize::NormalizedLogRecord;
 use ravel_proto::commit::v1::CommitRecord;
 use ravel_types::logstream::{AttrValue, LogStreamId};
@@ -83,6 +83,7 @@ use crate::config::{
     size_trigger_fires, store_clock_lag,
 };
 use crate::deferral::{DEFERRAL_CAP_ABANDONED, DeferralCapFlag, deferral_cap_reached};
+use crate::flush_requests::FlushPut;
 use crate::flush_share::TenantFlushShares;
 use crate::format_floor::{
     BelowFormatFloor, FormatFamily, warn_flush_refused, warn_flush_written_below,
@@ -2101,8 +2102,16 @@ impl LogFlushCtx {
                 .attempt_when_fresh(self.clock.as_ref(), deadline_ns)
                 .await
                 .map_err(PutAbort::Refused)?;
-            let call = publish::put_data_object(self.store.as_ref(), key, bytes.clone());
-            match self.bound_to_deadline(deadline_ns, call).await {
+            let tally = RequestTally::new();
+            let call = tally.scope(publish::put_data_object(
+                self.store.as_ref(),
+                key,
+                bytes.clone(),
+            ));
+            let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            self.metrics
+                .record_flush_store_requests(FlushPut::Data, tally.requests());
+            match outcome {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
                     // The deadline ends the retries. A `put_retry_max_attempts`
@@ -2146,9 +2155,16 @@ impl LogFlushCtx {
                 .attempt_when_fresh(self.clock.as_ref(), deadline_ns)
                 .await
                 .map_err(PutAbort::Refused)?;
-            let call =
-                publish::publish_deferring_evidence(self.store.as_ref(), record, &single_attempt);
-            match self.bound_to_deadline(deadline_ns, call).await {
+            let tally = RequestTally::new();
+            let call = tally.scope(publish::publish_deferring_evidence(
+                self.store.as_ref(),
+                record,
+                &single_attempt,
+            ));
+            let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            self.metrics
+                .record_flush_store_requests(FlushPut::Commit, tally.requests());
+            match outcome {
                 Some(Ok(token)) => {
                     // After the race, so the instrumented build's evidence
                     // read cannot abandon a landed commit, and bounded so it
