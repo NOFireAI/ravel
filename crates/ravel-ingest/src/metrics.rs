@@ -77,7 +77,7 @@ use crate::unwritten_age::UnwrittenArrivals;
 /// the way sizing to `config.shard_count` was.
 ///
 /// The cost is one allocation of `MAX_SHARD_COUNT * size_of::<ShardSkewAtomics>()`
-/// (10 000 * 40 bytes = 400 KiB) per router, once at construction, against a
+/// (10 000 * 56 bytes = 547 KiB) per router, once at construction, against a
 /// metric whose entire purpose is to be trusted (issue #865). A growable
 /// lock-free structure would save most of that, at the cost of an indexing
 /// scheme on the per-message hot path; a flat slice keeps that path a single
@@ -1982,6 +1982,11 @@ mod tests {
     /// lose exactly the largest reshard.
     #[test]
     fn shard_skew_covers_the_largest_generation_the_catalog_accepts() {
+        assert_eq!(
+            std::mem::size_of::<ShardSkewAtomics>(),
+            56,
+            "SHARD_SKEW_CAPACITY's comment states the cost of a cell"
+        );
         let metrics = IngestMetrics::new(1);
         let highest = ravel_catalog::MAX_SHARD_COUNT - 1;
         metrics.record_shard_enqueued(highest);

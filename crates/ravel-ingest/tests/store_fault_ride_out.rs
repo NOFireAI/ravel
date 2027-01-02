@@ -273,6 +273,8 @@ struct Readings {
     /// Just before each request, every 100 ms after the last one until no row
     /// is unwritten, and one flush tick later.
     samples: Vec<Sample>,
+    /// The budget's recent peak, taken twice after the run.
+    taken_peaks: [u64; 2],
 }
 
 /// Sends one request every [`REQUEST_EVERY`], each from a task of its own,
@@ -403,6 +405,7 @@ async fn drive_and_read(
             None => None,
         },
         samples,
+        taken_peaks: std::array::from_fn(|_| rig.budget.take_recent_peak()),
     };
     (run, readings)
 }
@@ -596,11 +599,23 @@ async fn one_stalled_shard_refuses_requests_today() {
 }
 
 /// The run of [`one_stalled_shard_refuses_requests_today`].
-async fn one_stalled_shard_samples() -> Vec<Sample> {
+async fn one_stalled_shard_readings() -> Readings {
     let shard_2 = hold(Hold::ToWindowEndThenStore, |put| put.shard == 2);
     let (run, read) = drive_and_read(config(8), EIGHT_SECONDS, shard_2, None).await;
     assert_eq!((run.figures.refused, run.figures.holds), (344, 7));
-    read.samples
+    read
+}
+
+async fn one_stalled_shard_samples() -> Vec<Sample> {
+    one_stalled_shard_readings().await.samples
+}
+
+/// E6, after the fault: the buffer has drained, the mark still has the level at
+/// which requests were refused, and taking it starts again from the empty gauge.
+#[tokio::test(start_paused = true)]
+async fn the_recent_peak_outlives_the_full_buffer() {
+    let read = one_stalled_shard_readings().await;
+    assert_eq!(read.taken_peaks, [FULL_GAUGE, 0]);
 }
 
 /// E4. Shard 2 has its tenant's share of 7 flushes and the two that its buffer
