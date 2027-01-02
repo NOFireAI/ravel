@@ -1609,7 +1609,7 @@ rows can apply, and then both are named.
 | `held-by-the-first` | It took over 1 s in 10 pairs of 100 or more, or ended within 0.3 s of the first in 10 or more. |
 | `not-decided` | It took over 1 s in 6 to 9 of the first 100 pairs, and there are not 300. |
 | `both-slow` | The second request and the control both took over 1 s in 10 pairs of 100 or more. |
-| `conflict-on-gcs` | GCS answered a create with a 409, in a pair or not. In the natural arm this row decides nothing: one of the first four has to. |
+| `conflict-on-gcs` | GCS answered a create with a 409, in a pair or not. In the natural arm this row decides nothing that the shares of the pairs leave open. |
 | `refused-without-object` | A create got a 412, and the name held no object. |
 | `created-twice` | Two creates of one name both got a 2xx. |
 | `late-landing` | A dropped create landed more than 60 s after it was dropped. |
@@ -1630,8 +1630,8 @@ After the rows come a record for each pair, with its names, times in nanoseconds
 from the start of the run, statuses and reads, the same for the creates that did
 not overlap, and then the uploads: how many, the failures by kind, and the p50, p99
 and p99.9 of their time, failed ones included. A create that ended before its
-request was sent, for want of a token for example, is listed as `not_sent`, and its
-time runs from the call.
+request was sent, for want of a token for example, is listed as `not_sent`. Its time
+runs from the call, and it is in the totals of uploads and creates like any other.
 
 With `--json` the report is one JSON object. Its `version` is 1. A change that
 removes or renames a field, or changes what one means, raises it.
@@ -1639,7 +1639,7 @@ removes or renames a field, or changes what one means, raises it.
 | Exit code | Meaning |
 |---|---|
 | 0 | The counts decide. In the late arm: as many dropped creates as you asked for were followed for the whole 70 minutes, and no failed read leaves open whether one landed more than 60 s after the drop. |
-| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, a natural run that selects none of the first four rows even when `conflict-on-gcs` applies, `not-decided`, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
+| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, a natural run that selects none of the first four rows, even when `conflict-on-gcs` applies, `not-decided`, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
 | 2 | A usage error. |
 | 3 | The store broke the contract: `refused-without-object` or `created-twice`. The run stops at once. |
 

@@ -749,6 +749,10 @@ async fn a_create_with_no_request_is_no_evidence() {
     assert_eq!(apart[0]["second"]["failure"], "not_sent");
     assert_eq!(apart[1]["control"]["failure"], "not_sent");
     assert_eq!(report["uploads"]["failures"]["not_sent"], 1);
+    // Called, and so in the totals: three creates that sent nothing.
+    let called = double.times(Op::Create, "").len();
+    assert_eq!(double.times(Op::HandOver, "").len(), called - 3);
+    assert_eq!(report["requests"]["creates"], called);
 
     let flags = ["--arm", "late", "--late-count", "1", "--max-puts", "10"];
     let (_, report) = run_plan(&flags, 0, None, |_, _| NEVER_SENT.after(6 * S)).await;

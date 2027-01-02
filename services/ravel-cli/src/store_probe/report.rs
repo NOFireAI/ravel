@@ -431,7 +431,8 @@ pub(super) struct Requests {
 
 #[derive(Debug, Serialize)]
 struct Uploads {
-    /// First creates sent, those of the pairs and the dropped ones included.
+    /// First creates called, those of the pairs, the dropped ones and those
+    /// that ended with no request included.
     sent: u64,
     /// Those that ended, whatever the answer. The times are over these.
     ended: usize,
