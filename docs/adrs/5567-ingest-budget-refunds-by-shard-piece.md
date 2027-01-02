@@ -608,11 +608,13 @@ the fix on, and the issue then closes on tasks 10, 10x and 12.
 What that route shows for the issue's first "done when" line. Test C2a8
 runs the issue's shape with the refund by piece at 8 permits and is an
 acceptance test of task 10x: no request is refused by the byte budget and
-the peak is 357 MiB in the model. In the same model run 28 flushes hold a
-permit and 8 backstop flushes are spawned, 36 against the hold's limit of
-32, with 888 deferred triggers. Those are both conditions of the
-flush-backlog hold, and the fixture is in `ravel-ingest`, which has no
-hold. So under this route the first line is shown for the byte budget
+the peak is 357 MiB in the model and 342 MiB in the test. In the same model
+run 28 flushes hold a permit and 8 backstop flushes are spawned, 36 against
+the hold's limit of 32, with 888 deferred triggers. In the test 28 flushes
+hold a permit too, but at most 30 are spawned, under that limit, with 923
+deferred triggers (measured 2027-01-02, #6026). The fixture is in
+`ravel-ingest`, which has no hold, so neither figure shows what the hold
+does. Under this route the first line is shown for the byte budget
 only, and cell SS is the one measurement of the hold. The drill has a
 third arm for this route (`piece` at 8 permits in cells O, N1 and N4), so
 that the measured sentence has a stamp that matches what ships.
@@ -1574,7 +1576,8 @@ Test A2t of task 2 passed. Task 3 has landed (#5977 and #5982), and no default
 has moved: the new rule applies only when the hidden flag
 `--ingest-budget-refund piece` is given. Task 1b has landed: the counter
 `ravel_ingest_flush_store_requests_total` (#5998) and the two log lines,
-`flush upload slow` and `flush committed` (#6005). Task 7a has landed (#6009).
+`flush upload slow` and `flush committed` (#6005). Tasks 5 and 6 have landed
+(#6026), with every figure inside its band. Task 7a has landed (#6009).
 Task 7b has landed (#6014). The prober of task 9b has landed (#6010), and its
 rule on the excess with #6021. Of task 9d the band file and the checker have
 landed (#6006). Its runner, the scrape by second, the pod manifest, the check
@@ -1700,10 +1703,10 @@ The other fixtures store the object after the hold.
   pair of lines of task 7b does not depend on it: it reads the one count that
   every refusal for the ceiling adds to.
 
-- Some fixture figures. Not checked against a build are those for 16 permits,
-  other than today's C5 run; those of C4; and those of C2, C2a, C2a8, C3 and
-  C5 under the refund by piece. The pull requests of issues #5967 and #5977
-  have the checked figures beside the predicted ones.
+- Some fixture figures. Not checked against a build are those of T0, T1 and
+  C2 at 16 permits, and those of C4 other than its run with both changes. The
+  pull requests of issues #5967, #5977 and #6026 have the checked figures
+  beside the predicted ones.
 
 ## Reported, not changed
 
