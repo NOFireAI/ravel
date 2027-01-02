@@ -53,6 +53,11 @@ fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
+/// Whole milliseconds of the injected clock since its reading `from_ns`.
+fn ms_since(clock: &TokioClock, from_ns: i64) -> u64 {
+    u64::try_from((clock.now_ns() - from_ns) / 1_000_000).expect("the clock moves forward")
+}
+
 /// One event's fields by name, its message under `message`.
 type Fields = BTreeMap<String, String>;
 
@@ -319,7 +324,7 @@ macro_rules! line_tests {
                 router.write(&acme, 1).await
             });
             assert!(first && second);
-            let own_ms = u64::try_from((clock.elapsed() - ms(10)).as_millis()).expect("fits");
+            let own_ms = ms_since(&clock, clock.at(ms(10)));
             assert_eq!(own_ms, 100 + 1500 + 50);
             assert_eq!(capture.slow(), [slow_line(1, "data", 1500, 3, "ok")]);
             let input_bytes = router.buffered_bytes() / 2;
@@ -401,7 +406,7 @@ macro_rules! line_tests {
             };
             let router = $pipeline::new(config, &store, &clock);
             let acme = tenant("acme");
-            let (first, second, refused) = tokio::join!(
+            let (first, second, refused_ns) = tokio::join!(
                 router.write(&acme, 1),
                 async {
                     tokio::time::sleep(ms(100)).await;
@@ -411,12 +416,12 @@ macro_rules! line_tests {
                     while router.triggers_deferred() == 0 {
                         tokio::time::sleep(ms(1)).await;
                     }
-                    clock.elapsed()
+                    clock.now_ns()
                 },
             );
             assert!(first && second);
 
-            let own_ms = u64::try_from((clock.elapsed() - refused).as_millis()).expect("fits");
+            let own_ms = ms_since(&clock, refused_ns);
             let lines = capture.committed();
             assert_eq!(lines.len(), 2);
             assert_eq!(number(&lines[0], "deferred_ms"), 0);
@@ -485,7 +490,7 @@ async fn slow_upload_lines_are_limited() {
     let signals = ["Metrics", "Logs", "Spans"];
 
     // One call every 30 ms, so the last ends 720 ms after the first.
-    let started = clock.elapsed();
+    let started_ns = clock.now_ns();
     futures::future::join_all((0..CALLS).map(|salt| {
         let write_all = &write_all;
         async move {
@@ -494,7 +499,7 @@ async fn slow_upload_lines_are_limited() {
         }
     }))
     .await;
-    assert_eq!(clock.elapsed() - started, ms(720 + 1500 + 50));
+    assert_eq!(clock.now_ns() - started_ns, (720 + 1500 + 50) * 1_000_000);
     for (signal, store) in signals.iter().zip(&stores) {
         assert_eq!(store.0.counts().holds, u64::from(CALLS), "{signal}");
         let lines = of(signal);
