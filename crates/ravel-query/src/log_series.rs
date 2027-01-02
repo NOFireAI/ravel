@@ -1229,14 +1229,14 @@ async fn drain<F: Future<Output = SegmentOutcome>>(
 /// far; one that waits for its turn to merge holds its matches only.
 ///
 /// At most `2 * max_samples + 1` samples are held at once, merged, finished and
-/// in flight together, at any `fan_out`. A segment that is not next to merge
-/// adds a match only while fewer than `max_samples` are held in total, so those
-/// segments hold at most `max_samples` together. The merged samples are at most
-/// `max_samples` too, and the segment that is next to merge stops at the first
-/// match that takes it past what they leave of the limit, or at its next match
-/// if it was past that when its turn came. At a `fan_out` of 1 there are no
-/// other segments and the bound is `max_samples + 1`. It counts samples, not
-/// the spare capacity of their vectors.
+/// in flight together, at any `fan_out`. A segment adds a match before its turn
+/// to merge only while fewer than `max_samples` are held in total, so at most
+/// `max_samples` of the unmerged ones were added that way. The merged samples
+/// and those the next segment adds in its turn are at most `max_samples + 1`:
+/// it stops at the first one that takes it past what the merged ones leave of
+/// the limit. At a `fan_out` of 1 nothing is read before its turn and the bound
+/// is `max_samples + 1`. It counts samples, not the spare capacity of their
+/// vectors.
 ///
 /// Series have no such shared bound: each segment in flight holds up to
 /// `max_series + 1` label sets of its own beside the merged ones.
@@ -1679,11 +1679,13 @@ mod tests {
 
     // --- SegmentReader ---
 
-    /// One segment of 30 records, each its own series, stops by itself one
-    /// record past whichever limit it passes.
-    #[tokio::test]
-    async fn one_segment_stops_at_its_first_record_past_a_limit() {
-        use ravel_object_store::{ObjectStoreBackend, PutOptions, memory::MemoryStore};
+    /// Writes segment `i` of one stream, one record per entry of `severities`.
+    async fn write_segment(
+        store: &ravel_object_store::memory::MemoryStore,
+        i: usize,
+        severities: Vec<String>,
+    ) -> SegmentRef {
+        use ravel_object_store::{ObjectStoreBackend, PutOptions};
 
         let resource = [("service.name".to_string(), s("api"))];
         let mut writer = ravel_logseg::RlogWriter::new(
@@ -1699,7 +1701,9 @@ mod tests {
                 writer_seq: 1,
             },
         );
-        for ts in 0..30 {
+        let start = i as i64 * 100;
+        let records = severities.len();
+        for (ts, severity_text) in (start..).zip(severities) {
             writer
                 .push(ravel_logseg::LogRecord {
                     stream_id: ravel_types::logstream::log_stream_id(&resource, "", "", &[]),
@@ -1707,7 +1711,7 @@ mod tests {
                     ts_ns: ts,
                     observed_ts_ns: ts,
                     severity_num: 9,
-                    severity_text: format!("S{ts}"),
+                    severity_text,
                     body: "ok".into(),
                     trace_id: None,
                     span_id: None,
@@ -1718,12 +1722,12 @@ mod tests {
         }
         let object = bytes::Bytes::from(writer.finish().unwrap());
         let seg_ref = SegmentRef {
-            data_object_key: "logs/one.rlog".to_string(),
+            data_object_key: format!("logs/s{i:02}.rlog"),
             object_size: object.len() as u64,
-            min_event_ts_ns: 0,
-            max_event_ts_ns: 29,
+            min_event_ts_ns: start,
+            max_event_ts_ns: start + records as i64 - 1,
             ingest_hour_bucket: 0,
-            sample_count: 30,
+            sample_count: records as u64,
             series_count: 1,
             shard: 0,
             content_hash: [0; 32],
@@ -1735,11 +1739,38 @@ mod tests {
             segment_format_version: u32::from(ravel_logseg::footer::VERSION),
             declared_column_stats: Default::default(),
         };
-        let store = std::sync::Arc::new(MemoryStore::new());
         store
             .put(&seg_ref.data_object_key, object, PutOptions::default())
             .await
             .unwrap();
+        seg_ref
+    }
+
+    fn lines_request(matchers: &[LabelMatcher]) -> LogSeriesRequest<'_> {
+        LogSeriesRequest {
+            metric: LogMetric::Lines,
+            matchers,
+            window: TimeRange {
+                start_ns: 0,
+                end_ns: 1_000_000,
+            },
+            erasure: &[],
+            max_samples: 100,
+            max_series: 100,
+            fan_out: 1,
+            max_bytes_scanned: ByteLimit::Unlimited,
+            max_s3_requests: RequestLimit::Unlimited,
+            deadline: None,
+        }
+    }
+
+    /// One segment of 30 records, each its own series, stops by itself one
+    /// record past whichever limit it passes.
+    #[tokio::test]
+    async fn one_segment_stops_at_its_first_record_past_a_limit() {
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let severities = (0..30).map(|n| format!("S{n}")).collect();
+        let seg_ref = write_segment(&store, 0, severities).await;
         let fetcher = LogSegmentFetcher::new(store);
 
         let matchers = [LabelMatcher::equal(METRIC_NAME_LABEL, LOG_LINES_METRIC)];
@@ -1747,19 +1778,9 @@ mod tests {
             [(100, 100, 30, 30), (4, 100, 5, 5), (100, 4, 4, 5)]
         {
             let req = LogSeriesRequest {
-                metric: LogMetric::Lines,
-                matchers: &matchers,
-                window: TimeRange {
-                    start_ns: 0,
-                    end_ns: 100,
-                },
-                erasure: &[],
                 max_samples,
                 max_series,
-                fan_out: 1,
-                max_bytes_scanned: ByteLimit::Unlimited,
-                max_s3_requests: RequestLimit::Unlimited,
-                deadline: None,
+                ..lines_request(&matchers)
             };
             let accounting = PhaseAccounting::new();
             let reader = SegmentReader::new(&fetcher, TenantHash([7; 16]), &req, &accounting);
@@ -1776,6 +1797,92 @@ mod tests {
                 }
                 Some(other) => panic!("unexpected failure {other:?}"),
             }
+        }
+    }
+
+    /// Answers a request over segments of `counts` matches with segment 0 held
+    /// back until the others can do no more. Returns the matches or the error,
+    /// and the most samples held at once.
+    async fn held_back(
+        counts: &[usize],
+        max_samples: usize,
+        fan_out: usize,
+    ) -> (Result<u64, LogSeriesError>, usize) {
+        use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op};
+
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let mut refs = Vec::new();
+        for (i, &n) in counts.iter().enumerate() {
+            refs.push(write_segment(&store, i, vec!["INFO".to_string(); n]).await);
+        }
+        let store = std::sync::Arc::new(FaultStore::new(store, FaultPlan::empty()));
+        let first = Some(refs[0].data_object_key.clone());
+        let gate = store.hold(Op::Get, first, Occurrence::Always);
+        let fetcher = LogSegmentFetcher::new(store);
+        let matchers = [LabelMatcher::equal(METRIC_NAME_LABEL, LOG_LINES_METRIC)];
+        let req = LogSeriesRequest {
+            max_samples,
+            fan_out,
+            ..lines_request(&matchers)
+        };
+        let accounting = PhaseAccounting::new();
+        let reader = SegmentReader::new(&fetcher, TenantHash([7; 16]), &req, &accounting);
+        let mut fetch = std::pin::pin!(fetch_segments(&reader, &refs));
+        let out = loop {
+            // Only segment 0 waits for the gate and nothing is spawned, so a
+            // few polls take every other segment as far as it can go.
+            let mut done = None;
+            for _ in 0..8 {
+                if let Poll::Ready(out) = futures::poll!(fetch.as_mut()) {
+                    done = Some(out);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            if let Some(out) = done {
+                break out;
+            }
+            assert_eq!(reader.running.load(Ordering::Relaxed), 1, "only segment 0");
+            let held = gate.held();
+            assert_eq!(held.len(), 1);
+            assert!(gate.release(held[0]));
+        };
+        if let Ok(out) = &out {
+            assert_eq!(reader.held.get() as u64, out.records_scanned);
+        }
+        let peak = reader.held.peak.load(Ordering::Relaxed);
+        (out.map(|out| out.records_scanned), peak)
+    }
+
+    /// The samples held at once stay within `2 * max_samples + 1` at every
+    /// fan-out, with segments that each fit the limit and pass it together, and
+    /// reach it when the others fill the limit and segment 0 then passes it
+    /// alone. At a fan-out of 1 a later segment stops at what is left.
+    #[tokio::test]
+    async fn samples_held_at_once_do_not_grow_with_the_fan_out() {
+        for fan_out in [1usize, 2, 8, 16] {
+            let (out, peak) = held_back(&[9; 16], 10, fan_out).await;
+            assert!(
+                matches!(
+                    out,
+                    Err(LogSeriesError::SamplesExceeded { count: 11, max: 10 })
+                ),
+                "fan_out {fan_out}: {out:?}"
+            );
+            let bound = if fan_out == 1 { 11 } else { 21 };
+            assert!(peak <= bound, "fan_out {fan_out}: {peak} samples held");
+            if fan_out == 1 {
+                assert_eq!(peak, 11, "segment 1 stops at its second match");
+            }
+
+            let mut counts = [9; 16];
+            (counts[0], counts[1]) = (15, 10);
+            let (out, peak) = held_back(&counts, 10, fan_out).await;
+            assert!(out.is_err(), "fan_out {fan_out}: {out:?}");
+            assert_eq!(peak, bound, "fan_out {fan_out}");
+
+            let (out, peak) = held_back(&[9; 16], 144, fan_out).await;
+            assert_eq!((out.expect("fits"), peak), (144, 144), "fan_out {fan_out}");
         }
     }
 

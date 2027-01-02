@@ -123,27 +123,48 @@ which failing segment's error is reported do not depend on the fan-out. The
 deadline, the byte and request budgets and what is already reserved of the
 memory budget below are the exceptions: they can refuse a query at a different
 segment. A finished segment keeps its place in the fan-out until it is merged.
-A decoded segment keeps only its matching samples while it waits, and it stops
-decoding at its first match past `max_samples` or `max_series`. Each object
-being read reserves its bytes against the process memory budget, which refuses
-a read that does not fit instead of waiting. When a segment of a fan-out above
-1 was refused, the selector starts no further segment once that segment is
-next to merge, lets the reads in flight finish, and reads the refused one
-again with no other read of this query in flight. A segment that waits for an
-earlier one to merge, because it holds a stream attribute blob that does not
-decode, keeps waiting and has no object bytes reserved
+A decoded segment keeps only its matching samples while it waits.
+
+The matches of all segments of the call are counted together against
+`max_samples`, merged or not. A segment that is not next to merge is stopped at
+the first match that would take that count past the limit, and drops its object
+bytes and its matches. The segment that is next to merge goes on, and stops at
+its first match past what the merged segments leave of the limit. So at most
+`2 * max_samples + 1` samples are held at once, at any fan-out: at most
+`max_samples` unmerged ones that were read before their segment's turn, and at
+most `max_samples + 1` that are merged or were read in turn. At a fan-out of 1
+it is `max_samples + 1`
+(`samples_held_at_once_do_not_grow_with_the_fan_out` in
+`crates/ravel-query/src/log_series.rs`). Series have no such shared bound: each
+segment in flight holds up to `max_series + 1` label sets of its own beside the
+merged ones, and two segments that hold the same series hold one series of the
+count that `max_series` limits.
+
+Each object being read reserves its bytes against the process memory budget,
+which refuses a read that does not fit instead of waiting. At the turn of the
+first segment of a fan-out above 1 that was refused or stopped, the selector
+starts no further segment, lets the reads in flight finish, and reads that
+segment again with no other read of this query in flight. A segment that waits
+for an earlier one to merge, because it holds a stream attribute blob that does
+not decode, keeps waiting and has no object bytes reserved
 (`a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge`). The
 selector then reads its remaining segments one at a time, and a second time
-only those that were refused
-(`one_segment_is_in_flight_after_a_memory_refusal` and
-`only_segments_refused_by_the_memory_budget_are_read_twice` in
+only those that were refused or stopped
+(`one_segment_is_in_flight_after_a_memory_refusal`,
+`a_memory_refusal_repeats_only_the_refused_segments` and
+`a_memory_refusal_and_a_stopped_segment_end_as_at_a_fan_out_of_one` in
 `crates/ravel-query/tests/log_series.rs`). The query fails with
 `FetchMemoryExhausted` when one object read alone does not fit beside what is
-reserved already. A second read starts over, so without a read cache it repeats
-the GETs the segment had issued before it was refused, none if the first one
-was refused. Those requests and bytes count against `max_s3_requests` and
+reserved already.
+
+A second read starts over, so without a read cache it repeats the GETs the
+segment had issued before it was refused or stopped, none if the first one was
+refused. Those requests and bytes count against `max_s3_requests` and
 `max_bytes_scanned`, so under memory pressure a query close to one of these
-limits can exceed it at a fan-out above 1.
+limits can exceed it at a fan-out above 1. A segment is stopped only when the
+query has more than `max_samples` matches, so such a query is refused with or
+without the second read, but one of these two limits can be the one it is
+refused by.
 
 The log lane's `serviceBatches` is `ceil(segment_count / promql_fetch_fanout)`
 per query, added to the metrics lane's
@@ -3750,10 +3771,11 @@ its own size before the next check fires.
 A log selector checks this bound and `max_s3_requests` after it merges each
 segment, against counters that include the segments still in flight
 (`fetch_log_series`). A query whose total is within the bound is not refused
-by these checks, and one whose total is over it is. The total includes the
-second read of a segment the memory budget refused ("Log selectors" above). The
-overshoot is up to `promql_fetch_fanout` segments and one second read, and the
-refusal can come at an earlier segment than one-at-a-time reads would give.
+by these checks, and one that no other limit or error ends first is refused
+when its total is over it. The total includes second reads ("Log selectors"
+above). The overshoot is up to `promql_fetch_fanout` segments and one second
+read, and the refusal can come at an earlier segment than one-at-a-time reads
+would give.
 
 An operator configures the budget in `ravel-server`'s `--limits-file`, the
 same TOML file that already carries the ingest admission caps (ADR-0051
@@ -5247,9 +5269,9 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   once. The engine does not dedupe across selectors, so an expression with
   N log selectors that all read one object counts that object N times
   (`two_log_selectors_on_api_v1_query_count_each_footer_once_per_selector`
-  in `crates/ravel-query/tests/log_series_engine.rs`). A log object that the
-  memory budget refused after its footer was decoded is opened again for its
-  second read ("Log selectors" above) and counts twice. The metrics lane
+  in `crates/ravel-query/tests/log_series_engine.rs`). A log object that is
+  read a second time after its footer was decoded is opened again ("Log
+  selectors" above) and counts twice. The metrics lane
   fetches once per distinct matcher set (`distinct_plans_by_matcher`) and
   each such fetch opens its objects through the RSEG fetcher, so selectors
   with identical matchers share one count and selectors with different
