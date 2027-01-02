@@ -363,8 +363,7 @@ connection, a pushed-but-broken main).
   or contradicts the block schedule; 3 nothing failed and a cell is void; 64 bad
   usage, another hash, or a cell that the band file does not have. It needs
   Python 3.11 and nothing outside the standard library.
-  The drill's runner is not built yet, so no script calls the checker: a person
-  runs it, and the runner will. Cases in
+  `store-fault-drill-run.py` calls it at the end of a run. Cases in
   `scripts/drill/check-store-fault-drill.test.sh`, on canned runs, run by CI's
   `doc-scripts-rest`.
 - `scripts/drill/store-fault-drill-figures.py --bands FILE --raw DIR --out FILE
@@ -387,9 +386,50 @@ connection, a pushed-but-broken main).
   Exit 0 the file was written whole; 1 the input was refused and there is no
   output file; 64 bad usage, an output file that exists, or a cell that it does
   not cover. It needs Python 3.11 and nothing outside the standard library.
-  The runner that writes the raw directory is not built yet, so no script calls
-  this one. Cases in `scripts/drill/store-fault-drill-figures.test.sh`, on raw
-  directories typed there, run by CI's `doc-scripts-rest`.
+  `store-fault-drill-record.py` writes the raw directory of one server, and
+  `store-fault-drill-run.py` calls this script at the end of a run. Cases in
+  `scripts/drill/store-fault-drill-figures.test.sh`, on raw directories typed
+  there, run by CI's `doc-scripts-rest`.
+- `scripts/drill/store-fault-drill-run.py`: runs cells A, B, S, O, N1 and N4 of the
+  store fault drill on a Kubernetes cluster and judges them (issue #6032, task 9d
+  of ADR-5567). No run has been made yet: the cases use a fake `kubectl`, and a
+  person starts the drill (task 9c). The head of the script has every argument and
+  the layout of its output directory. `--dry-run` prints the steps with their
+  rules, flags and lengths and the total time, and starts nothing.
+  For each step it makes three pods from
+  `scripts/drill/store-fault-drill-pod.yaml.tmpl`, one for each server, and three
+  load generators from a manifest that the operator keeps outside this repository.
+  It runs the recorder in the three pods at the same time, fetches what they wrote,
+  and deletes what it made, by name, also after a failure or an interrupt. Cells A
+  and B are one run.
+  A lost acknowledged row, or a count of them that cannot be read, prints `STOP`
+  and ends the run before the next step. A step with a server that the checker
+  calls void is run once more on all three servers and both records are kept.
+  `--resume` goes on in an output directory without the steps that are complete.
+  The operator supplies the server image and the drill image
+  (`scripts/drill/Dockerfile`) by digest, three GCS buckets, a node
+  selector for each server, a service account with access to the buckets, a Secret
+  with the tenant token file, the tenant's key prefix, and a file with the server
+  flags that are the same in every arm. The namespace has to allow a `hostPath`
+  volume and a container that runs as root, because the recorder reads the server's
+  log files on the node.
+  Exit 0, 1 and 3 are the checker's; 1 is also a lost row, a step that could not be
+  run or recorded, and a record that the converter refused; 64 bad usage, another
+  hash of the band file, or an output directory that exists without `--resume`; 128
+  and the signal's number after an interrupt. It needs Python 3.11 and `kubectl`.
+- `scripts/drill/store-fault-drill-record.py`: records one server of one step, in
+  the container beside that server (issue #6032). The driver starts it. It scrapes
+  `/metrics` each second through a warm-up, checks that the buffer is in its quiet
+  band, that nothing was refused, and that the server's startup line has the refund
+  rule and the logs permits of the arm, arms `store_fault_proxy`, scrapes to the
+  cell's end, and writes the raw directory that `store-fault-drill-figures.py`
+  reads. A scrape that fails is left out and not made up, and the converter refuses
+  the cell for it. The head of the script has the order of the steps.
+  Exit 0 recorded; 1 it could not be; 3 the cell may not start and the proxy was not
+  armed; 64 bad usage.
+  Cases of both in `scripts/drill/store-fault-drill-run.test.sh`, run by CI's
+  `doc-scripts-rest`: the real recorder against an HTTP fake on loopback with a
+  faked clock, and its directories through the real converter and checker.
 - `scripts/fleet-result-inspect.sh <task-id>`: fetches a dispatched
   task's result branch and prints its commits and diff scope vs `main`,
   for review before merging. Never trust an executor's own "gates green"

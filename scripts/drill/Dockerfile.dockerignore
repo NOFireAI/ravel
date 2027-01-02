@@ -1,0 +1,24 @@
+# BuildKit reads this file instead of the repository root's .dockerignore when it
+# builds scripts/drill/Dockerfile. It leaves out what that one does, and keeps the
+# one script that the image has.
+target/
+**/*.rs.bk
+*.profraw
+rustfs-data/
+.cache/
+.superpowers/
+.claude/
+node_modules/
+.DS_Store
+.gate-logs/
+.dd-tools/
+graft/
+.git/
+.github/
+.gitignore
+docs/
+*.md
+deploy/
+scripts/*
+**/__pycache__/
+!scripts/drill/store-fault-drill-record.py

@@ -33,7 +33,8 @@ DIR/CELL/ARM/STEP/SERVER/, with:
       "# SCRAPE <unix_ms>" with the time of its request. The first is at or
       before the start and the last at or after the end.
   writer-before.prom, writer-after.prom
-      The load generator's metrics, read before the start and after the end.
+      The load generator's metrics, read before the start and after the end. Like
+      metrics.prom they end with a line end.
   server.log
       The server's log, at INFO with the target ravel_ingest::flush_log at
       DEBUG, over the same time as the scrapes. Colour codes are taken out.
@@ -98,8 +99,9 @@ services/ravel-server/src/metrics.rs unless a path is given.
       between the scrapes of second k-1 and second k: the figure is late by up to
       1 s, and by 0.4 s more or less when those scrapes are off their seconds. It
       is a whole number so that the checker's last second before the first
-      refusal is k-1. A rise that only the last scrape shows is the second after
-      the cell's last one.
+      refusal is k-1. Against cell S's band of 4.5 to 6.5 s only 5 and 6 pass,
+      so a refusal after 4 s and up to 6 s passes. A rise that only the last
+      scrape shows is the second after the cell's last one.
   longest_time_a_shard_completed_no_upload
       From the log lines "flush committed", one for each flush whose commit
       record was published (crates/ravel-ingest/src/flush_log.rs), by their
@@ -320,7 +322,10 @@ def label_text(labels):
 def read_page(path, families):
     """A file with one page, the load generator's."""
     page = Page(os.path.basename(path))
-    for line in read_text(path).splitlines():
+    text = read_text(path)
+    if not text.endswith("\n"):
+        raise Refused("%s does not end with a line end, so its last line is cut" % page.name)
+    for line in text.splitlines():
         if re.split(r"[{ \t]", line, maxsplit=1)[0] in families:
             page.take(line)
     return page
