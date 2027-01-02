@@ -3757,6 +3757,38 @@ async fn handed_over_bytes_are_reserved_during_the_scan_and_released_by_a_drop()
     }
 }
 
+/// A deadline that passes while the handed-over bytes are being scanned ends
+/// the query at its first block and releases them.
+#[tokio::test]
+async fn a_deadline_during_the_scan_releases_the_handed_over_bytes() {
+    let mem = Arc::new(MemoryStore::new());
+    let refs = equal_segments(&mem, 16).await;
+    let matchers = lines_matchers();
+    let budget = Arc::new(MemoryBudget::new(sizes(&refs)));
+    let (fetcher, gate, release) = gated_fetcher(&mem, &budget).await;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let req = LogSeriesRequest {
+        fan_out: 8,
+        deadline: Some(deadline),
+        ..lines_request(&matchers, full_window())
+    };
+    let accounting = PhaseAccounting::new();
+    let mut fetch = Box::pin(fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting));
+    assert!(settle(&mut fetch.as_mut()).await.is_pending());
+    assert_eq!(gate.queued(), 8, "in their scans");
+    assert_eq!(budget.reserved(), sizes(&refs[..8]));
+    tokio::time::sleep_until(deadline.into()).await;
+    release.send(()).expect("the holder waits");
+    let err = fetch.as_mut().await.expect_err("past the deadline");
+    assert!(matches!(err, LogSeriesError::DeadlineExceeded), "{err:?}");
+    drop(fetch);
+    // A decode job that was running at the return holds its object until it ends.
+    while gate.running() > 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(budget.reserved(), 0);
+}
+
 /// Nothing stays reserved after a query that ends in an error once the plan
 /// read handed its bytes over: a block that does not decode, and each limit.
 #[tokio::test]
