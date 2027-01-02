@@ -663,7 +663,9 @@ keeps rising past that, a row is overdue. The `shard` whose
 `ravel_ingest_flush_permits` or over it, is the one whose flushes do not end.
 One tenant alone stops at its `--max-inflight-flushes-per-tenant`, which is one
 less than the permits by default, until a buffer passes a backstop. When every
-shard stands there, suspect the object store and not one shard.
+shard stands there, suspect the object store and not one shard:
+[Recognising a storage fault from ingest](../ingest.md#recognising-a-storage-fault-from-ingest)
+has the readings that confirm it.
 
 The age is taken at the scrape, from an arrival that each shard publishes:
 

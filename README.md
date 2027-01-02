@@ -115,8 +115,12 @@ token. A crash before the flush loses acknowledged rows, and at the default
 flush settings the window is about 2 s plus the flush for a buffer with at least
 256 KiB of estimated object bytes, and about 40 s plus the flush for a smaller
 one. With `--idle-flush-byte-floor` set, a buffer below that floor can wait up
-to 1 h before its flush opens. A flush that runs past its time budget is
-abandoned and loses its acknowledged rows without any crash.
+to 1 h before its flush opens. While the store is slow or failing a crash loses
+more, up to the ingest buffer ceiling (`--max-ingest-buffer-bytes`). That ceiling
+is in estimated bytes, holds for one process, and is off at `0`
+([what a crash loses](docs/consistency-model.md#what-a-crash-loses-in-buffered-mode)).
+A flush that runs past its time budget is abandoned and loses its acknowledged
+rows without any crash.
 
 Strict acknowledgement is the setting for no acknowledged loss in a crash or a
 storage outage. Run the server with `--default-ingest-mode strict`
