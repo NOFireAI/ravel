@@ -290,6 +290,8 @@ def query(args):
                 status, body = client.call("GET", path + "?" + urllib.parse.urlencode(sending))
             except TimeoutError:
                 die("no answer to the query %s within %d s" % (name, args.timeout))
+            except (OSError, http.client.HTTPException) as error:
+                die("no answer to the query %s: %r" % (name, error))
             try:
                 got = read(json.loads(body)["data"]) if status == 200 else "HTTP %d" % status
             except (ValueError, KeyError, TypeError) as error:
