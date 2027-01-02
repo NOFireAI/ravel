@@ -41,6 +41,7 @@ pub mod sql_explain;
 pub mod storage_layout;
 pub mod store;
 pub mod store_inventory;
+pub mod store_probe;
 pub mod tenancy;
 #[cfg(test)]
 #[allow(clippy::expect_used)]

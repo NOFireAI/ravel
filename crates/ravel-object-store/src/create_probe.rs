@@ -37,6 +37,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -127,6 +128,7 @@ pub enum ReadAnswer {
 pub struct CreateProbe {
     store: Arc<dyn ObjectStore>,
     clock: Arc<dyn MonotonicClock>,
+    request_timeout: Duration,
 }
 
 impl fmt::Debug for CreateProbe {
@@ -159,6 +161,7 @@ impl CreateProbe {
         Ok(CreateProbe {
             store: Arc::new(gcs::data_client(&config, connector)?),
             clock,
+            request_timeout: config.request_timeout,
         })
     }
 
@@ -182,7 +185,13 @@ impl CreateProbe {
         Ok(CreateProbe {
             store: Arc::new(store),
             clock,
+            request_timeout: http.request_timeout,
         })
+    }
+
+    /// How long a request may be open before the client gives it up.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// One create-if-absent of `data` at `key`.
