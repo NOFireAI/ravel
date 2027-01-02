@@ -26,6 +26,8 @@ struct Mix {
     before: usize,
     /// Pairs whose second request ends with the first, from the last back.
     together: usize,
+    /// The same of the control. The excess is the line above less this one.
+    control_together: usize,
 }
 
 const MIX: Mix = Mix {
@@ -34,27 +36,32 @@ const MIX: Mix = Mix {
     both: 0,
     before: 100,
     together: 0,
+    control_together: 0,
 };
 
 fn pairs(mix: Mix) -> Vec<Pair> {
     (0..mix.pairs)
         .map(|n| {
-            let sent = 100 * S * n as u64;
+            let sent = 10 * S + 100 * S * n as u64;
             // One nanosecond over the limit, and the limit itself.
             let second_ended = sent + S + u64::from(n < mix.slow);
-            let control_ended = sent + S + u64::from(n < mix.both);
+            let control_took = S + u64::from(n < mix.both);
             let first_ended = match (n < mix.before, n >= mix.pairs - mix.together) {
                 (true, true) => second_ended + 300_000_000,
                 (true, false) => second_ended + 300_000_001,
                 (false, true) => second_ended - 300_000_000,
                 (false, false) => second_ended - 300_000_001,
             };
+            let control_ended = match n >= mix.pairs - mix.control_together {
+                true => first_ended - 300_000_000,
+                false => first_ended - 300_000_001,
+            };
             Pair {
                 name: format!("p{n}"),
                 control_name: format!("p{n}.control"),
-                first: attempt(sent - sent.min(S), first_ended, 200),
+                first: attempt(sent - S, first_ended, 200),
                 second: attempt(sent, second_ended, 412),
-                control: attempt(sent, control_ended, 200),
+                control: attempt(control_ended - control_took, control_ended, 200),
             }
         })
         .collect()
@@ -123,24 +130,15 @@ fn the_table_is_read_on_each_side_of_each_number() {
         (Mix { before: 90, ..MIX }, &[LIKE], yes),
         // No row: the second request is fast and does not end first.
         (Mix { before: 89, ..MIX }, &[], no),
-        (Mix { together: 9, ..MIX }, &[LIKE], yes),
-        // The two readings contradict each other.
-        (
-            Mix {
-                together: 10,
-                ..MIX
-            },
-            &[LIKE, HELD],
-            no,
-        ),
+        // The excess alone leaves 100 pairs open, however high it is.
         (
             Mix {
                 together: 10,
                 before: 89,
                 ..MIX
             },
-            &[HELD],
-            yes,
+            &[OPEN],
+            no,
         ),
         (
             Mix {
@@ -148,7 +146,7 @@ fn the_table_is_read_on_each_side_of_each_number() {
                 together: 10,
                 ..MIX
             },
-            &[HELD, OPEN],
+            &[OPEN],
             no,
         ),
         (
@@ -223,17 +221,18 @@ fn the_table_is_read_on_each_side_of_each_number() {
                 together: 29,
                 ..m300
             },
-            &[LIKE],
-            yes,
+            &[],
+            no,
         ),
         (
             Mix {
                 together: 30,
                 ..m300
             },
-            &[LIKE, HELD],
-            no,
+            &[HELD],
+            yes,
         ),
+        // The first 100 decide, so the excess of the other 200 is not read.
         (
             Mix {
                 pairs: 300,
@@ -255,6 +254,147 @@ fn the_table_is_read_on_each_side_of_each_number() {
     }
 }
 
+/// `first`, and 200 pairs of `rest` sent after them.
+fn and_then_200(mut first: Vec<Pair>, rest: Mix) -> Vec<Pair> {
+    let rest = pairs(Mix {
+        pairs: 200,
+        before: 200,
+        ..rest
+    });
+    for mut pair in rest {
+        for a in [&mut pair.first, &mut pair.second, &mut pair.control] {
+            a.sent_ns += 100_000 * S;
+            a.ended_ns += 100_000 * S;
+        }
+        first.push(pair);
+    }
+    first
+}
+
+/// The excess over 100 pairs whose second requests are fast and answered: up
+/// to 5 decides, and more sends the run on, whatever it is.
+#[test]
+fn an_excess_over_5_of_100_pairs_is_not_decided() {
+    for (together, control_together, want, code) in [
+        (5, 0, "like-another-key", EXIT_DECIDED),
+        (6, 0, "not-decided", EXIT_UNDECIDED),
+        (9, 0, "not-decided", EXIT_UNDECIDED),
+        (10, 0, "not-decided", EXIT_UNDECIDED),
+        (40, 0, "not-decided", EXIT_UNDECIDED),
+        // The control's count is taken off.
+        (45, 40, "like-another-key", EXIT_DECIDED),
+        (46, 40, "not-decided", EXIT_UNDECIDED),
+        (0, 20, "like-another-key", EXIT_DECIDED),
+    ] {
+        let case = format!("{together} less {control_together}");
+        let pairs = pairs(Mix {
+            together,
+            control_together,
+            ..MIX
+        });
+        assert_eq!(needs_more(&pairs), want == "not-decided", "{case}");
+        let report = Report::new("gs://b", &settings(), record(pairs));
+        let excess = together as i64 - control_together as i64;
+        let counts = &report.first_100;
+        assert_eq!(counts.excess_ended_within_300ms_of_first, excess);
+        assert_eq!(counts.second_answered_before_first, 100);
+        assert_eq!(rows(&report), [want], "{case}");
+        assert_eq!(report.exit_code, code, "{case}");
+    }
+}
+
+/// The excess over 300 pairs that the excess of the first 100 sent on: 15 and
+/// 30 are the limits, and between them no row applies.
+#[test]
+fn an_excess_of_10_percent_over_300_pairs_is_held_by_the_first() {
+    for (in_100, in_300, want, code) in [
+        (6, 15, &["like-another-key"][..], EXIT_DECIDED),
+        (15, 15, &["like-another-key"], EXIT_DECIDED),
+        (6, 16, &[], EXIT_UNDECIDED),
+        (20, 29, &[], EXIT_UNDECIDED),
+        (6, 30, &["held-by-the-first"], EXIT_DECIDED),
+        (30, 30, &["held-by-the-first"], EXIT_DECIDED),
+    ] {
+        let case = format!("{in_100} and then {in_300}");
+        // 40 of each 100 controls end with the first by chance.
+        let first = pairs(Mix {
+            together: 40 + in_100,
+            control_together: 40,
+            ..MIX
+        });
+        let rest = Mix {
+            together: 80 + in_300 - in_100,
+            control_together: 80,
+            ..MIX
+        };
+        let record = record(and_then_200(first, rest));
+        let report = Report::new("gs://b", &settings(), record);
+        let counts = report.first_300.as_ref().expect("300 pairs are read");
+        let excess = counts.excess_ended_within_300ms_of_first;
+        assert_eq!(excess, in_300 as i64, "{case}");
+        assert_eq!(counts.control_ended_within_300ms_of_first, 120);
+        assert_eq!(rows(&report), want, "{case}");
+        assert_eq!(report.exit_code, code, "{case}");
+    }
+}
+
+/// A second request that ends with the first no more often than the control
+/// does is not held by it.
+#[test]
+fn ends_that_the_control_shares_are_chance() {
+    let pairs = pairs(Mix {
+        together: 30,
+        control_together: 30,
+        ..MIX
+    });
+    let report = Report::new("gs://b", &settings(), record(pairs));
+    let counts = &report.first_100;
+    assert_eq!(counts.second_ended_within_300ms_of_first, 30);
+    assert_eq!(counts.control_ended_within_300ms_of_first, 30);
+    assert_eq!(counts.excess_ended_within_300ms_of_first, 0);
+    assert_eq!(rows(&report), ["like-another-key"]);
+    assert_eq!(report.exit_code, EXIT_DECIDED);
+}
+
+/// 10 slow second requests of 100 decide with any excess.
+#[test]
+fn slow_second_requests_decide_100_pairs_whatever_the_excess_is() {
+    for (together, control_together) in [(0, 20), (0, 0), (6, 0), (40, 0)] {
+        let case = format!("{together} less {control_together}");
+        let pairs = pairs(Mix {
+            slow: 10,
+            together,
+            control_together,
+            ..MIX
+        });
+        assert!(!needs_more(&pairs), "{case}");
+        let report = Report::new("gs://b", &settings(), record(pairs));
+        assert_eq!(rows(&report), ["held-by-the-first"], "{case}");
+        assert_eq!(report.exit_code, EXIT_DECIDED, "{case}");
+    }
+}
+
+/// The excess is printed beside its two counts, with its sign.
+#[test]
+fn a_negative_excess_is_reported_with_its_sign() {
+    let pairs = pairs(Mix {
+        together: 3,
+        control_together: 23,
+        ..MIX
+    });
+    let report = Report::new("gs://b", &settings(), record(pairs));
+    let text = report.text();
+    let lines = "  second ended within 0.3 s of the first       3\n\
+                 \x20 control ended within 0.3 s of the first     23\n\
+                 \x20 excess of the second over the control      -20\n";
+    assert!(text.contains(lines), "{text}");
+    let json = serde_json::to_value(&report).expect("the report is JSON");
+    let counts = &json["first_100"];
+    assert_eq!(counts["second_ended_within_300ms_of_first"], 3);
+    assert_eq!(counts["control_ended_within_300ms_of_first"], 23);
+    assert_eq!(counts["excess_ended_within_300ms_of_first"], -20);
+}
+
 /// The shares over 300 pairs: 15 and 30 slow second requests are the limits,
 /// and between them no row applies. The slow ones are spread, so that the
 /// first 100 have 8.
@@ -266,20 +406,13 @@ fn the_same_shares_decide_over_300_pairs() {
         (29, vec![], EXIT_UNDECIDED),
         (30, vec!["held-by-the-first"], EXIT_DECIDED),
     ] {
-        let mut first = pairs(Mix { slow: 8, ..MIX });
-        let rest = pairs(Mix {
-            pairs: 200,
-            before: 200,
-            slow: slow - 8,
-            ..MIX
-        });
-        for mut pair in rest {
-            for a in [&mut pair.first, &mut pair.second, &mut pair.control] {
-                a.sent_ns += 100_000 * S;
-                a.ended_ns += 100_000 * S;
-            }
-            first.push(pair);
-        }
+        let mut first = and_then_200(
+            pairs(Mix { slow: 8, ..MIX }),
+            Mix {
+                slow: slow - 8,
+                ..MIX
+            },
+        );
         // The order they ended in is not the order that counts.
         first.reverse();
         let report = Report::new("gs://b", &settings(), record(first));
@@ -300,6 +433,7 @@ fn every_count_is_of_what_it_names() {
         both: 2,
         before: 4,
         together: 1,
+        control_together: 2,
     });
     pairs[0].second.status = Some(409);
     pairs[1].second.read = Some("absent");
@@ -320,7 +454,8 @@ fn every_count_is_of_what_it_names() {
             second_ended_before_first: 4,
             second_answered_before_first: 3,
             second_ended_within_300ms_of_first: 1,
-            control_ended_within_300ms_of_first: 1,
+            control_ended_within_300ms_of_first: 2,
+            excess_ended_within_300ms_of_first: -1,
             answers_409: 1,
             answers_412_name_absent: 1,
             answers_412_other_bytes: 1,

@@ -839,8 +839,8 @@ async fn the_forced_arm_does_not_go_on_for_ever() {
     assert_eq!(report["stopped"], "short", "one pair of four");
 }
 
-/// The run goes on to 300 pairs for 6 to 9 slow second requests in the first
-/// 100, and for no other count.
+/// With no excess, the run goes on to 300 pairs for 6 to 9 slow second requests
+/// in the first 100, and for no other count.
 #[tokio::test(start_paused = true)]
 async fn the_run_goes_on_only_when_the_table_says_so() {
     for (slow, pairs, rows, code) in [
@@ -861,6 +861,63 @@ async fn the_run_goes_on_only_when_the_table_says_so() {
     let report = run_with_slow_seconds(&["--max-pairs", "100"], 6).await;
     assert_eq!(row_names(&report), ["not-decided"]);
     assert_eq!(report["exit_code"], EXIT_UNDECIDED);
+}
+
+/// A store that answers the second create of a name only after the first, and
+/// within 1 s: no second request is slow. Its excess sends the run on, and
+/// decides over 300 pairs.
+#[tokio::test(start_paused = true)]
+async fn a_second_create_that_waits_for_the_first_is_found_over_300_pairs() {
+    let waits = |name: &str, nth: usize| match nth {
+        _ if is_control(name) => stores(10 * MS),
+        0 => stores(1500 * MS),
+        _ => answers(412, 510 * MS),
+    };
+    let (_, report) = run_plan(&[], 0, None, waits).await;
+    assert_eq!(report["pairs"].as_array().expect("pairs").len(), 300);
+    for (window, pairs) in [("first_100", 100), ("first_300", 300)] {
+        let counts = &report[window];
+        assert_eq!(counts["pairs"], pairs);
+        assert_eq!(counts["second_over_1s"], 0);
+        assert_eq!(counts["second_ended_before_first"], 0);
+        assert_eq!(counts["excess_ended_within_300ms_of_first"], pairs);
+    }
+    assert_eq!(row_names(&report), ["held-by-the-first"]);
+    assert_eq!(report["exit_code"], EXIT_DECIDED);
+    assert_eq!(report["stopped"], "completed");
+
+    // The PUTs run out on the way to 300 pairs: 200 pairs need 600.
+    let flags = ["--max-puts", "600"];
+    let (double, report) = run_plan(&flags, 0, None, waits).await;
+    assert!(double.times(Op::Create, "").len() <= 600);
+    let made = report["pairs"].as_array().expect("pairs").len();
+    assert!((100..300).contains(&made), "{made}");
+    assert_eq!(report["first_300"], Value::Null);
+    assert_eq!(row_names(&report), ["not-decided"]);
+    assert_eq!(report["stopped"], "short");
+    assert_eq!(report["exit_code"], EXIT_UNDECIDED);
+}
+
+/// A store that treats both names alike, with first creates that end 100 ms
+/// after the two requests are sent: every second request ends within 0.3 s of
+/// the first, and so does every control.
+#[tokio::test(start_paused = true)]
+async fn first_creates_that_end_soon_do_not_look_like_a_held_name() {
+    let (_, report) = run_plan(&[], 0, None, |name, nth| match nth {
+        _ if is_control(name) => stores(50 * MS),
+        0 => stores_early(1100 * MS),
+        _ => answers(412, 50 * MS),
+    })
+    .await;
+    assert_eq!(report["pairs"].as_array().expect("pairs").len(), 100);
+    let counts = &report["first_100"];
+    assert_eq!(counts["second_ended_within_300ms_of_first"], 100);
+    assert_eq!(counts["control_ended_within_300ms_of_first"], 100);
+    assert_eq!(counts["excess_ended_within_300ms_of_first"], 0);
+    assert_eq!(report["first_300"], Value::Null);
+    assert_eq!(row_names(&report), ["like-another-key"]);
+    assert_eq!(report["exit_code"], EXIT_DECIDED);
+    assert_eq!(report["stopped"], "completed");
 }
 
 /// A run over fewer than 100 pairs does not decide, whatever they say.
