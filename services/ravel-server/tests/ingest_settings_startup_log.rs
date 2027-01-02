@@ -51,15 +51,17 @@ fn written(args: &[&str]) -> Vec<String> {
 }
 
 fn written_for(cli: &Cli) -> Vec<String> {
+    captured(|| log_ingest_settings(cli).expect("the settings resolve"))
+}
+
+fn captured(write: impl FnOnce()) -> Vec<String> {
     let log = CapturedLog::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(log.clone())
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        log_ingest_settings(cli).expect("the settings resolve");
-    });
+    tracing::subscriber::with_default(subscriber, write);
     let bytes = log.0.lock().expect("log buffer").clone();
     let text = String::from_utf8(bytes).expect("utf-8");
     text.lines().map(str::to_string).collect()
@@ -135,6 +137,32 @@ fn startup_writes_each_ingest_settings_line_once() {
     a_raised_queue_cap_names_its_flag_and_routers();
     the_piece_refund_warning_names_its_routers();
     a_low_hold_override_warning_carries_both_numbers();
+    one_permit_warning_names_the_routers_that_have_one();
+}
+
+/// Written by [`Cli::validate`], once.
+fn one_permit_warning_names_the_routers_that_have_one() {
+    const ONE: &str = "one flush permit per shard gives no cross-tenant flush isolation";
+    for (args, routers) in [
+        (
+            &["--max-inflight-flushes=1"][..],
+            Some("logs, metrics, spans"),
+        ),
+        (&["--max-inflight-flushes-logs=1"], Some("logs")),
+        (
+            &["--max-inflight-flushes=1", "--max-inflight-flushes-logs=8"],
+            Some("metrics, spans"),
+        ),
+        (&[], None),
+    ] {
+        let cli = Cli::try_parse_from(["ravel-server"].iter().chain(args)).expect("args parse");
+        let lines = captured(|| cli.validate().expect("args validate"));
+        let lines: Vec<_> = lines.iter().filter(|line| line.contains(ONE)).collect();
+        assert_eq!(lines.len(), usize::from(routers.is_some()), "{lines:?}");
+        if let Some(routers) = routers {
+            assert_line(lines[0], "WARN", (ONE, &[("routers", routers)]), args);
+        }
+    }
 }
 
 fn settings_line_names_every_resolved_value() {
