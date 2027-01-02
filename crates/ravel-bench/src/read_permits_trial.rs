@@ -3,9 +3,10 @@
 //! server. [`TrialSignal`] names what a run stores, queries and writes, and
 //! [`report::Rule`] what the two decision rules differ in; the rest is shared.
 //!
-//! The read gate's default is `max(1, cores - 1)` (ADR-1702 decision 3), one
-//! permit on 2 cores. The `read_permits_trial` bin (feature `saturation`)
-//! measures that default against two permits. It changes no default.
+//! One permit is `max(1, cores - 1)` on 2 cores, the read gate's default there
+//! before issue #5985 (ADR-1702 decision 3). The `read_permits_trial` bin
+//! (feature `saturation`) measures it against two permits and sets the flag in
+//! both arms, so the server's own default plays no part.
 //!
 //! **Processes.** The bin starts itself again under `taskset -c 0,1` as the
 //! server process ([`server`]), so the limit holds before that process has a
@@ -127,7 +128,7 @@ impl Writes {
 /// What the server of a cell is started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Arm {
-    /// One read permit, the default on two cores.
+    /// One read permit, the default on two cores before issue #5985.
     One,
     /// Two read permits.
     Two,

@@ -21,9 +21,9 @@
 //! `could_not_measure` when a line could not be decided: a figure is absent or
 //! recorded twice, a percentile rests on fewer than [`MIN_P99_SAMPLES`] or
 //! [`MIN_P50_SAMPLES`] samples, `decode_proof` (one read gate decode per query
-//! and part for metrics or block for logs, none inline) does not hold in a cell, or a ratio lies closer to
-//! its limit than the control's ratio lies to 1. Lines that failed are named
-//! under that verdict too.
+//! and part for metrics or block for logs, none inline) does not hold in a
+//! cell, or a ratio lies closer to its limit than the control's ratio
+//! lies to 1. Lines that failed are named under that verdict too.
 
 use std::fmt;
 
@@ -333,16 +333,6 @@ impl RuleLine {
             note: Some(note),
         }
     }
-}
-
-/// [`evaluate_rule`] of [`Rule::METRICS`], for a fixture of `parts` parts.
-pub fn evaluate(
-    figs: &TrialFigures,
-    plan: &CellPlan,
-    parts: usize,
-    control_clients: Option<usize>,
-) -> Vec<RuleLine> {
-    evaluate_rule(Rule::METRICS, figs, plan, parts, control_clients)
 }
 
 /// The lines of `rule` for a run whose queries each need `decodes` read gate
@@ -1040,6 +1030,16 @@ pub(super) mod tests {
 
     const PARTS: usize = 8;
     const CONTROL: Option<usize> = Some(16);
+
+    /// [`evaluate_rule`] of [`Rule::METRICS`].
+    fn evaluate(
+        figs: &TrialFigures,
+        plan: &CellPlan,
+        parts: usize,
+        control_clients: Option<usize>,
+    ) -> Vec<RuleLine> {
+        evaluate_rule(Rule::METRICS, figs, plan, parts, control_clients)
+    }
 
     fn plan() -> CellPlan {
         let mut plan = Vec::new();
