@@ -2,9 +2,8 @@
 //!
 //! Part `p` of [`LogsFixtureConfig::parts`] is one shard bucket: an ingest hour
 //! of its own, over which its lines are spread evenly in event time. Its
-//! flushes are written with `RlogWriter` and merged by
-//! `ravel_maintain::compact_bucket` with no part size cap. The lines are
-//! [`super::log_lines`]'s.
+//! flushes are written with `RlogWriter` and merged into one part by
+//! `ravel_maintain::compact_bucket`. The lines are [`super::log_lines`]'s.
 //!
 //! The statement counts the lines whose body holds [`WORD`], written as a
 //! `LIKE` with a wildcard on both sides, which prunes no block
@@ -35,7 +34,8 @@ use super::server::QUERY_TENANT;
 use crate::l1_listing_charge::{BucketPlace, L0Bucket, L0Object, NS_PER_HOUR};
 use crate::saturation_run::tenant;
 
-/// Lines in one block of a compacted part, the writer's block target.
+/// Lines in one block of a compacted part, the writer's block target
+/// (`RlogConfig::default`). [`build`] refuses parts cut into other blocks.
 pub const LINES_PER_BLOCK: usize = 8_192;
 
 /// The shape of a logs fixture.
@@ -76,15 +76,14 @@ impl LogsFixtureConfig {
     }
 }
 
-/// What one part holds, read back from the compacted object.
+/// What one part holds. All but the last two are read back from the object.
 struct PartFigures {
     stored_bytes: u64,
     /// Uncompressed bytes of all the part's pages.
     page_bytes: u64,
     /// The same by block, without the dictionary pages a row group shares.
     block_bytes: Vec<u64>,
-    /// Bytes of the lines' bodies, and the lines that hold [`WORD`], as
-    /// generated.
+    /// Bytes of the generated lines' bodies, and the lines that hold [`WORD`].
     body_bytes: u64,
     with_word: u64,
 }

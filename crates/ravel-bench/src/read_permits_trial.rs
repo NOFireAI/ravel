@@ -1,7 +1,7 @@
 //! Issues #5966 (metrics) and #5985 (logs) trial: what a second read CPU gate
 //! permit does to queries, write acknowledgements and health probes on a 2-core
-//! server. [`TrialSignal`] names what a run stores, queries and writes; the
-//! rest is the same for both.
+//! server. [`TrialSignal`] names what a run stores, queries and writes, and
+//! [`report::Rule`] what the two decision rules differ in; the rest is shared.
 //!
 //! The read gate's default is `max(1, cores - 1)` (ADR-1702 decision 3), one
 //! permit on 2 cores. The `read_permits_trial` bin (feature `saturation`)
@@ -13,8 +13,8 @@
 //! parent limits itself to the other cores and runs the load and the probes
 //! ([`load`]). Each cell of each repetition gets a fresh server process.
 //!
-//! **Metrics fixture.** [`fixture`] writes L0 flushes of `l1_listing_charge`'s series
-//! mix and compacts them with `ravel_maintain::compact_bucket`, one part to an
+//! **Metrics fixture.** [`fixture`] writes L0 flushes of `l1_listing_charge`'s
+//! series mix and compacts them with `ravel_maintain::compact_bucket`, one part to an
 //! ingest hour, the parts adjacent in event time.
 //!
 //! **Logs fixture.** [`logs_fixture`] does the same with flushes of
@@ -24,8 +24,8 @@
 //! into its in-memory store, and then resets its peak resident size, so the
 //! store's bytes count in both resident figures.
 //!
-//! **Metrics query.** One PromQL instant query, `count_over_time` over the whole span
-//! of one series named by equality. An answer with any other count is a failed
+//! **Metrics query.** One PromQL instant query, `count_over_time` over the whole
+//! span of one series named by equality. An answer with any other count is a failed
 //! query. The server must run one `segment_section` job per part and query on
 //! its read gate and none inline ([`report`], `decode_proof`), which an answer
 //! from a result cache would not.
@@ -54,7 +54,8 @@
 //! window's. Pooled percentiles are taken over the samples of every
 //! repetition.
 //!
-//! [`report`] holds the decision rule, fixed before the first run.
+//! [`report`] holds the decision rules, each fixed before its signal's first
+//! run.
 
 use std::path::PathBuf;
 use std::time::Duration;
