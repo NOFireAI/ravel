@@ -2531,29 +2531,71 @@ impl LogSegmentFetcher {
         columns: &ColumnSelection,
         accounting: &QueryAccounting,
     ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        self.scan_carried_accounted_with_tenant_uncounted(
+            seg_ref,
+            tenant_hash,
+            query,
+            columns,
+            None,
+            accounting,
+        )
+        .await
+    }
+
+    /// [`scan_accounted_with_tenant_uncounted`](Self::scan_accounted_with_tenant_uncounted)
+    /// over the bytes [`fetch_stream_dir`](Self::fetch_stream_dir) read whole.
+    /// With `carried_whole` set this issues no GET and asks no cache: it
+    /// charges the object's length to `bytes_reused` on `accounting` and
+    /// nothing to its requests, its wire bytes or its cache counters. The
+    /// returned scan owns the bytes and their memory reservation. `None` reads
+    /// the object as `scan_accounted_with_tenant_uncounted` does.
+    pub(crate) async fn scan_carried_accounted_with_tenant_uncounted(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        carried_whole: Option<CarriedWholeObject>,
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
         let result = self
-            .scan_accounted_with_tenant_unsettled(seg_ref, tenant_hash, query, columns, accounting)
+            .scan_accounted_with_tenant_unsettled(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                carried_whole,
+                accounting,
+            )
             .await;
         self.settle_version_refusal(seg_ref, ReadPhases::SCAN.metadata, accounting, result)
             .await
     }
 
-    /// The body of the public method of the same name, before
-    /// [`settle_version_refusal`](Self::settle_version_refusal).
+    /// The body of
+    /// [`scan_carried_accounted_with_tenant_uncounted`](Self::scan_carried_accounted_with_tenant_uncounted),
+    /// before [`settle_version_refusal`](Self::settle_version_refusal).
     async fn scan_accounted_with_tenant_unsettled(
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
         query: &LogQuery,
         columns: &ColumnSelection,
+        carried_whole: Option<CarriedWholeObject>,
         accounting: &QueryAccounting,
     ) -> Result<Option<LogSegmentScan>, LogFetchError> {
-        let Some((bytes, _blocks_read)) = self
-            .tenant_bytes(
+        let Some((bytes, _blocks_read, _)) = self
+            .tenant_bytes_with_footer(
                 seg_ref,
                 tenant_hash,
                 query,
                 columns,
+                None,
+                None,
+                carried_whole,
+                None,
+                None,
+                None,
                 ProbePhase::Scan,
                 accounting,
             )
@@ -4977,22 +5019,23 @@ impl LogSegmentFetcher {
         Ok(combined_predicate_with_streams(query, stream_ids))
     }
 
-    /// Fetch and decode just the STREAM_DIR section (ADR-1103 decision 2's
-    /// cost model): the same ADR-0107 probe [`fetch_footer`](Self::fetch_footer)
-    /// issues, then the one section the footer's directory locates it at,
-    /// reading no BLOCKS byte and no other directory section. Mirrors
+    /// Decode just the STREAM_DIR section (ADR-1103 decision 2's cost model).
+    /// Above [`Self::plan_whole_object_bound`] it is fetched alone: the same
+    /// ADR-0107 probe [`fetch_footer`](Self::fetch_footer) issues, then the
+    /// one section the footer's directory locates it at, reading no BLOCKS
+    /// byte past the probe and no other directory section. Mirrors
     /// [`fetch_skip_index`](Self::fetch_skip_index)'s shape. The writer places
     /// STREAM_DIR after PAGE_DIR, so a probe that reaches PAGE_DIR carries it
     /// too; on an object written with STREAM_DIR at the front, no probe reaches
     /// it and [`plan_section_raw`](Self::plan_section_raw) issues its own range
     /// GET for it.
     ///
-    /// Returns `None` when the object's footer carries no STREAM_DIR section
-    /// at all (never observed on a real object today, but the same
-    /// "kind the footer does not carry is skipped" tolerance
+    /// [`StreamDirRead::entries`] is `None` when the object's footer carries no
+    /// STREAM_DIR section at all (never observed on a real object today, but
+    /// the same "kind the footer does not carry is skipped" tolerance
     /// [`place_front_sections`](Self::place_front_sections) documents applies
     /// here rather than treating an absent directory as corruption). Otherwise
-    /// returns every entry's stream id and its raw (still-encoded)
+    /// it holds every entry's stream id and its raw (still-encoded)
     /// stream-attrs blob, for the caller to decode with
     /// [`ravel_logseg::record::decode_stream_attrs`].
     ///
@@ -5001,18 +5044,23 @@ impl LogSegmentFetcher {
     /// routing threshold and the projection break-even, ADR-2414 decision
     /// A3), this reads the object whole, via
     /// [`whole_object_bytes`](Self::whole_object_bytes): one GET and no probe.
-    /// A segment that matches is then scanned, and at or below that bound the
-    /// scan reads the object whole too, so a ranged probe here would only add
-    /// requests under a second cache key. Above it, it probes and reads
-    /// STREAM_DIR ranged, the path that saves the BLOCKS bytes the ADR-1103
-    /// cost model counts on; a segment none of whose streams match is pruned
-    /// on that read alone.
+    /// The bytes come back in [`StreamDirRead::whole`], for
+    /// [`scan_carried_accounted_with_tenant_uncounted`](Self::scan_carried_accounted_with_tenant_uncounted)
+    /// to scan the object without a second read. Above the bound, it probes and
+    /// reads STREAM_DIR ranged, the path that saves the BLOCKS bytes the
+    /// ADR-1103 cost model counts on, and `whole` is `None`; a segment none of
+    /// whose streams match is pruned on that read alone.
+    ///
+    /// Every GET and wire byte is charged to `accounting` as a plan-phase read:
+    /// the object's whole length at or below the bound, BLOCKS included, and
+    /// above it the probe and, when the probe does not hold it, the STREAM_DIR
+    /// range.
     pub(crate) async fn fetch_stream_dir(
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
         accounting: &QueryAccounting,
-    ) -> Result<Option<Vec<(LogStreamId, Vec<u8>)>>, LogFetchError> {
+    ) -> Result<StreamDirRead, LogFetchError> {
         let result = self
             .fetch_stream_dir_unsettled(seg_ref, tenant_hash, accounting)
             .await;
@@ -5034,9 +5082,9 @@ impl LogSegmentFetcher {
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
         accounting: &QueryAccounting,
-    ) -> Result<Option<Vec<(LogStreamId, Vec<u8>)>>, LogFetchError> {
+    ) -> Result<StreamDirRead, LogFetchError> {
         let key = seg_ref.data_object_key.as_str();
-        let dir: Option<StreamDir> = if seg_ref.object_size > self.plan_whole_object_bound() {
+        let (dir, whole) = if seg_ref.object_size > self.plan_whole_object_bound() {
             // The `page_fetch` phase span the other plan paths carry (#782), so
             // the trace shows the probe and section GETs this method issues.
             // `s3_bytes` reports block bytes only, which are structurally zero
@@ -5091,13 +5139,13 @@ impl LogSegmentFetcher {
             // probe too short to reach it, reported per phase beside the
             // request/byte counts like every other plan-phase read.
             self.record_probe_misses(&fetch_span, &stats, ProbePhase::Plan);
-            dir
+            (dir, None)
         } else {
             let bytes = self
                 .whole_object_bytes(seg_ref, tenant_hash, QueryPhase::Plan, accounting)
                 .await?;
             let footer = footer::open_source(&bytes).map_err(|source| corrupt(key, source))?;
-            match footer.section(kind::STREAM_DIR).copied() {
+            let dir = match footer.section(kind::STREAM_DIR).copied() {
                 None => None,
                 Some(desc) => {
                     let raw = read_section_accounted_from(&bytes, &desc, &self.cfg, accounting)
@@ -5107,14 +5155,21 @@ impl LogSegmentFetcher {
                             .map_err(|source| corrupt(key, source))?,
                     )
                 }
-            }
+            };
+            let whole = CarriedWholeObject {
+                bytes,
+                source_key: seg_ref.data_object_key.clone(),
+                source_tenant: tenant_hash,
+            };
+            (dir, Some(whole))
         };
-        Ok(dir.map(|dir| {
+        let entries = dir.map(|dir| {
             dir.entries()
                 .iter()
                 .map(|entry| (entry.stream_id, entry.blob.clone()))
                 .collect()
-        }))
+        });
+        Ok(StreamDirRead { entries, whole })
     }
 
     /// Decodes the STREAM_DIR section of an object from its own public section
@@ -6180,6 +6235,15 @@ impl CarriedWholeObject {
     pub fn byte_len(&self) -> u64 {
         self.bytes.len() as u64
     }
+}
+
+/// What [`LogSegmentFetcher::fetch_stream_dir`] read of one object.
+pub(crate) struct StreamDirRead {
+    /// Every STREAM_DIR entry's stream id and encoded stream-attrs blob.
+    pub(crate) entries: Option<Vec<(LogStreamId, Vec<u8>)>>,
+    /// The object, when the read took it whole. Its bytes stay reserved
+    /// against the fetch memory budget until this is dropped.
+    pub(crate) whole: Option<CarriedWholeObject>,
 }
 
 /// One candidate block's absolute byte extent in the object and its stored crc,
@@ -14174,6 +14238,7 @@ mod fetch_stream_dir_tests {
             .fetch_stream_dir(&seg, TENANT, &acc)
             .await
             .expect("fetch_stream_dir")
+            .entries
             .expect("STREAM_DIR present");
         assert_eq!(entries.len(), 1, "one stream, every record shares it");
 
@@ -14248,6 +14313,7 @@ mod fetch_stream_dir_tests {
             .fetch_stream_dir(&seg, TENANT, &below_acc)
             .await
             .expect("fetch_stream_dir (below threshold)")
+            .entries
             .expect("STREAM_DIR present");
         assert_eq!(
             below_acc.snapshot().decompressed_bytes,
@@ -14262,6 +14328,7 @@ mod fetch_stream_dir_tests {
             .fetch_stream_dir(&seg, TENANT, &above_acc)
             .await
             .expect("fetch_stream_dir (above threshold)")
+            .entries
             .expect("STREAM_DIR present");
         assert_eq!(
             above_acc.snapshot().decompressed_bytes,
@@ -14312,6 +14379,7 @@ mod fetch_stream_dir_tests {
             .fetch_stream_dir(seg, TENANT, &acc)
             .await
             .expect("fetch_stream_dir")
+            .entries
             .expect("STREAM_DIR present");
         assert_eq!(entries.len(), 1, "one stream, every record shares it");
         let probes = store
@@ -14331,7 +14399,7 @@ mod fetch_stream_dir_tests {
     /// The log-series route's STREAM_DIR read gates on
     /// `plan_whole_object_bound`, the larger of the routing threshold and the
     /// projection break-even: an object at or under it is one whole-object
-    /// GET with no probe, the read the scan that follows takes too. The object
+    /// GET with no probe, whose bytes the scan that follows reuses. The object
     /// stays fixed and the bound moves around it.
     ///
     /// Fails against gating on the routing threshold alone (the first two
@@ -14467,6 +14535,7 @@ mod fetch_stream_dir_tests {
                 .fetch_stream_dir(&seg, TENANT, read.plan())
                 .await
                 .expect("the second GET passes through")
+                .entries
                 .expect("STREAM_DIR present");
             let snap = read.snapshot();
             let plan = snap.phase(QueryPhase::Plan);
@@ -19717,7 +19786,8 @@ mod version_refusal_tests {
             out.push(
                 f.fetch_stream_dir(seg, TENANT, &acc)
                     .await
-                    .expect_err("fetch_stream_dir refuses"),
+                    .err()
+                    .expect("fetch_stream_dir refuses"),
             );
             out.push(
                 f.scan_accounted_with_tenant_subset(

@@ -653,8 +653,8 @@ Mixed Sealed segments<=3: 422 query matched 4 segments, exceeding the limit of 3
 Mixed Sealed segments<=4: 422 query matched 7 segments, exceeding the limit of 4 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
 Mixed Sealed segments<=5: 422 query matched 7 segments, exceeding the limit of 5 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
 Mixed Sealed segments<=6: 422 query matched 7 segments, exceeding the limit of 6 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
-Mixed Sealed segments<=7: 200 | resolve=9/1213 plan=7/3222 scan=4/2067 | l0=3 predicted=3 opened=3 fetched=7 pruned=0
-Mixed Sealed segments<=8: 200 | resolve=9/1213 plan=7/3222 scan=4/2067 | l0=3 predicted=3 opened=3 fetched=7 pruned=0
+Mixed Sealed segments<=7: 200 | resolve=9/1213 plan=7/3222 | l0=3 predicted=3 opened=3 fetched=7 pruned=0
+Mixed Sealed segments<=8: 200 | resolve=9/1213 plan=7/3222 | l0=3 predicted=3 opened=3 fetched=7 pruned=0
 Series Sealed segments<=2: 422 query matched 3 segments, exceeding the limit of 2 | resolve=5/714 | l0=- predicted=- opened=-
 Series Sealed segments<=3: 200 | resolve=5/714 plan=3/1155 | l0=3 predicted=3 opened=3 fetched=3 pruned=0
 Series Sealed segments<=4: 200 | resolve=5/714 plan=3/1155 | l0=3 predicted=3 opened=3 fetched=3 pruned=0
@@ -678,8 +678,8 @@ TwoSelectors Recent segments<=2: 200 | resolve=5/574 plan=4/1540 | l0=2 predicte
 TwoSelectors Recent segments<=3: 200 | resolve=5/574 plan=4/1540 | l0=2 predicted=2 opened=4 fetched=2 pruned=0
 Mixed Recent segments<=0: 422 query matched 4 segments, exceeding the limit of 0 | resolve=10/1148 plan=2/770 | l0=2 predicted=2 opened=2
 Mixed Recent segments<=3: 422 query matched 4 segments, exceeding the limit of 3 | resolve=10/1148 plan=2/770 | l0=2 predicted=2 opened=2
-Mixed Recent segments<=4: 200 | resolve=10/1148 plan=4/1806 scan=2/1036 | l0=2 predicted=2 opened=2 fetched=4 pruned=0
-Mixed Recent segments<=5: 200 | resolve=10/1148 plan=4/1806 scan=2/1036 | l0=2 predicted=2 opened=2 fetched=4 pruned=0
+Mixed Recent segments<=4: 200 | resolve=10/1148 plan=4/1806 | l0=2 predicted=2 opened=2 fetched=4 pruned=0
+Mixed Recent segments<=5: 200 | resolve=10/1148 plan=4/1806 | l0=2 predicted=2 opened=2 fetched=4 pruned=0
 Series Recent segments<=0: 200 | resolve=5/574 plan=2/770 | l0=2 predicted=2 opened=2 fetched=2 pruned=0
 Series Recent segments<=1: 200 | resolve=5/574 plan=2/770 | l0=2 predicted=2 opened=2 fetched=2 pruned=0
 Series Recent segments<=2: 200 | resolve=5/574 plan=2/770 | l0=2 predicted=2 opened=2 fetched=2 pruned=0
@@ -718,8 +718,8 @@ Mixed Both segments<=3: 422 query matched 4 segments, exceeding the limit of 3 |
 Mixed Both segments<=4: 422 query matched 11 segments, exceeding the limit of 4 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=5: 422 query matched 11 segments, exceeding the limit of 5 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=10: 422 query matched 11 segments, exceeding the limit of 10 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
-Mixed Both segments<=11: 200 | resolve=13/2361 plan=11/5028 scan=6/3103 | l0=5 predicted=5 opened=5 fetched=11 pruned=0
-Mixed Both segments<=12: 200 | resolve=13/2361 plan=11/5028 scan=6/3103 | l0=5 predicted=5 opened=5 fetched=11 pruned=0
+Mixed Both segments<=11: 200 | resolve=13/2361 plan=11/5028 | l0=5 predicted=5 opened=5 fetched=11 pruned=0
+Mixed Both segments<=12: 200 | resolve=13/2361 plan=11/5028 | l0=5 predicted=5 opened=5 fetched=11 pruned=0
 Mixed Both segments<=2 requests<=1: 422 query matched 3 segments, exceeding the limit of 2 | resolve=7/1288 | l0=- predicted=- opened=-
 Mixed Both segments<=2 bytes<=1: 422 query matched 3 segments, exceeding the limit of 2 | resolve=7/1288 | l0=- predicted=- opened=-
 Mixed Both segments<=3 requests<=1: 422 query issued 7 S3 requests, exceeding the budget of 1 | resolve=7/1288 | l0=- predicted=- opened=-
@@ -729,7 +729,7 @@ Mixed Both segments<=3 bytes<=3213: 422 query matched 4 segments, exceeding the 
 Mixed Both segments<=10 requests<=12: 422 query issued 18 S3 requests, exceeding the budget of 12 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=10 bytes<=3213: 422 query matched 11 segments, exceeding the limit of 10 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=11 requests<=12: 422 query issued 18 S3 requests, exceeding the budget of 12 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
-Mixed Both segments<=11 bytes<=3213: 422 query scanned 2109 bytes, exceeding the budget of 0 | resolve=13/2361 plan=6/2443 scan=1/518 | l0=5 predicted=5 opened=5
+Mixed Both segments<=11 bytes<=3213: 422 query scanned 1591 bytes, exceeding the budget of 0 | resolve=13/2361 plan=6/2443 | l0=5 predicted=5 opened=5
 Series Both segments<=2: 422 query matched 3 segments, exceeding the limit of 2 | resolve=7/1288 | l0=- predicted=- opened=-
 Series Both segments<=3: 200 | resolve=7/1288 plan=5/1925 | l0=5 predicted=5 opened=5 fetched=5 pruned=0
 Series Both segments<=4: 200 | resolve=7/1288 plan=5/1925 | l0=5 predicted=5 opened=5 fetched=5 pruned=0

@@ -122,8 +122,20 @@ their results are merged in snapshot order, so the samples, the counters and
 which failing segment's error is reported do not depend on the fan-out. The
 deadline, the byte and request budgets and what is already reserved of the
 memory budget below are the exceptions: they can refuse a query at a different
-segment. A finished segment keeps its place in the fan-out until it is merged.
+segment. The requests, the bytes and the opens also count what a fan-out above 1
+reads again (below). A finished segment keeps its place in the fan-out until it is merged.
 A decoded segment keeps only its matching samples while it waits.
+
+A log object at or under `LogSegmentFetcher::plan_whole_object_bound` is read
+whole once, under `plan`, to decode its stream directory, and the scan decodes
+its blocks from the same bytes. The scan phase then reports no request, no wire
+byte and no cache lookup for it, only its length as reused bytes, with and
+without a read cache (`a_small_object_is_read_once_and_under_plan`,
+`the_answer_is_equal_with_a_read_cache_and_each_object_is_looked_up_once`). An
+object with no matching stream is dropped after that read and not scanned. An
+object above the bound is planned from its tail and its stream directory, and
+its scan reads ranges under `scan`
+(`an_object_above_the_bound_keeps_its_ranged_reads`).
 
 The matches of all segments of the call are counted together against
 `max_samples`, merged or not. A segment that is not next to merge is stopped at
@@ -141,13 +153,18 @@ merged ones, and two segments that hold the same series hold one series of the
 count that `max_series` limits.
 
 Each object being read reserves its bytes against the process memory budget,
-which refuses a read that does not fit instead of waiting. At the turn of the
+which refuses a read that does not fit instead of waiting. An object read whole
+keeps its one reservation from before its GET to the end of its scan, so a
+fan-out of 8 holds at most eight of them
+(`a_budget_for_eight_objects_is_enough_for_a_fan_out_of_eight`). At the turn of the
 first segment of a fan-out above 1 that was refused or stopped, the selector
 starts no further segment, lets the reads in flight finish, and reads that
 segment again with no other read of this query in flight. A segment that waits
 for an earlier one to merge, because it holds a stream attribute blob that does
 not decode, keeps waiting and has no object bytes reserved
-(`a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge`). The
+(`a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge`): it drops
+an object it read whole before it waits, and its scan reads that object again
+under `scan` (`a_segment_that_waits_for_its_merge_holds_no_object_bytes`). The
 selector then reads its remaining segments one at a time, and a second time
 only those that were refused or stopped
 (`one_segment_is_in_flight_after_a_memory_refusal`,
@@ -5269,8 +5286,8 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   once. The engine does not dedupe across selectors, so an expression with
   N log selectors that all read one object counts that object N times
   (`two_log_selectors_on_api_v1_query_count_each_footer_once_per_selector`
-  in `crates/ravel-query/tests/log_series_engine.rs`). A log object that is
-  read a second time after its footer was decoded is opened again ("Log
+  in `crates/ravel-query/tests/log_series_engine.rs`). A log object that
+  was refused or stopped after its footer was decoded is opened again ("Log
   selectors" above) and counts twice. The metrics lane
   fetches once per distinct matcher set (`distinct_plans_by_matcher`) and
   each such fetch opens its objects through the RSEG fetcher, so selectors

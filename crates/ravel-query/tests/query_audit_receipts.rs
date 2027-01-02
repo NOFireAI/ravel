@@ -1528,9 +1528,9 @@ async fn a_request_budget_that_fits_one_resolve_admits_the_lanes_without_parts()
             "logs",
             series,
             window("ravel_log_lines"),
-            6,
+            5,
         ),
-        ("log values", "logs", "/api/v1/query", log_values, 6),
+        ("log values", "logs", "/api/v1/query", log_values, 5),
     ] {
         let app = |audited, max| {
             let mut setup = Setup::over(&store);

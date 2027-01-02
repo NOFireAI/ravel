@@ -866,8 +866,8 @@ async fn ordinary_named_metric_query_never_resolves_signal_logs() {
 ///
 /// FLIPs, in `crates/ravel-query`: dropping the `add_segments_opened` in
 /// `LogSegmentFetcher::fetch_stream_dir` reads `plan` 0 and `scan` 0;
-/// scanning through the counted `scan_accounted_with_tenant` in
-/// `log_series::fetch_log_series` reads `scan` 1.
+/// counting an open in `scan_carried_accounted_with_tenant_uncounted` reads
+/// `scan` 1.
 #[tokio::test]
 async fn log_selector_on_api_v1_query_counts_each_footer_once_under_plan() {
     let store = Arc::new(MemoryStore::new());
@@ -895,10 +895,15 @@ async fn log_selector_on_api_v1_query_counts_each_footer_once_under_plan() {
         ],
         "body: {body}"
     );
-    // The scan did read the matching object: its zero is not for want of a
-    // read.
+    // The scan did decode the matching object, from the bytes the plan read:
+    // its zero is not for want of a scan.
+    assert_eq!(
+        phase_field(&body, "scan", "s3GetRequests"),
+        0,
+        "body: {body}"
+    );
     assert!(
-        phase_field(&body, "scan", "s3GetRequests") >= 1,
+        phase_field(&body, "scan", "reusedRegionBytes") >= 1,
         "body: {body}"
     );
 }
@@ -1023,10 +1028,9 @@ async fn two_log_selectors_share_one_request_budget() {
     let th = tid.hash();
     fixture(&store, th).await;
 
-    // One selector alone (one object, one stream) fits comfortably under 3
-    // requests (plan + scan, at most a couple of blocks); two selectors
-    // together each touch a distinct object, so the combined request count
-    // must exceed a budget sized for one.
+    // One selector alone reads each of the two objects once for its stream
+    // directory, and its scan issues no request; two selectors read both
+    // objects twice, so the combined count must exceed a budget of 3.
     let config = EngineConfig {
         max_s3_requests: RequestLimit::Bounded(3),
         ..EngineConfig::default()
@@ -1432,10 +1436,11 @@ async fn phase_accounting_reports_exact_get_counts_for_a_log_query() {
     // overhead shared with a metrics query, not log-series-specific. Plan:
     // two GETs, one per candidate object, because stream discovery reads
     // every candidate's directory before any of them can be excluded:
-    // object A's footer probe and object B's STREAM_DIR read. Only A matches
+    // object A's and object B's. Only A matches
     // `job="api"`; B is pruned out of the scan by that read, not before it.
-    // Scan: one BLOCKS range read for object A's 8 records, which fit a
-    // single block at this fixture's size.
+    // Both objects are under the whole-object bound, so each of the two GETs
+    // reads its object whole.
+    // Scan: none. It decodes object A from the bytes the plan read.
     assert_eq!(
         stats
             .phase_accounting
@@ -1450,7 +1455,7 @@ async fn phase_accounting_reports_exact_get_counts_for_a_log_query() {
             .phase(QueryPhase::Plan)
             .s3_requests(AccountedOp::Get),
         2,
-        "one footer probe GET, one STREAM_DIR section GET"
+        "one whole-object GET per candidate object"
     );
     assert_eq!(
         stats
@@ -1465,12 +1470,12 @@ async fn phase_accounting_reports_exact_get_counts_for_a_log_query() {
             .phase_accounting
             .phase(QueryPhase::Scan)
             .s3_requests(AccountedOp::Get),
-        1,
-        "one BLOCKS range read for object A's single block"
+        0,
+        "object A is scanned from the bytes its plan read moved"
     );
     assert_eq!(
         pooled.s3_requests(AccountedOp::Get),
-        6,
+        5,
         "every GET this query issues is charged to exactly one phase"
     );
 }

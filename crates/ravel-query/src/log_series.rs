@@ -29,19 +29,23 @@
 //! ADR-1103 decision 2's cost model -- stream-label-set discovery "costs one
 //! STREAM_DIR decode per candidate object, the same cost
 //! [`LogSegmentFetcher::plan_segment`] already pays" -- is implemented
-//! exactly, not approximated: [`LogSegmentFetcher::fetch_stream_dir`] reads
-//! the footer plus the STREAM_DIR section only, moving no BLOCKS byte. This
+//! exactly, not approximated: [`LogSegmentFetcher::fetch_stream_dir`] decodes
+//! the footer and the STREAM_DIR section only. Above
+//! [`LogSegmentFetcher::plan_whole_object_bound`] it fetches the object's tail
+//! and that section. At or below the bound it reads the object whole, BLOCKS
+//! included, and the scan decodes those bytes without reading it again. This
 //! module decodes each entry's stream-attrs blob once (cached by
 //! [`LogStreamId`] across segments, so a stream another segment already
 //! decoded from the same blob costs no further decode) and evaluates the
 //! selector's stream-level matchers against the resulting label set, building an exact
 //! `Predicate::StreamIn` naming every matching stream. A segment with at
-//! least one matching stream is then read exactly once, under Scan, with the
-//! projected column set the selector needs; a segment with none is pruned
-//! before any Scan-phase GET. At a fan-out above 1 a segment is read a second
-//! time when the memory budget refused it, or when it was stopped because the
-//! matches of all segments together passed `max_samples`
-//! ([`fetch_log_series`]).
+//! least one matching stream is then scanned with the projected column set the
+//! selector needs; a segment with none is pruned before any Scan-phase GET, and
+//! what its plan read is dropped. At a fan-out above 1 a segment is read a
+//! second time when the memory budget refused it, when it was stopped because
+//! the matches of all segments together passed `max_samples`, or, at or below
+//! the bound, when it had to wait for earlier ones to merge before its streams
+//! could be matched ([`fetch_log_series`]).
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -65,6 +69,7 @@ use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, TenantHash, TimeRa
 use tokio::sync::watch;
 
 use crate::erasure::{ErasurePredicate, retain_unerased_log_records};
+use crate::log_fetcher::{CarriedWholeObject, StreamDirRead};
 use crate::phase_accounting::PhaseAccounting;
 use crate::{ByteLimit, LogFetchError, LogQuery, LogSegmentFetcher, RequestLimit};
 
@@ -998,11 +1003,15 @@ impl<'a> SegmentReader<'a> {
     /// A blob that does not decode is an error only when no earlier segment
     /// holds a good one for the same stream, so the segment then waits until
     /// every earlier segment is merged. It holds no GET permit and no reserved
-    /// bytes while it waits, and [`drain`] does not wait for it.
+    /// bytes while it waits, and [`drain`] does not wait for it: a refused
+    /// segment is read alone beside it, so bytes kept here could refuse a query
+    /// that fits. `whole` is therefore dropped before the wait, and the scan
+    /// reads the object again.
     async fn matching_streams(
         &self,
         seg_idx: usize,
         entries: Vec<(LogStreamId, Vec<u8>)>,
+        whole: &mut Option<CarriedWholeObject>,
     ) -> Result<(Vec<LogStreamId>, HashMap<LogStreamId, LabelSet>), LogSegError> {
         let mut found = Vec::with_capacity(entries.len());
         {
@@ -1013,6 +1022,9 @@ impl<'a> SegmentReader<'a> {
             }
         }
         if found.iter().any(|(_, labels)| labels.is_err()) {
+            if self.merged.borrow().segments < seg_idx {
+                *whole = None;
+            }
             self.running.fetch_sub(1, Ordering::Relaxed);
             // Fails only once the sender is gone, and `self` holds it.
             let _ = self
@@ -1063,16 +1075,18 @@ impl<'a> SegmentReader<'a> {
         }
         out.read = true;
 
-        // (a) Plan phase: STREAM_DIR-only discovery (ADR-1103 decision 2) --
-        // reads the footer plus the STREAM_DIR section, no BLOCKS byte.
-        let Some(entries) = self
+        // (a) Plan phase: STREAM_DIR discovery (ADR-1103 decision 2). Above
+        // the whole-object bound it fetches the tail and that section; at or
+        // below it `whole` is the object, kept for the scan in (c).
+        let StreamDirRead { entries, mut whole } = self
             .fetcher
             .fetch_stream_dir(seg_ref, self.tenant_hash, self.accounting.plan())
-            .await?
-        else {
+            .await?;
+        let Some(entries) = entries else {
             return Ok(());
         };
-        let (matching_streams, matching_labels) = self.matching_streams(seg_idx, entries).await?;
+        let (matching_streams, matching_labels) =
+            self.matching_streams(seg_idx, entries, &mut whole).await?;
 
         // (b) If no stream matches, this segment is pruned: skip the scan
         // entirely.
@@ -1108,11 +1122,12 @@ impl<'a> SegmentReader<'a> {
         // under `plan`, where its footer was first decoded.
         let Some(mut scan) = self
             .fetcher
-            .scan_accounted_with_tenant_uncounted(
+            .scan_carried_accounted_with_tenant_uncounted(
                 seg_ref,
                 self.tenant_hash,
                 &query,
                 &self.columns,
+                whole,
                 self.accounting.scan(),
             )
             .await?
@@ -1228,6 +1243,15 @@ async fn drain<F: Future<Output = SegmentOutcome>>(
 /// read holds its fetched object bytes, one decoded block and its matches so
 /// far; one that waits for its turn to merge holds its matches only.
 ///
+/// A segment at or below [`LogSegmentFetcher::plan_whole_object_bound`] holds
+/// its whole object from its plan read to the end of its scan, under one
+/// reservation made before the GET. It drops it at once when no stream matches,
+/// and before it waits for earlier segments to merge because a stream attribute
+/// blob does not decode. So at a `fan_out` of 8 at most eight such objects are
+/// alive, each at most that bound long. A segment above the bound holds the
+/// tail it planned from, and then the ranges its scan placed or, where the scan
+/// crosses over to a whole read, the object.
+///
 /// At most `2 * max_samples + 1` samples are held at once, merged, finished and
 /// in flight together, at any `fan_out`. A segment adds a match before its turn
 /// to merge only while fewer than `max_samples` are held in total, so at most
@@ -1244,6 +1268,16 @@ async fn drain<F: Future<Output = SegmentOutcome>>(
 /// The object bytes are reserved against the fetcher's memory budget, which
 /// refuses a reservation that does not fit and does not wait.
 ///
+/// # Phases
+///
+/// For a segment at or below the bound, `plan` counts the whole read and the
+/// object's wire bytes (or the cache hit that served it), and `scan` counts no
+/// request, no wire byte and no cache lookup, only the object's length as
+/// reused bytes. Above it `plan` counts the probe and, when the probe does not
+/// hold it, the STREAM_DIR range, and `scan` counts what it reads. A segment
+/// that dropped its object to wait is the exception: its scan reads the object
+/// again, under `scan`.
+///
 /// # Second reads
 ///
 /// At a `fan_out` above 1 a segment can be refused by the memory budget, or
@@ -1256,7 +1290,8 @@ async fn drain<F: Future<Output = SegmentOutcome>>(
 /// [`LogSeriesError::SamplesExceeded`] for the record that trips it at a
 /// `fan_out` of 1. A second read starts over: the GETs it repeats, their bytes
 /// and a repeated open are counted in `accounting` again, so both accounting
-/// limits include them.
+/// limits include them. They also include the read a segment repeats after it
+/// dropped its object to wait.
 pub async fn fetch_log_series(
     fetcher: &LogSegmentFetcher,
     tenant_hash: TenantHash,
