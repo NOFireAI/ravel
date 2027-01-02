@@ -615,6 +615,7 @@ async fn strict_arrival_header_acks_without_the_age_tick() {
     );
     assert_eq!(server.flushes_by_age().await, 0, "no age flush opened");
     assert_eq!(server.flushes_by_arrival().await, 1);
+    assert!(server.shows_an_unwritten_row().await);
 
     let response = release_until(&server.gate, export)
         .await

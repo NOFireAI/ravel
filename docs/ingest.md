@@ -1120,6 +1120,9 @@ one batch.
 flat is this exemption, not a queue that lost its bound. Both are exported:
 `/metrics` renders them as `ravel_ingest_queued_flushes` (gauge) and
 `ravel_ingest_flush_trigger_deferred_total` (counter), by `{mode, signal}`.
+The queue of each shard is `ravel_ingest_shard_open_flushes` by
+`{mode, signal, shard}`, and the permits a shard has are
+`ravel_ingest_flush_permits` by `{mode, signal}` (both gauges).
 
 An arrival flush (`FlushTrigger::Arrival`, "Shard actor" above) takes the
 same shard permit inside its spawned task as every other flush. It is exempt
@@ -2967,7 +2970,11 @@ Counters recorded today:
   counters count flushes of either mode. Exported as
   `ravel_ingest_acknowledged_rows_lost_total` by `{mode, signal, cause}` and
   `ravel_ingest_acknowledged_rows_unwritten` by `{mode, signal}` (ADR-5479
-  decision 5).
+  decision 5). The age of the oldest row a shard holds, of a buffered or a
+  strict write, is not in the snapshot: each router computes it on request
+  (`unwritten_oldest_age_ns()`) from its clock and the arrival each shard actor
+  publishes. Exported as `ravel_ingest_unwritten_oldest_seconds` by
+  `{mode, signal}` (ADR-5567).
 - `arrival_coalesced`: strict-arrival writes that merged while their tenant
   already had a flush in flight on the shard, so they marked the buffer
   arrival-pending instead of opening a flush. Reported on the metrics, log,
@@ -3185,11 +3192,11 @@ zero-fills shards 0 to `shard_count - 1` of the configured default
 (`IngestConfig::shard_count`, each router's `shard_count()`), not any tenant's
 live shard count: a tenant resharded above the default renders its extra
 shards only once they have recorded something, and the family is exactly
-`6 * signals * shards` series only when no tenant's shard count differs from
+`7 * signals * shards` series only when no tenant's shard count differs from
 the configured one. The accumulator is keyed by shard index alone, so during a
 reshard, or when tenants run different shard counts, one index sums every
-generation's actor at that index. Per shard
-(`ShardSkewStats`):
+generation's actor at that index (`flushes_queued` below is the exception). Per
+shard (`ShardSkewStats`):
 
 - `messages_enqueued`: write messages (`Write` on every signal, plus
   `WriteColumnar` on logs) the router sent into the shard's channel, counted
@@ -3204,15 +3211,17 @@ generation's actor at that index. Per shard
   nanoseconds, split three ways. See "The three time spans" below; reading any
   two of them as if they were the whole split misattributes backpressure.
 - `flushes_queued`: gauge, the shard's spawned-but-unreaped flush tasks as of
-  the last time that set changed length. This is the quantity
-  `max_queued_flushes` caps (the ADR-1642 amendment), and it is the per-shard
-  version of what `in_flight_flushes_total` sums: waiting and executing flushes
-  both count, since both hold a flush window. It can read above the cap: a
-  tenant buffer past its memory backstop spawns whatever the queue depth, and
-  no count bounds how many such windows a stall accumulates. See "One trigger
-  is exempt" under "Pipelined flushes (ADR-0067)" above for what does bound
-  them; a reading above the cap while `flush_trigger_deferred` stays flat is
-  that exemption rather than a lost bound.
+  the last time that set changed length, exported as
+  `ravel_ingest_shard_open_flushes`. An actor overwrites it, so where several
+  generations share an index it is the count of the one that wrote last. This
+  is the quantity `max_queued_flushes` caps (the ADR-1642 amendment), and it is
+  the per-shard version of what `in_flight_flushes_total` sums: waiting and
+  executing flushes both count, since both hold a flush window. It can read
+  above the cap: a tenant buffer past its memory backstop spawns whatever the
+  queue depth, and no count bounds how many such windows a stall accumulates.
+  See "One trigger is exempt" under "Pipelined flushes (ADR-0067)" above for
+  what does bound them; a reading above the cap while `flush_trigger_deferred`
+  stays flat is that exemption rather than a lost bound.
 - `flush_trigger_deferred`: counter, size or age triggers the shard refused
   because it was already at `max_queued_flushes`, or because the tenant
   already held its `max_inflight_flushes_per_tenant` share of the shard's

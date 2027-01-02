@@ -490,6 +490,23 @@ impl LogIngestRouter {
         }
     }
 
+    /// Nanoseconds since the arrival of the oldest row this router's shards
+    /// hold in an open buffer or an unreaped flush, by the router's clock at
+    /// this call; 0 when there is none, or when the clock went back (ADR-5567
+    /// task 7a). It can read too old until the shard's next flush tick. A row
+    /// still in a shard's mailbox is not in it.
+    pub fn unwritten_oldest_age_ns(&self) -> u64 {
+        self.metrics
+            .unwritten_arrivals()
+            .oldest_age_ns(self.clock.as_ref())
+    }
+
+    /// The flush permits each shard of this router has: the size of the
+    /// semaphore its flushes wait on.
+    pub fn flush_permits(&self) -> u32 {
+        self.config.max_inflight_flushes
+    }
+
     /// The pending strict-ack budget this router's strict submits draw on,
     /// for an admission layer that takes the permit before the request body
     /// is read and hands it back through [`Self::submit_admitted`].
