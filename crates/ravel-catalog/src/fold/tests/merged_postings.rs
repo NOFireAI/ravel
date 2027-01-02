@@ -249,7 +249,7 @@ async fn resolve_by_name_leaves_out_merged_entries_without_the_metric() {
 }
 
 /// Rewrites HEAD without its postings ref.
-async fn drop_postings(store: &MemoryStore) {
+pub(super) async fn drop_postings(store: &MemoryStore) {
     let mut head = read_head(store).await;
     assert!(head.postings.take().is_some());
     let bytes = snapshot_format::encode_head(&head).expect("encode head");

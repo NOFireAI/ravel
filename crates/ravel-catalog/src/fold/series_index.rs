@@ -13,6 +13,7 @@
 use ravel_codec::key_idx::{Key8, key8_i64, key8_id16};
 use ravel_memory::MemoryBudget;
 
+use super::catalog_sections::CatalogSpan;
 use super::*;
 use crate::snapshot_format::{
     KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexPostingEntry, KeyIndexPostingLeafInput,
@@ -20,16 +21,6 @@ use crate::snapshot_format::{
     check_key_index_leaf_set, encode_key_index_posting_leaf, restamp_key_index_leaf_version,
     series_label_pair_key8, split_key_index_postings, verify_key_index_leaf,
 };
-
-/// RSEG catalog section kinds (docs/segment-format.md) the series build
-/// reads by range.
-mod section_kind {
-    pub(super) const LABEL_DICT: u32 = super::RSEG_LABEL_DICT_KIND;
-    pub(super) const SERIES_IDS: u32 = 5;
-    pub(super) const SERIES_META: u32 = 6;
-    pub(super) const SERIES_IDX: u32 = 8;
-    pub(super) const SERIES_META_CHUNKS: u32 = 9;
-}
 
 /// The three series-index fields and their key types, in the order
 /// [`declared_key_index_fields`] lists them after `label_value`.
@@ -78,10 +69,8 @@ pub(crate) fn entry_series_of_catalog(series: &[ravel_segment::SeriesEntry]) -> 
 }
 
 /// Reads a metrics object's series by range: the footer GETs of
-/// [`open_rseg_footer_counted`], then one GET spanning its catalog sections
-/// (LABEL_DICT, SERIES_IDS and SERIES_META, or SERIES_IDX and
-/// SERIES_META_CHUNKS for a sparse object), decoded as the query's catalog
-/// probe decodes them.
+/// [`open_rseg_footer_counted`], then one GET of its [`CatalogSpan`], decoded
+/// as the query's catalog probe decodes those sections.
 async fn read_entry_series_counted(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
@@ -91,79 +80,15 @@ async fn read_entry_series_counted(
     cost: &mut KeyIdxReadCost,
 ) -> Result<Vec<(u64, Vec<Key8>)>, KeyIdxReadError> {
     let location = open_rseg_footer_counted(store, tenant, key, object_size, cost).await?;
-    let footer = &location.footer;
-    let section = |kind: u32| footer.sections.iter().find(|s| s.kind == kind);
-    let chunked = section(section_kind::SERIES_META_CHUNKS).is_some();
-    let kinds: &[u32] = if chunked {
-        &[
-            section_kind::LABEL_DICT,
-            section_kind::SERIES_IDS,
-            section_kind::SERIES_IDX,
-            section_kind::SERIES_META_CHUNKS,
-        ]
-    } else {
-        &[
-            section_kind::LABEL_DICT,
-            section_kind::SERIES_IDS,
-            section_kind::SERIES_META,
-        ]
-    };
-    let mut ranges = Vec::with_capacity(kinds.len());
-    for &kind in kinds {
-        let found =
-            section(kind).ok_or_else(|| format!("object has no catalog section of kind {kind}"))?;
-        let end = found
-            .offset
-            .checked_add(found.len)
-            .ok_or_else(|| format!("catalog section {kind} range overflows"))?;
-        ranges.push((found.offset, end));
-    }
-    let start = ranges.iter().map(|r| r.0).min().unwrap_or(0);
-    let end = ranges.iter().map(|r| r.1).max().unwrap_or(0);
-    cost.section_gets += 1;
-    let got = store
-        .get(key, GetRange::Range(start, end))
+    let sections = CatalogSpan::of(&location.footer)
+        .map_err(|e| format!("catalog sections: {e}"))?
+        .read(store, key, cost)
         .await
-        .map_err(|e| KeyIdxReadError::Get(format!("catalog sections GET: {e}")))?;
-    cost.section_bytes += got.data.len() as u64;
-    if got.data.len() as u64 != end - start {
-        return Err(format!(
-            "catalog sections GET returned {} bytes, expected {}",
-            got.data.len(),
-            end - start
-        )
-        .into());
-    }
-    let bytes: Vec<&[u8]> = ranges
-        .iter()
-        .map(|&(lo, hi)| &got.data[(lo - start) as usize..(hi - start) as usize])
-        .collect();
-    let limits = ReaderLimits::default();
+        .map_err(|e| KeyIdxReadError::of("catalog sections", e))?;
     let mut charge = crate::BudgetCatalogCharge::new(budget);
-    let decoded = if chunked {
-        ravel_segment::decode_catalog_v5_chunked_charged(
-            footer,
-            location.version,
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            bytes[3],
-            limits,
-            &mut charge,
-        )
-    } else {
-        ravel_segment::decode_catalog_v4_charged(
-            footer,
-            location.version,
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            limits,
-            &mut charge,
-        )
-    }
-    .map_err(|e| format!("catalog decode: {e}"))?;
-    let series: Vec<ravel_segment::SeriesEntry> = decoded.into_iter().map(|e| e.entry).collect();
+    let series = sections
+        .series(&location, &mut charge)
+        .map_err(|e| format!("catalog decode: {e}"))?;
     Ok(entry_series_of_catalog(&series)?)
 }
 
