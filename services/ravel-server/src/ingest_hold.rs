@@ -250,6 +250,13 @@ pub fn queued_flush_cap(shard_count: u32, max_queued_flushes: u32) -> u64 {
     u64::from(shard_count) * u64::from(max_queued_flushes.max(1))
 }
 
+/// The queued flushes a router may hold before it counts as over its bound:
+/// `bound_override` (`--ingest-hold-queued-flushes`) when set, else `cap`, its
+/// [`queued_flush_cap`].
+pub fn queued_flush_bound(bound_override: Option<u64>, cap: u64) -> u64 {
+    bound_override.unwrap_or(cap)
+}
+
 /// One ingest router's figures in one detector sample.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouterQueue {
@@ -269,8 +276,8 @@ pub struct CongestionSample {
     pub deferred_total: u64,
 }
 
-/// The congestion rule: any one router's queued flushes above its own bound
-/// (`bound_override` when set, else that router's cap), and at least
+/// The congestion rule: any one router's queued flushes above its own
+/// [`queued_flush_bound`], and at least
 /// [`CORROBORATING_DEFERRALS_PER_WINDOW`] deferred triggers over a full window
 /// of per-sample deltas. A window short of [`WINDOW_SAMPLES`] is never
 /// congested.
@@ -281,7 +288,7 @@ fn congested(
 ) -> bool {
     let over_bound = routers
         .iter()
-        .any(|router| router.queued_flushes > bound_override.unwrap_or(router.cap));
+        .any(|router| router.queued_flushes > queued_flush_bound(bound_override, router.cap));
     let deferring = deferred_window.len() == WINDOW_SAMPLES
         && deferred_window.iter().sum::<u64>() >= CORROBORATING_DEFERRALS_PER_WINDOW;
     over_bound && deferring

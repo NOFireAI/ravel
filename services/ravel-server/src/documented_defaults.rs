@@ -71,6 +71,7 @@ const DERIVED_FLAGS: &[&str] = &[
     "maintain-scratch-dir",
     "maintain-scratch-max-bytes",
     "maintain-unit-cpu-low-priority",
+    "max-inflight-flushes-logs",
     "max-inflight-flushes-per-tenant",
     "max-s3-requests",
     "memory-budget-bytes",
@@ -276,6 +277,11 @@ fn resolved_flags() -> Vec<DocumentedDefault> {
             "max-flush-delay-idle",
             duration,
             ravel_ingest::IngestConfig::default().max_flush_delay_idle
+        ),
+        resolved!(
+            "max-inflight-flushes",
+            count,
+            crate::config::DEFAULT_MAX_INFLIGHT_FLUSHES
         ),
         resolved!("max-ingest-lag", duration, crate::DEFAULT_MAX_INGEST_LAG),
         resolved!("max-samples", count, ravel_query::DEFAULT_MAX_SAMPLES),

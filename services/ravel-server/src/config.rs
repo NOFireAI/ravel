@@ -747,6 +747,9 @@ pub const DEFAULT_SQL_SPILL_MERGE_FAN_IN: usize = 2;
 /// Default `--shards`.
 pub const DEFAULT_SHARDS: u32 = 4;
 
+/// The flush permits a shard of an ingest router gets when no flag sets them.
+pub const DEFAULT_MAX_INFLIGHT_FLUSHES: u32 = 8;
+
 /// The region `--store s3` uses without `--s3-region`.
 pub const DEFAULT_S3_REGION: &str = "us-east-1";
 
@@ -3737,18 +3740,20 @@ pub struct IngestFlushArgs {
     )]
     pub max_pending_strict_acks: u64,
 
-    /// How many of a shard's `--max-inflight-flushes` permits one tenant's
-    /// flushes may hold or wait on at once, for all three ingest pipelines
-    /// (ADR-2708 D3). Unset, it is `max(1, --max-inflight-flushes - 1)`,
-    /// so one stalled tenant leaves at least one permit free for the shard's
-    /// other tenants whenever there is more than one. A trigger from a tenant
+    /// How many of a shard's flush permits one tenant's flushes may hold or
+    /// wait on at once, for all three ingest pipelines (ADR-2708 D3). Unset,
+    /// each pipeline uses `max(1, N - 1)` of its own permit count `N`
+    /// (`--max-inflight-flushes`, and `--max-inflight-flushes-logs` for
+    /// logs), so one stalled tenant leaves at least one permit free for the
+    /// shard's other tenants whenever there is more than one. A trigger from a tenant
     /// at its share is deferred and counted on
     /// `ravel_ingest_flush_trigger_deferred_total`; its buffer keeps merging
     /// until a slot frees, the memory backstop crosses, or its object
     /// estimate reaches `--flush-object-backstop-multiple` times the flush
     /// target, which fire regardless. `0` is
     /// rejected by [`Cli::validate`] (every trigger would defer), and so is a
-    /// value above `--max-inflight-flushes`, which a tenant could never use.
+    /// value above the smallest permit count of the three pipelines, which a
+    /// tenant of that pipeline could never use.
     #[arg(
         long = "max-inflight-flushes-per-tenant",
         env = "RAVEL_MAX_INFLIGHT_FLUSHES_PER_TENANT"
@@ -3980,7 +3985,7 @@ pub struct IngestArgs {
     /// stalled. This makes the knob the per-shard cross-tenant flush
     /// isolation control as much as a throughput one: one tenant may hold at
     /// most `--max-inflight-flushes-per-tenant` of the shard's permits
-    /// (ADR-2708 D3, default N-1), so at the default of 8 a tenant whose S3
+    /// (ADR-2708 D3, default N-1), so with 8 permits a tenant whose S3
     /// key prefix is stalled leaves a permit for its co-resident tenants'
     /// flushes. At 1 there is no permit to leave: a stalled tenant holds the
     /// shard's only permit and co-resident tenants' flushes queue behind it
@@ -4003,9 +4008,11 @@ pub struct IngestArgs {
     /// its flush is still queued for a permit. More permits cost more
     /// concurrent PUTs and more encode memory in flight. Queued flushes hold
     /// their buffers and their ADR-0069 byte charges, so the byte budget, not
-    /// this bound, is what sheds when a shard backs up. Matches
-    /// [`ravel_ingest::IngestConfig::max_inflight_flushes`]'s own default of
-    /// 8. `0` is rejected by
+    /// this bound, is what sheds when a shard backs up. Unset, every pipeline
+    /// has the default of 8 permits per shard, as
+    /// [`ravel_ingest::IngestConfig::max_inflight_flushes`] does. Set, the
+    /// value applies to all three pipelines, except that
+    /// `--max-inflight-flushes-logs` wins for logs. `0` is rejected by
     /// [`Cli::validate`]: it would deadlock every flush, since a shard could
     /// never acquire a permit to run one. A value ABOVE `--max-queued-flushes`
     /// (default 8) is accepted and raises the effective queue cap to match,
@@ -4016,8 +4023,23 @@ pub struct IngestArgs {
     /// refusal would crash-loop an already-admitted cluster on upgrade.
     /// Nothing lowers this flag; set `--max-queued-flushes` yourself when you
     /// want the queue deeper than the permit count.
-    #[arg(long = "max-inflight-flushes", default_value_t = 8)]
-    pub max_inflight_flushes: u32,
+    #[arg(long = "max-inflight-flushes")]
+    pub max_inflight_flushes: Option<u32>,
+
+    /// Per-shard bound on flushes executing at once for the logs ingest
+    /// pipeline alone (ADR-5567 decision 2). Unset, logs use
+    /// `--max-inflight-flushes`, and the default of 8 when that is unset too.
+    /// It changes nothing for metrics and spans. More permits let a logs
+    /// shard keep more uploads open while the object store is slow, at the
+    /// cost of more concurrent PUTs and more encode memory in flight. A value
+    /// above `--max-queued-flushes` raises the logs queue cap to match, with a
+    /// warning. `0` is rejected by [`Cli::validate`], as it is for
+    /// `--max-inflight-flushes`.
+    #[arg(
+        long = "max-inflight-flushes-logs",
+        env = "RAVEL_MAX_INFLIGHT_FLUSHES_LOGS"
+    )]
+    pub max_inflight_flushes_logs: Option<u32>,
 
     /// Per-shard bound on flush tasks spawned and not yet reaped, for all
     /// three ingest pipelines (issue #1740). ADR-1642 moved the
@@ -4057,9 +4079,10 @@ pub struct IngestArgs {
     /// bounded queue of flush tasks for an unbounded buffer, the worse of the
     /// two failures. Under a nonzero `--max-ingest-buffer-bytes` that byte
     /// budget bounds the total; under `0` nothing else does (the paragraph
-    /// below). `0` is rejected. A `--max-inflight-flushes` above this value is
-    /// accepted and raises the effective cap to match, since effective
-    /// per-shard flush concurrency is the lower of the two. Matches
+    /// below). `0` is rejected. A pipeline whose permit count
+    /// (`--max-inflight-flushes`, `--max-inflight-flushes-logs`) is above this
+    /// value is accepted and raises that pipeline's effective cap to match,
+    /// since effective per-shard flush concurrency is the lower of the two. Matches
     /// [`ravel_ingest::IngestConfig::max_queued_flushes`]'s own default of 8.
     ///
     /// The memory backstop has no flag of its own, and its value depends on
@@ -4089,9 +4112,9 @@ pub struct IngestArgs {
     /// bounded by the backstop either way.
     ///
     /// [`Cli::validate`] rejects `0` (it would refuse every non-drain
-    /// trigger). A `--max-inflight-flushes` above this value is NOT rejected:
-    /// [`Cli::resolve_flush_concurrency`] raises the effective cap to the
-    /// permit count and warns, naming both numbers. A refused trigger never
+    /// trigger). A permit count above this value is NOT rejected:
+    /// [`Cli::resolve_flush_concurrency`] raises that pipeline's effective cap
+    /// to the permit count, and startup warns with both numbers. A refused trigger never
     /// spawns a task to take a permit, so permits above the cap would be
     /// unreachable; raising the cap keeps them reachable, where lowering the
     /// permit count would silently discard concurrency the operator
@@ -4870,8 +4893,9 @@ pub struct LoadGateArgs {
     /// ingest request waits at the head, holding its in-flight permit, for
     /// the backlog to clear, up to `--ingest-hold-max-wait`. Unset, each
     /// router's bound is its own queued-flush cap: its shard count times
-    /// `--max-queued-flushes` (32 at the default 4 shards and 8 queued
-    /// flushes). When set, must be at least 1.
+    /// the larger of `--max-queued-flushes` and its flush permits (32 at the
+    /// default 4 shards, 8 queued flushes and 8 permits). When set, must be
+    /// at least 1.
     #[arg(
         long = "ingest-hold-queued-flushes",
         value_name = "COUNT",
@@ -6754,7 +6778,7 @@ impl Default for CpuGatePermits {
 pub struct IngestHoldConfig {
     /// `--ingest-hold-queued-flushes`: when set, the queued-flush bound every
     /// ingest router is held to in place of its own queued-flush cap (shard
-    /// count times `--max-queued-flushes`).
+    /// count times that router's [`FlushConcurrency::max_queued_flushes`]).
     pub queued_flushes: Option<u64>,
     /// `--ingest-hold-max-wait`: the longest a request is held while
     /// congested. Zero turns the hold off and spawns no detector.
@@ -6771,6 +6795,21 @@ pub struct IngestHoldConfig {
     /// resolved where the router configs are built. Not a head hold setting:
     /// it sits here for the reason `flush_put_retry_max_attempts` does.
     pub budget_refund: Option<ravel_ingest::IngestBudgetRefund>,
+    /// The logs router's permits and queue cap
+    /// ([`FlushConcurrencyBySignal::logs`]). `None`, the default, gives logs
+    /// the pair of the other two routers, `ServerConfig::max_inflight_flushes`
+    /// and `ServerConfig::max_queued_flushes`. Not a head hold setting: it
+    /// sits here for the reason `flush_put_retry_max_attempts` does.
+    pub logs_flush_concurrency: Option<FlushConcurrency>,
+}
+
+impl IngestHoldConfig {
+    /// When a router's request charges come back: the rule
+    /// `--ingest-budget-refund` names, and `Request` when it is unset.
+    pub fn refund_rule(&self) -> ravel_ingest::IngestBudgetRefund {
+        self.budget_refund
+            .unwrap_or(ravel_ingest::IngestBudgetRefund::Request)
+    }
 }
 
 impl Default for IngestHoldConfig {
@@ -6781,6 +6820,7 @@ impl Default for IngestHoldConfig {
             flush_put_retry_max_attempts: ravel_ingest::IngestConfig::default()
                 .put_retry_max_attempts,
             budget_refund: None,
+            logs_flush_concurrency: None,
         }
     }
 }
@@ -8718,15 +8758,75 @@ pub struct FlushCadence {
     pub min_flush_bytes: usize,
 }
 
-/// The resolved per-shard flush concurrency pair (`--max-inflight-flushes`,
-/// `--max-queued-flushes`), after [`Cli::resolve_flush_concurrency`] has
-/// reconciled them. `max_queued_flushes` is at least `max_inflight_flushes`:
-/// a queue cap below the permit count would leave permits unreachable, since
-/// a refused trigger never spawns a task to take one.
+/// What set a router's permit count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushPermitsSource {
+    /// `--max-inflight-flushes-logs`.
+    FlagLogs,
+    /// `--max-inflight-flushes`.
+    Flag,
+    /// No flag: [`DEFAULT_MAX_INFLIGHT_FLUSHES`].
+    Default,
+}
+
+impl FlushPermitsSource {
+    /// The value of the startup line's `permits_source` fields.
+    pub fn name(self) -> &'static str {
+        match self {
+            FlushPermitsSource::FlagLogs => "flag-logs",
+            FlushPermitsSource::Flag => "flag",
+            FlushPermitsSource::Default => "default",
+        }
+    }
+
+    /// The flag that set the count, if one did.
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            FlushPermitsSource::FlagLogs => Some("--max-inflight-flushes-logs"),
+            FlushPermitsSource::Flag => Some("--max-inflight-flushes"),
+            FlushPermitsSource::Default => None,
+        }
+    }
+}
+
+/// One router's resolved per-shard flush permits and queued-flush cap, after
+/// [`Cli::resolve_flush_concurrency`] has reconciled them.
+/// `max_queued_flushes` is at least `max_inflight_flushes`: a queue cap below
+/// the permit count would leave permits unreachable, since a refused trigger
+/// never spawns a task to take one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlushConcurrency {
     pub max_inflight_flushes: u32,
     pub max_queued_flushes: u32,
+    pub permits_source: FlushPermitsSource,
+}
+
+/// The flush concurrency of the three ingest routers (ADR-5567 decision 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushConcurrencyBySignal {
+    pub logs: FlushConcurrency,
+    pub metrics_and_spans: FlushConcurrency,
+}
+
+impl FlushConcurrencyBySignal {
+    /// Each router's signal name and pair.
+    pub fn routers(&self) -> [(&'static str, FlushConcurrency); 3] {
+        [
+            ("logs", self.logs),
+            ("metrics", self.metrics_and_spans),
+            ("spans", self.metrics_and_spans),
+        ]
+    }
+
+    /// The names of the routers `pick` accepts, comma separated.
+    pub fn routers_where(&self, pick: impl Fn(FlushConcurrency) -> bool) -> String {
+        self.routers()
+            .into_iter()
+            .filter(|(_, pair)| pick(*pair))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Upper bound on `--max-flush-delay-idle` derived from the read-side
@@ -10363,40 +10463,44 @@ impl Cli {
         }
     }
 
-    /// Resolve the per-shard flush concurrency pair. Effective concurrency is
-    /// the lower of the two knobs, because the queued-flush cap refuses a
-    /// trigger before any task is spawned to take a permit. When
-    /// `--max-queued-flushes` is below `--max-inflight-flushes` this raises
-    /// the queue cap to the permit count and warns, rather than refusing
-    /// startup: `--max-inflight-flushes` is settable through the operator CRD
-    /// (`spec.gateway.maxInflightFlushes`) and the queue cap is not, so a
-    /// refusal would crash-loop an already-admitted cluster on upgrade with
-    /// no custom-resource edit able to recover it. Raising the queue cap
-    /// keeps the invariant the refusal protected (the queue can hold every
-    /// permit that can be in flight) and keeps the concurrency the operator
-    /// asked for.
+    /// Resolve each ingest router's per-shard flush permits and queued-flush
+    /// cap (ADR-5567 decision 2). Logs take `--max-inflight-flushes-logs`,
+    /// else `--max-inflight-flushes`, else [`DEFAULT_MAX_INFLIGHT_FLUSHES`];
+    /// metrics and spans take the last two.
     ///
-    /// This is the value `main.rs` puts on [`crate::ServerConfig`], so it is
-    /// what the shards are built with. Zero on either knob is still rejected
-    /// by [`Self::validate`]; clamping a zero would invent a configuration
+    /// Effective concurrency is the lower of permits and cap, because the
+    /// queued-flush cap refuses a trigger before any task is spawned to take a
+    /// permit. When `--max-queued-flushes` is below a router's permits this
+    /// raises that router's cap to them, and
+    /// [`crate::ingest_settings::log_ingest_settings`] warns, rather than
+    /// refusing startup: `--max-inflight-flushes` is settable through the
+    /// operator CRD (`spec.gateway.maxInflightFlushes`) and the queue cap is
+    /// not, so a refusal would crash-loop an already-admitted cluster on
+    /// upgrade with no custom-resource edit able to recover it.
+    ///
+    /// `main.rs` puts the metrics and spans pair on [`crate::ServerConfig`]
+    /// and [`Self::resolve_ingest_hold`] carries the logs pair, so these are
+    /// what the shards are built with. Zero on any of the flags is rejected by
+    /// [`Self::validate`]; clamping a zero would invent a configuration
     /// nobody asked for.
-    pub fn resolve_flush_concurrency(&self) -> FlushConcurrency {
-        let max_inflight_flushes = self.ingest.max_inflight_flushes;
-        let mut max_queued_flushes = self.ingest.max_queued_flushes;
-        if max_inflight_flushes > max_queued_flushes {
-            tracing::warn!(
-                max_inflight_flushes,
-                configured_max_queued_flushes = max_queued_flushes,
-                effective_max_queued_flushes = max_inflight_flushes,
-                "--max-queued-flushes raised to match --max-inflight-flushes: a shard refuses \
-                 a trigger once the queue cap is reached, so permits above it could never be \
-                 used. --max-inflight-flushes is unchanged."
-            );
-            max_queued_flushes = max_inflight_flushes;
-        }
-        FlushConcurrency {
-            max_inflight_flushes,
-            max_queued_flushes,
+    pub fn resolve_flush_concurrency(&self) -> FlushConcurrencyBySignal {
+        let pair = |permits: u32, permits_source| FlushConcurrency {
+            max_inflight_flushes: permits,
+            max_queued_flushes: self.ingest.max_queued_flushes.max(permits),
+            permits_source,
+        };
+        let metrics_and_spans = match self.ingest.max_inflight_flushes {
+            Some(permits) => pair(permits, FlushPermitsSource::Flag),
+            None => pair(DEFAULT_MAX_INFLIGHT_FLUSHES, FlushPermitsSource::Default),
+        };
+        FlushConcurrencyBySignal {
+            logs: self
+                .ingest
+                .max_inflight_flushes_logs
+                .map_or(metrics_and_spans, |permits| {
+                    pair(permits, FlushPermitsSource::FlagLogs)
+                }),
+            metrics_and_spans,
         }
     }
 
@@ -10414,8 +10518,9 @@ impl Cli {
 
     /// Resolve the ADR-3718 head hold settings, both flags verbatim since
     /// their value parsers already enforce the legal ranges, the flush retry
-    /// count, which keeps its default when its flag is unset, and the refund
-    /// rule, which stays `None` when its flag is unset.
+    /// count, which keeps its default when its flag is unset, the refund
+    /// rule, which stays `None` when its flag is unset, and the logs router's
+    /// flush concurrency.
     pub fn resolve_ingest_hold(&self) -> IngestHoldConfig {
         IngestHoldConfig {
             queued_flushes: self.gates.ingest_hold_queued_flushes,
@@ -10428,6 +10533,7 @@ impl Cli {
                 .ingest
                 .ingest_budget_refund
                 .map(IngestBudgetRefundArg::rule),
+            logs_flush_concurrency: Some(self.resolve_flush_concurrency().logs),
         }
     }
 
@@ -11847,35 +11953,62 @@ impl Cli {
         // isn't available yet at this point in startup.
         self.resolve_audit_pipeline_config()?;
 
-        if self.ingest.max_inflight_flushes == 0 {
-            anyhow::bail!(
-                "--max-inflight-flushes '0' would deadlock every flush: a shard could never \
-                 acquire a permit to run one. Set a positive count (1 keeps today's \
-                 non-pipelined behavior)."
-            );
+        for (flag, permits) in [
+            ("--max-inflight-flushes", self.ingest.max_inflight_flushes),
+            (
+                "--max-inflight-flushes-logs",
+                self.ingest.max_inflight_flushes_logs,
+            ),
+        ] {
+            if permits == Some(0) {
+                anyhow::bail!(
+                    "{flag} '0' would deadlock every flush: a shard could never acquire a \
+                     permit to run one. Set a positive count (1 keeps today's non-pipelined \
+                     behavior)."
+                );
+            }
         }
+        let flushes = self.resolve_flush_concurrency();
         if let Some(share) = self.ingest_flush.max_inflight_flushes_per_tenant {
             if share == 0 {
                 anyhow::bail!(
                     "--max-inflight-flushes-per-tenant '0' would defer every age and size \
                      trigger: no tenant could ever take a flush permit. Set a positive count, \
-                     or leave it unset for max(1, --max-inflight-flushes - 1)."
+                     or leave it unset for max(1, N - 1) of each router's N permits."
                 );
             }
-            if !u32::try_from(share).is_ok_and(|s| s <= self.ingest.max_inflight_flushes) {
+            let too_few: Vec<String> = flushes
+                .routers()
+                .into_iter()
+                .filter(|(_, pair)| {
+                    !u32::try_from(share).is_ok_and(|s| s <= pair.max_inflight_flushes)
+                })
+                .map(|(router, pair)| {
+                    let permits = pair.max_inflight_flushes;
+                    match pair.permits_source.flag() {
+                        Some(flag) => format!("{router} has {permits} ({flag} '{permits}')"),
+                        None => format!("{router} has {permits} (the default)"),
+                    }
+                })
+                .collect();
+            if !too_few.is_empty() {
                 anyhow::bail!(
-                    "--max-inflight-flushes-per-tenant '{share}' exceeds \
-                     --max-inflight-flushes '{}': a tenant can hold at most every permit on \
-                     its shard.",
-                    self.ingest.max_inflight_flushes
+                    "--max-inflight-flushes-per-tenant '{share}' applies to every ingest router \
+                     and exceeds the flush permits per shard of: {}. A tenant can hold at most \
+                     every permit on its shard. Lower the share, or raise those permits.",
+                    too_few.join(", ")
                 );
             }
         }
-        if self.ingest.max_inflight_flushes == 1 {
+        let single_permit = flushes.routers_where(|pair| pair.max_inflight_flushes == 1);
+        if !single_permit.is_empty() {
             tracing::warn!(
-                "--max-inflight-flushes 1 gives no cross-tenant flush isolation: a tenant \
-                 whose object-store prefix stalls holds its shard's only flush permit, and \
-                 every co-resident tenant's flushes wait behind it (ADR-2708 D3)."
+                routers = single_permit,
+                "one flush permit per shard gives no cross-tenant flush isolation on these \
+                 ingest routers: a tenant whose object-store prefix stalls holds its shard's \
+                 only flush permit, and every co-resident tenant's flushes wait behind it \
+                 (ADR-2708 D3). --max-inflight-flushes and --max-inflight-flushes-logs set the \
+                 permits."
             );
         }
 
@@ -11935,9 +12068,9 @@ impl Cli {
             );
         }
 
-        // A --max-inflight-flushes above --max-queued-flushes is NOT refused
-        // here: `resolve_flush_concurrency` raises the queue cap to match and
-        // warns. Refusing would crash-loop every gateway pod of a cluster
+        // Permits above --max-queued-flushes are NOT refused here:
+        // `resolve_flush_concurrency` raises the router's queue cap to match
+        // and startup warns. Refusing would crash-loop every gateway pod of a cluster
         // whose CRD already admits `spec.gateway.maxInflightFlushes` above
         // the queue-cap default, with no custom-resource field able to raise
         // the cap in response.
@@ -27943,13 +28076,16 @@ mod tests {
 
     #[test]
     fn zero_max_inflight_flushes_fails_validate() {
-        let err = cli(&["--max-inflight-flushes", "0"])
-            .validate()
-            .expect_err("--max-inflight-flushes 0 would deadlock every flush");
-        assert!(
-            err.to_string().contains("--max-inflight-flushes"),
-            "error names the flag: {err}"
-        );
+        for flag in ["--max-inflight-flushes", "--max-inflight-flushes-logs"] {
+            let err = cli(&[flag, "0"])
+                .validate()
+                .expect_err("0 permits would deadlock every flush")
+                .to_string();
+            assert!(
+                err.starts_with(&format!("{flag} '0' would deadlock every flush")),
+                "error names the flag: {err}"
+            );
+        }
     }
 
     #[test]
@@ -28118,15 +28254,17 @@ mod tests {
     /// Prove-the-test, against the two implementations that also "start
     /// successfully and log a warning":
     ///
-    /// 1. Clamp a local copy and leave the resolved value alone (return
-    ///    `self.ingest.max_queued_flushes` from `resolve_flush_concurrency` after
-    ///    warning): the `effective.max_queued_flushes` assertion reads 8, not
+    /// 1. Leave the resolved value alone (return
+    ///    `self.ingest.max_queued_flushes` from `resolve_flush_concurrency`):
+    ///    the `effective.max_queued_flushes` assertion reads 8, not
     ///    16. `main.rs` fills `ServerConfig::max_queued_flushes` from this
     ///    same resolver, so the value asserted here is the one the shards are
     ///    built with.
     /// 2. Clamp in the wrong direction (lower `max_inflight_flushes` to the
     ///    queue cap): the `effective.max_inflight_flushes` assertion reads 8,
     ///    not 16, and the operator's configured concurrency was lost.
+    ///
+    /// `tests/ingest_settings_startup_log.rs` pins the warning.
     #[test]
     fn max_inflight_above_max_queued_clamps_the_queue_cap_instead_of_refusing() {
         let parsed = cli(&["--max-inflight-flushes", "16"]);
@@ -28139,67 +28277,29 @@ mod tests {
             .validate()
             .expect("16 inflight permits against the default queue cap must still start");
 
-        let (captured, guard) = capture_events(tracing::Level::WARN);
-        let effective = parsed.resolve_flush_concurrency();
-        drop(guard);
-
-        assert_eq!(
-            effective.max_queued_flushes, 16,
-            "the queue cap is raised to the permit count, not left at the configured 8"
-        );
-        assert_eq!(
-            effective.max_inflight_flushes, 16,
-            "the permit count the operator configured is unchanged; the clamp only raises \
-             the queue cap"
-        );
-
-        let lines = captured.lock();
-        let joined = lines.join("\n");
-        for needle in [
-            "--max-queued-flushes raised to match --max-inflight-flushes",
-            "max_inflight_flushes=16",
-            "configured_max_queued_flushes=8",
-            "effective_max_queued_flushes=16",
-        ] {
-            assert!(
-                joined.contains(needle),
-                "the warning names both numbers and which one was raised, missing {needle}: \
-                 {lines:?}"
+        for (router, effective) in parsed.resolve_flush_concurrency().routers() {
+            assert_eq!(
+                effective.max_queued_flushes, 16,
+                "{router}: the queue cap is raised to the permit count, not left at the \
+                 configured 8"
+            );
+            assert_eq!(
+                effective.max_inflight_flushes, 16,
+                "{router}: the permit count the operator configured is unchanged; the clamp \
+                 only raises the queue cap"
             );
         }
-    }
-
-    /// The clamp is silent when it does not fire: an operator who set the
-    /// pair consistently must not read a warning about a raise that never
-    /// happened.
-    #[test]
-    fn inflight_flushes_equal_to_the_queue_cap_resolves_unchanged_and_silently() {
-        let parsed = cli(&["--max-inflight-flushes", "16", "--max-queued-flushes", "16"]);
-        parsed
-            .validate()
-            .expect("a queue cap raised to match the permit count is fine");
-
-        let (captured, guard) = capture_events(tracing::Level::WARN);
-        let effective = parsed.resolve_flush_concurrency();
-        drop(guard);
-
-        assert_eq!(effective.max_inflight_flushes, 16);
-        assert_eq!(effective.max_queued_flushes, 16);
-        let lines = captured.lock();
-        assert!(
-            !lines.iter().any(|l| l.contains("raised to match")),
-            "no raise happened, so no warning: {lines:?}"
-        );
     }
 
     /// The ordinary case: a queue cap above the permit count is passed
     /// through untouched, so the clamp cannot lower either knob.
     #[test]
     fn queue_cap_above_the_permit_count_resolves_unchanged() {
-        let effective = cli(&["--max-inflight-flushes", "2", "--max-queued-flushes", "32"])
-            .resolve_flush_concurrency();
-        assert_eq!(effective.max_inflight_flushes, 2);
-        assert_eq!(effective.max_queued_flushes, 32);
+        let parsed = cli(&["--max-inflight-flushes", "2", "--max-queued-flushes", "32"]);
+        for (router, effective) in parsed.resolve_flush_concurrency().routers() {
+            assert_eq!(effective.max_inflight_flushes, 2, "{router}");
+            assert_eq!(effective.max_queued_flushes, 32, "{router}");
+        }
     }
 
     #[test]
@@ -28214,19 +28314,14 @@ mod tests {
     #[test]
     fn max_inflight_flushes_and_adaptive_flush_delay_default() {
         let parsed = cli(&[]);
-        assert_eq!(
-            parsed.ingest.max_inflight_flushes, 8,
-            "default matches ravel_ingest::IngestConfig::max_inflight_flushes"
-        );
+        assert_eq!(parsed.ingest.max_inflight_flushes, None);
+        assert_eq!(parsed.ingest.max_inflight_flushes_logs, None);
         assert_eq!(
             parsed.ingest_flush.max_inflight_flushes_per_tenant, None,
             "unset resolves to N-1 inside ravel_ingest"
         );
         let defaults = ravel_ingest::IngestConfig::default();
-        assert_eq!(
-            defaults.max_inflight_flushes,
-            parsed.ingest.max_inflight_flushes
-        );
+        assert_eq!(defaults.max_inflight_flushes, DEFAULT_MAX_INFLIGHT_FLUSHES);
         assert_eq!(
             defaults.max_inflight_flushes_per_tenant,
             parsed.ingest_flush.max_inflight_flushes_per_tenant
@@ -28235,6 +28330,32 @@ mod tests {
             !parsed.ingest_flush.adaptive_flush_delay,
             "default matches ravel_ingest::IngestConfig::adaptive_flush_delay"
         );
+    }
+
+    /// The help of both permit flags states [`DEFAULT_MAX_INFLIGHT_FLUSHES`],
+    /// and only the logs one reads an environment variable.
+    #[test]
+    fn flush_permit_flags_help_states_the_default_constant() {
+        use clap::CommandFactory;
+
+        let cmd = Cli::command();
+        let needle = format!("default of {DEFAULT_MAX_INFLIGHT_FLUSHES}");
+        for (id, env) in [
+            ("max_inflight_flushes", None),
+            (
+                "max_inflight_flushes_logs",
+                Some("RAVEL_MAX_INFLIGHT_FLUSHES_LOGS"),
+            ),
+        ] {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .expect("the flag is defined");
+            let help = arg.get_help().expect("help").to_string();
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains(&needle), "{id} misses {needle:?}: {help}");
+            assert_eq!(arg.get_env().and_then(|env| env.to_str()), env, "{id}");
+        }
     }
 
     #[test]
@@ -30926,6 +31047,11 @@ mod tests {
                 max_wait: Duration::from_secs(1),
                 flush_put_retry_max_attempts: u32::MAX,
                 budget_refund: None,
+                logs_flush_concurrency: Some(FlushConcurrency {
+                    max_inflight_flushes: 8,
+                    max_queued_flushes: 8,
+                    permits_source: FlushPermitsSource::Default,
+                }),
             }
         );
     }

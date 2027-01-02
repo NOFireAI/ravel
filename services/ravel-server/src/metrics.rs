@@ -3275,8 +3275,9 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
         out,
         "ravel_ingest_flush_permits",
         "Flushes each shard of this signal's router can run at the same time, by signal \
-         (ADR-5567): the configured --max-inflight-flushes. A gauge. Flushes open on a shard \
-         past this number wait for one to end.",
+         (ADR-5567): --max-inflight-flushes-logs for logs when it is set, otherwise \
+         --max-inflight-flushes, 8 when unset. A gauge. Flushes open on a shard past this \
+         number wait for one to end.",
         "gauge",
     );
     for pipeline in pipelines {

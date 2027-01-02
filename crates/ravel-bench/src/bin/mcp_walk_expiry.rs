@@ -58,7 +58,7 @@ use ravel_mcp::budget::{McpBudgetConfig, McpEffectiveBudgets, McpRequestBudgets}
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::S3Store;
 use ravel_object_store::{ObjectStoreBackend, StoreMetrics};
-use ravel_server::config::{CpuGatePermits, McpConfig};
+use ravel_server::config::{CpuGatePermits, IngestHoldConfig, McpConfig};
 use ravel_server::service::QueryService;
 use ravel_server::{Cli, FoldTaskConfig, MaintenanceTaskConfig, Mode, QueryBudgets, ServerConfig};
 use ravel_types::{Signal, TenantHash, TenantId, TimeRange};
@@ -431,11 +431,14 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
             },
             ..QueryBudgets::default()
         },
-        max_inflight_flushes: concurrency.max_inflight_flushes,
+        max_inflight_flushes: concurrency.metrics_and_spans.max_inflight_flushes,
         max_inflight_flushes_per_tenant: cli.ingest_flush.max_inflight_flushes_per_tenant,
         flush_object_backstop_multiple: cli.ingest_flush.flush_object_backstop_multiple,
-        ingest_hold: Default::default(),
-        max_queued_flushes: concurrency.max_queued_flushes,
+        ingest_hold: IngestHoldConfig {
+            logs_flush_concurrency: Some(concurrency.logs),
+            ..IngestHoldConfig::default()
+        },
+        max_queued_flushes: concurrency.metrics_and_spans.max_queued_flushes,
         adaptive_flush_delay: cli.ingest_flush.adaptive_flush_delay,
         max_flush_delay: cadence.max_flush_delay,
         max_flush_delay_idle: cadence.max_flush_delay_idle,
