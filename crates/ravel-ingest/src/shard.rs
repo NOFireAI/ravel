@@ -31,7 +31,7 @@ use ravel_commit::keys;
 use ravel_commit::publish::{self, PublishError, RetryPolicy};
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_commit::rng::RngSource;
-use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::{ObjectStoreBackend, RequestTally};
 use ravel_proto::commit::v1::CommitRecord;
 use ravel_segment::{
     ExemplarInput, HistogramSample, IngestBounds, ResetHint, SegmentIdentity, SegmentVersion,
@@ -60,6 +60,7 @@ use crate::config::{
 };
 use crate::deferral::{DEFERRAL_CAP_ABANDONED, DeferralCapFlag, deferral_cap_reached};
 use crate::error::WriteError;
+use crate::flush_requests::FlushPut;
 use crate::flush_share::TenantFlushShares;
 use crate::format_floor::{
     BelowFormatFloor, FormatFamily, warn_flush_refused, warn_flush_written_below,
@@ -1421,9 +1422,16 @@ impl FlushCtx {
                 .attempt_when_fresh(self.clock.as_ref(), deadline_ns)
                 .await
                 .map_err(PutAbort::Refused)?;
-            let call = publish::put_data_object(self.store.as_ref(), key, bytes.clone());
+            let tally = RequestTally::new();
+            let call = tally.scope(publish::put_data_object(
+                self.store.as_ref(),
+                key,
+                bytes.clone(),
+            ));
             let started_ns = self.clock.now_ns();
             let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            self.metrics
+                .record_flush_store_requests(FlushPut::Data, tally.requests());
             if outcome.is_some() {
                 self.rtt
                     .record(self.clock.now_ns().saturating_sub(started_ns));
@@ -1502,10 +1510,16 @@ impl FlushCtx {
                 }
                 return Err(PutAbort::Refused(refused));
             }
-            let call =
-                publish::publish_deferring_evidence(self.store.as_ref(), record, &single_attempt);
+            let tally = RequestTally::new();
+            let call = tally.scope(publish::publish_deferring_evidence(
+                self.store.as_ref(),
+                record,
+                &single_attempt,
+            ));
             let started_ns = self.clock.now_ns();
             let outcome = self.bound_to_deadline(deadline_ns, call).await;
+            self.metrics
+                .record_flush_store_requests(FlushPut::Commit, tally.requests());
             if outcome.is_some() {
                 self.rtt
                     .record(self.clock.now_ns().saturating_sub(started_ns));
