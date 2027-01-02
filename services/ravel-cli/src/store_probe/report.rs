@@ -123,10 +123,12 @@ impl Pair {
 
 /// Whether the requests of the second create and of the control were both
 /// handed over while the first one's was open. Only then are the three a pair.
+/// A first create that got no connection was never open at the store.
 pub(super) fn overlapped(first: &Attempt, second: &Attempt, control: &Attempt) -> bool {
-    [second, control]
-        .iter()
-        .all(|a| a.was_sent() && a.sent_ns < first.ended_ns)
+    first.failure != Some(FailureKind::Connect.name())
+        && [second, control]
+            .iter()
+            .all(|a| a.was_sent() && a.sent_ns < first.ended_ns)
 }
 
 /// The counts over the first pairs, in order of the second request's send.
@@ -233,7 +235,9 @@ pub(super) enum Row {
 }
 
 impl Row {
-    /// The name, the result as the table words it, and what it changes.
+    /// The name, the result, and what it changes. `LikeAnotherKey` is stricter
+    /// than the ADR's table, which does not ask for an answer: a second request
+    /// that fails fast shows nothing about the name.
     fn texts(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Row::LikeAnotherKey => (
