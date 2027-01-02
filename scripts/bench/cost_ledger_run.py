@@ -99,6 +99,7 @@ MERGED = "ravel_maintain_hour_publish_lag_seconds_count"
 DISCOVERED = "ravel_maintain_tenants_discovered"
 CACHE_HITS = "ravel_catalog_record_cache_hits_total"
 CACHE_MISSES = "ravel_catalog_record_cache_misses_total"
+CACHE_ENTRIES = "ravel_catalog_record_cache_entries"
 STORE_BYTES = "ravel_store_bytes_total"
 SEALED_MODE = "sealed-hour"
 # The shipped interval of maintenance and fold, the least time between the end of
@@ -818,12 +819,21 @@ def sealed_windows(run):
     )
 
 
+def merged_objects(run):
+    classes = [row for rows in at(load_ledger(run, "inventory.json"), "key_classes") for row in rows]
+    return [row["objects"] for row in classes if row.get("key_class") == "data_l1"]
+
+
+def held_commit_records(run):
+    """The commit records in the record cache before the fold of the hour."""
+    return [v for have, v in samples(text_of(run, "fold-before.prom"), CACHE_ENTRIES) if have.get("cache") == "commit"]
+
+
 def measure_sealed(run, objects, exits):
     """The figures of the sealed hour. `objects` is the figure of the data objects
     of each of SIGNALS, which are the inputs of the merges."""
     whole, fold, one_pass, ticks = sealed_windows(run)
     found = {"merges_" + s: whole.rise(MERGED, {"signal": s}) for s in SIGNALS}
-    merges = total([found["merges_" + s] for s in SIGNALS])
     inputs = total(objects)
     # Each full pass also lists and reads the query audit's shard once, under the
     # same task, and no merge sends a delimited LIST.
@@ -834,12 +844,12 @@ def measure_sealed(run, objects, exits):
     found["compaction_gets_besides_inputs"] = combine(
         lambda n, logs, metrics: n - LOG_INPUT_GETS * logs - METRIC_INPUT_GETS * metrics, gets, *objects
     )
-    found["compaction_puts_per_merge"] = combine(lambda n, d: n / d, puts, merges)
-    found["compaction_puts_per_input"] = combine(lambda n, d: n / d, puts, inputs)
+    found["compaction_puts_besides_objects"] = combine(lambda n, d: n - d, puts, merged_objects(run))
     found["fold_compaction_records_read"] = fold.lookups("compaction")
     found["fold_reads_per_commit_record"] = combine(lambda n, d: n / d, fold.lookups("commit"), inputs)
-    found["fold_gets_per_commit_record"] = combine(
-        lambda n, d: n / d, fold.rise(CACHE_MISSES, {"cache": "commit"}), inputs
+    found["fold_gets_besides_cold_records"] = combine(
+        lambda gets, records, held: gets - (records - held),
+        fold.rise(CACHE_MISSES, {"cache": "commit"}), inputs, held_commit_records(run),
     )
     found["maintenance_pass_delimited_lists"] = one_pass.calls("maintenance", "list_delimited")
     found["maintenance_pass_lists"] = one_pass.calls("maintenance", "list")
@@ -876,6 +886,8 @@ def recorded_sealed(run):
         *(fold.rise(CACHE_MISSES, {"cache": cache}) for cache in ("commit", "compaction")),
     )
     rows = [
+        ("merged objects", merged_objects(run)),
+        ("commit records the record cache held before the fold", held_commit_records(run)),
         ("GETs of the maintenance pass", one_pass.calls("maintenance", "get")),
         ("GETs of the fold of the hour besides its records and the idle folds", others),
         ("plain LISTs of the fold in the same window", fold.calls("fold", "list")),
