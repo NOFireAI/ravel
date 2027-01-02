@@ -6769,8 +6769,9 @@ impl Default for CpuGatePermits {
     }
 }
 
-/// The resolved ADR-3718 head hold settings, the flush retry count and the
-/// byte budget's refund rule, from [`Cli::resolve_ingest_hold`]. `Default` has
+/// The resolved ADR-3718 head hold settings, the flush retry count, the byte
+/// budget's refund rule and the logs router's flush concurrency, from
+/// [`Cli::resolve_ingest_hold`]. `Default` has
 /// `max_wait: 0` (off), the posture a test building a `ServerConfig` by hand
 /// gets, matching the stock no-shedding posture of every other admission
 /// ceiling's `Default` in this crate.
@@ -12003,7 +12004,7 @@ impl Cli {
         let single_permit = flushes.routers_where(|pair| pair.max_inflight_flushes == 1);
         if !single_permit.is_empty() {
             tracing::warn!(
-                routers = single_permit,
+                routers = %single_permit,
                 "one flush permit per shard gives no cross-tenant flush isolation on these \
                  ingest routers: a tenant whose object-store prefix stalls holds its shard's \
                  only flush permit, and every co-resident tenant's flushes wait behind it \
