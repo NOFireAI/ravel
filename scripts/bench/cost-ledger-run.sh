@@ -95,11 +95,12 @@
 # predicted: $0.05 to $0.09 of requests. Ingest sends 2 PUTs for each of 1,496 to
 # 2,448 data objects, $0.015 to $0.024; the admission reconcile 4 PUTs or LISTs
 # every 10 s, $0.020 in 2 h 50 min; the passes and folds about 3,600 LISTs, $0.018;
-# the merges 32 PUTs and 8,168 to 9,600 GETs, $0.004; the queries about 7,000
+# the merges 32 PUTs or more and 8,168 to 9,600 GETs, $0.004; the queries about 7,000
 # GETs at one for each object and query, $0.003, more when an object takes several;
 # a start of the server $0.005. Each tenant prefix in the bucket adds to it: every
 # pass and every fold reads the config record of each. What it leaves in the
-# bucket is under 2 GiB: the data objects, 8 merged ones, and their records.
+# bucket is under 2 GiB: the data objects, 8 merged ones or more, and their
+# records.
 #
 # Economics. After the judge, the script derives the figures that a ledger
 # implies and that do not depend on how long the run lasted, each with a band
@@ -241,8 +242,7 @@ if [ "$MODE" = sealed-hour ]; then
   BODY_WORDS=80
   METRIC_SERIES=8000
   POD_HEX=64
-  # A round reads every data object back, and one leaves each commit record of the
-  # hour in the record cache, which fold_gets_per_commit_record assumes.
+  # A round reads every data object back.
   QUERY_ROUNDS=1
   MAINTAIN_INTERVAL_S=300
   FOLD_INTERVAL_S=300
@@ -327,12 +327,17 @@ sealed_figures() {
     "(6M + 3L + 2S to 3S) / (M + L)"
   figure compaction_gets_besides_inputs "$merges" "$((merges + SHARDS))" \
     "GETs - 6M - 3L = 2S to 3S: the format floor once a merge, and the bloom scope at most once a logs merge"
-  figure compaction_puts_per_merge 4 4 "claim, merged object, compaction record, claim completed"
-  figure compaction_puts_per_input "$(down $((4 * merges)) $((2 * high)))" "$(up $((4 * merges)) $((2 * low)))" \
-    "4 x 2S / (M + L)"
+  # A merge closes an object at a memory target that follows from the host, so the
+  # number of merged objects is recorded and not predicted.
+  figure compaction_puts_besides_objects "$((3 * merges))" "$((3 * merges))" \
+    "PUTs - merged objects = 3 x 2S: claim, compaction record, claim completed"
   figure fold_compaction_records_read "$merges" "$merges" "2S: one compaction record for each shard and signal"
   figure fold_reads_per_commit_record 1 1 "the fold looks each commit record of the hour up once"
-  figure fold_gets_per_commit_record 0 0 "none: the queries of the run left every commit record in the record cache the fold shares"
+  # The queries leave every commit record in the record cache. The server drops it
+  # once the tenant had no query for an hour (--idle-tenant-state-ttl), which is
+  # before the fold or after it, by the minute the run started.
+  figure fold_gets_besides_cold_records 0 0 \
+    "GETs of commit records - those the record cache did not hold before the fold = 0"
   figure maintenance_pass_delimited_lists "$((3 * SHARDS + 3))" "$((3 * SHARDS + 3))" \
     "1 + 3S + 2 x (3 - G), G = 2 signals sent"
   figure maintenance_pass_lists "$((28 + 7 * SHARDS))" "$((28 + 7 * SHARDS))" \

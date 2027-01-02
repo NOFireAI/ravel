@@ -585,7 +585,7 @@ EOF
 cat > "$TMP/clock-cli" << EOF
 #!/usr/bin/env bash
 echo "\$*" >> "\$FAKE_DIR/cli-args"
-echo '{"total": {"objects": 1, "bytes": 30}}'
+echo '{"total": {"objects": 1, "bytes": 30}, "key_classes": [{"key_class": "data_l1", "objects": 8}]}'
 EOF
 # The server: a pass every 320 s and a fold of each signal every 310 s, by its
 # clock. The first pass 66 minutes after the hour merges it, and the first fold 80
@@ -688,7 +688,7 @@ if grep -qF -- "$text" "$TMP/hour/server-args"; then ok "its server has $text"; 
 for text in "--requests 600 --records 2048 --services 1024 --series 8000 --interval-ms 1000" "--body-words 80 --pod-hex 64"; do
   if grep -qF -- "$text" "$TMP/hour/send-args"; then ok "its sending has $text"; else bad "its sending has $text"; fi
 done
-for figure in merges_logs merges_metrics compaction_puts_per_merge fold_compaction_records_read maintenance_pass_lists \
+for figure in merges_logs merges_metrics compaction_puts_besides_objects fold_compaction_records_read maintenance_pass_lists \
   maintenance_pass_delimited_lists compaction_pass_lists compaction_pass_delimited_lists fold_tick_delimited_lists \
   fold_tick_lists_metrics ledger_exit_sealed_json ledger_exit_sealed_markdown; do
   if grep -F "| $figure |" "$TMP/hour/run/judged.md" | grep -qF "| pass |"; then
@@ -988,6 +988,8 @@ import json, os, sys
 
 out, figure, how = (sys.argv[1:] + ["", ""])[:3]
 LOGS, METRICS = 1000, 900
+# Four of the eight merges wrote two objects, and the cache held some records.
+MERGED, HELD = 12, 1200
 off = {"above": 1, "below": -1}.get(how, 0)
 copies = {"missing": 0, "doubled": 2}.get(how, 1)
 
@@ -1013,7 +1015,7 @@ merging = {
     call("compaction", "get"): 6 * METRICS + 3 * LOGS + 10 + 3 + {
         "compaction_gets_besides_inputs": 3 * off, "compaction_gets_per_input": 2000 * off}.get(figure, 0),
     call("compaction", "list_delimited"): 3, call("compaction", "list"): 40,
-    call("compaction", "put"): 32 + {"compaction_puts_per_merge": 2 * off, "compaction_puts_per_input": 12 * off}.get(figure, 0),
+    call("compaction", "put"): 3 * 8 + MERGED + moved("compaction_puts_besides_objects"),
     call("maintenance", "list"): 300, call("maintenance", "list_delimited"): 75, call("maintenance", "get"): 250,
     call("fold", "list"): 9, call("fold", "list_delimited"): 27, call("fold", "get"): 864, **every_fold(9),
     ("bytes", (("op", "get"), ("task", "compaction"))): 5000, ("bytes", (("op", "put"), ("task", "compaction"))): 2000,
@@ -1021,11 +1023,11 @@ merging = {
 # The fold of the hour: 21 GETs besides its records and what an idle fold sends.
 folding = {
     by("misses", "cache", "compaction"): 8 + moved("fold_compaction_records_read"),
-    by("hits", "cache", "commit"): LOGS + METRICS + {"fold_reads_per_commit_record": off}.get(figure, 0),
-    by("misses", "cache", "commit"): {"fold_gets_per_commit_record": off}.get(figure, 0),
+    by("hits", "cache", "commit"): HELD + moved("fold_reads_per_commit_record"),
+    by("misses", "cache", "commit"): LOGS + METRICS - HELD + moved("fold_gets_besides_cold_records"),
     call("fold", "get"): 3 * 32 + 8 + 21, call("fold", "list"): 337, call("fold", "list_delimited"): 3, **every_fold(1),
 }
-if figure == "fold_gets_per_commit_record":
+if figure == "fold_gets_besides_cold_records":
     folding[by("hits", "cache", "commit")] -= off
 one_pass = {
     call("maintenance", "list_delimited"): 15 + moved("maintenance_pass_delimited_lists"),
@@ -1067,6 +1069,9 @@ def scrape(name, *steps):
         line = '%s{mode="all",%s} %d\n' % (FAMILY[family], ",".join('%s="%s"' % pair for pair in labels), value)
         text += line * (copies if (family, labels) == source and name in where else 1)
     text += 'ravel_maintain_tenants_discovered{mode="all"} 28\n'
+    held = HELD if name == "fold-before" else 3
+    text += 'ravel_catalog_record_cache_entries{mode="all",cache="commit"} %d\n' % held
+    text += 'ravel_catalog_record_cache_entries{mode="all",cache="compaction"} 5\n'
     with open(os.path.join(out, name + ".prom"), "w") as f:
         f.write(text)
 
@@ -1084,7 +1089,8 @@ json.dump(ledger, open(os.path.join(out, "ledger.json"), "w"))
 json.dump({"requests": {"rows": [{"task": "compaction", "op": "put", "attempts": 32}], "total": {"nanodollars": 77}}},
           open(os.path.join(out, "ledger-sealed.json"), "w"))
 stored = {"below": 0, "above": 2**31 + 1}.get(how, 30) if figure == "stored_bytes" else 30
-text = '{"total": {"objects": 3%s}}' % ((', "bytes": %d' % stored) * (copies if figure == "stored_bytes" else 1))
+text = '{"total": {"objects": 3%s}' % ((', "bytes": %d' % stored) * (copies if figure == "stored_bytes" else 1))
+text += ', "key_classes": [{"key_class": "data_l0", "objects": 1900}, {"key_class": "data_l1", "objects": %d}]}' % MERGED
 open(os.path.join(out, "inventory.json"), "w").write(text)
 with open(os.path.join(out, "exits.tsv"), "a") as f:
     for name in ("sealed_json", "sealed_markdown"):
@@ -1123,10 +1129,12 @@ sealed_judged() {
 }
 
 sealed
-expect "a sealed-hour run with every figure in its band passes" 0 "40 of 40 figures passed." "$RUN" judge "$TMP/long/run"
+expect "a sealed-hour run with every figure in its band passes" 0 "39 of 39 figures passed." "$RUN" judge "$TMP/long/run"
 for row in "merges_logs | 4 | 4" "merges_metrics | 4 | 4" "compaction_gets_besides_inputs | 8 to 12 | 10" \
   "fold_compaction_records_read | 8 | 8" "fold_reads_per_commit_record | 1 | 1" "maintenance_pass_lists | 56 | 56" \
   "maintenance_pass_delimited_lists | 15 | 15" "fold_tick_delimited_lists | 1 | 1" \
+  "sealed hour, not predicted: merged objects | 12" \
+  "sealed hour, not predicted: commit records the record cache held before the fold | 1200" \
   "sealed hour, not predicted: GETs of the maintenance pass | 66" \
   "sealed hour, not predicted: GETs of the fold of the hour besides its records and the idle folds | 21" \
   "sealed hour, not predicted: plain LISTs of the fold in the same window | 337" \
@@ -1138,17 +1146,13 @@ for row in "merges_logs | 4 | 4" "merges_metrics | 4 | 4" "compaction_gets_besid
   fi
 done
 
-# The figures that the sealed hour adds. Some share a series, so one that moves
-# it fails with the other: a merge more or less is also a change of the PUTs of
-# each, and an input's GETs are in both figures of the compaction's GETs.
-PAIR_merges_logs=compaction_puts_per_merge
-PAIR_merges_metrics=compaction_puts_per_merge
-PAIR_compaction_gets_per_input=compaction_gets_besides_inputs
-PAIR_compaction_puts_per_input=compaction_puts_per_merge
+# The figures that the sealed hour adds. An input's GETs are in both figures of
+# the compaction's GETs, so a change of the one fails the other too.
 while IFS=$'\t' read -r figure low _; do
-  pair=PAIR_$figure
-  sealed_judged "$figure" above "outside the band" "${!pair:-}"
-  if [ "$low" != 0 ]; then sealed_judged "$figure" below "outside the band" "${!pair:-}"; fi
+  pair=
+  if [ "$figure" = compaction_gets_per_input ]; then pair=compaction_gets_besides_inputs; fi
+  sealed_judged "$figure" above "outside the band" "$pair"
+  if [ "$low" != 0 ]; then sealed_judged "$figure" below "outside the band" "$pair"; fi
 done < <(sed '1,/^bill_line/d' "$TMP/long/figures")
 # The figures with a source of their own, in the scrapes that bound them.
 for figure in fold_compaction_records_read fold_reads_per_commit_record maintenance_pass_delimited_lists \
@@ -1180,16 +1184,22 @@ merges_logs|ravel_maintain_hour_publish_lag_seconds_count{mode="all",signal="log
 merges_metrics|ravel_maintain_hour_publish_lag_seconds_count{mode="all",signal="metrics"}
 compaction_gets_per_input|ravel_store_calls_total{mode="all",op="get",task="compaction"}
 compaction_gets_besides_inputs|ravel_store_calls_total{mode="all",op="get",task="compaction"}
-compaction_puts_per_merge|ravel_store_calls_total{mode="all",op="put",task="compaction"}
-compaction_puts_per_input|ravel_store_calls_total{mode="all",op="put",task="compaction"}
+compaction_puts_besides_objects|ravel_store_calls_total{mode="all",op="put",task="compaction"}
 EOF
 for how in missing doubled; do
   sealed
   series_in folded.prom 'ravel_catalog_record_cache_misses_total{mode="all",cache="commit"}' "$how"
   want="FAIL: missing"
   if [ "$how" = doubled ]; then want="FAIL: present 2 times"; fi
-  expect "sealed hour: fold_gets_per_commit_record $how" 1 "$want | none: the queries of the run left" "$RUN" judge "$TMP/long/run"
+  expect "sealed hour: fold_gets_besides_cold_records $how" 1 "$want | GETs of commit records" "$RUN" judge "$TMP/long/run"
+  sealed
+  series_in fold-before.prom 'ravel_catalog_record_cache_entries{mode="all",cache="commit"}' "$how"
+  expect "sealed hour: the records the cache held $how" 1 "$want | GETs of commit records" "$RUN" judge "$TMP/long/run"
 done
+sealed
+sed -i 's/{"key_class": "data_l1", "objects": 12}/{"key_class": "data_l1", "objects": 8}/' "$TMP/long/run/inventory.json"
+expect "a merged object that the PUTs hold and the bucket does not fails" 1 \
+  "| compaction_puts_besides_objects | 24 | 28 | FAIL: outside the band |" "$RUN" judge "$TMP/long/run"
 
 sealed
 rm "$TMP/long/run/sealed.prom" "$TMP/long/run/ledger-sealed.json"
