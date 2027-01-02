@@ -621,10 +621,11 @@ shard stands there, suspect the object store and not one shard.
 The age is taken at the scrape, from an arrival that each shard publishes:
 
 - Unless the clock steps back, it can be too old but not too young. A shard
-  looks for its oldest row again at each flush tick (200 ms, or a quarter of `--max-flush-delay` when that is
-  shorter, but not under 25 ms), so a row written since the last tick can still
-  be the one it names. A shard that is busy ticks late. On metrics, a flush that
-  checks an earlier abandoned commit after its own counts until that check ends.
+  looks for its oldest row again at each flush tick (200 ms, or a quarter of
+  `--max-flush-delay` when that is shorter, but not under 25 ms), so a row
+  written since the last tick can still be the one it names. A shard that is
+  busy ticks late. On metrics, a flush that checks an earlier abandoned commit
+  after its own counts until that check ends.
 - A row that waits in a shard's channel is not in the age yet.
   `ravel_ingest_shard_queue_depth` shows those writes.
 - When a flush task panics, its shard actor dies. The age then keeps the oldest

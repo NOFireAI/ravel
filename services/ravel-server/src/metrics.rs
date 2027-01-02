@@ -2194,10 +2194,10 @@ fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestP
         OLDEST,
         "Seconds since the oldest row a shard holds arrived there, in an open buffer or in a \
          flush that has not ended, of a buffered or a strict write, by signal (ADR-5567). A \
-         gauge, computed at the scrape; 0 when there is no such row or the clock went back. Unless \
-         the clock stepped back it can only be too old: a row written since the shard's last flush tick can \
-         still be the one it names. A row still in a shard's channel is not in it \
-         (ravel_ingest_shard_queue_depth). It keeps the buffered-mode rows of a shard actor \
+         gauge, computed at the scrape; 0 when there is no such row or the clock went back. \
+         Unless the clock stepped back it can only be too old: a row written since the shard's \
+         last flush tick can still be the one it names. A row still in a shard's channel is not \
+         in it (ravel_ingest_shard_queue_depth). It keeps the buffered-mode rows of a shard actor \
          that a flush panic ended, as ravel_ingest_acknowledged_rows_unwritten does.",
         "gauge",
     );
