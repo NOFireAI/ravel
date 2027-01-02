@@ -399,6 +399,8 @@ connection, a pushed-but-broken main).
   For each step it makes three pods from
   `scripts/drill/store-fault-drill-pod.yaml.tmpl`, one for each server, and three
   load generators from a manifest that the operator keeps outside this repository.
+  A load generator has to count the answers it gets by status code, in
+  `logbench_answers_total{system,code}`; without that count no step starts.
   It runs the recorder in the three pods at the same time, fetches what they wrote,
   and deletes what it made, by name, also after a failure or an interrupt. Cells A
   and B are one run.
@@ -420,8 +422,9 @@ connection, a pushed-but-broken main).
 - `scripts/drill/store-fault-drill-record.py`: records one server of one step, in
   the container beside that server (issue #6032). The driver starts it. It scrapes
   `/metrics` each second through a warm-up, checks that the buffer is in its quiet
-  band, that nothing was refused, and that the server's startup line has the refund
-  rule and the logs permits of the arm, arms `store_fault_proxy`, scrapes to the
+  band, that nothing was refused, that the load generator counts its answers, and
+  that the server's startup line has the refund rule and the logs permits of the
+  arm, arms `store_fault_proxy`, scrapes to the
   cell's end, and writes the raw directory that `store-fault-drill-figures.py`
   reads. A scrape that fails is left out and not made up, and the converter refuses
   the cell for it. The head of the script has the order of the steps.

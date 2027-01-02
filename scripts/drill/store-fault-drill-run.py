@@ -26,8 +26,11 @@ given by its digest: NAME@sha256:HEX.
   --writer-manifest      the load generator's pod, one `kind: Pod`, with
       {{POD_NAME}} as its name, {{SERVER_IP}} where it sends to (OTLP gRPC on
       4317, HTTP on 4318), and {{SYSTEM}} as the `system` label of its metrics,
-      which it serves at /metrics on --writer-metrics-port. Its text is not
-      printed and not stored.
+      which it serves at /metrics on --writer-metrics-port. They have to have
+      logbench_lines_dropped_total, logbench_send_retries_total,
+      logbench_send_line_errors_total, and logbench_answers_total, the answers it
+      got, by the label `code` too. Without the last one no step starts. The text
+      of the manifest is not printed and not stored.
   --server-flags-file    one --name=value a line, for the server in every arm.
       Lines that are empty or start with # are left out. --cache-max-bytes,
       --logs-fetch-policy, --store-get-concurrency and --sql-partition-count have
@@ -121,6 +124,7 @@ LIMITS = '[defaults]\ningest_bytes_per_sec = "unlimited"\n'  # the server's --li
 NO_FAULT_S = 900  # cell A, "none, 15 min"
 STALLED_SHARD = "l/l0/0002/"  # cell S: one shard's data objects of logs
 POD_TIMEOUT_S = 900
+DELETE_TIMEOUT_S = 300  # above the 60 s that the pod's manifest gives a server to end
 POLL_S = 2
 
 NEEDED_FLAGS = {"--cache-max-bytes", "--logs-fetch-policy", "--store-get-concurrency", "--sql-partition-count"}
@@ -313,7 +317,8 @@ class Cluster:
             groups.setdefault((kind, name.rsplit("-", 1)[0]), []).append(name)
         for (kind, _), names in groups.items():
             try:
-                self.call(["delete", kind, *names, "--ignore-not-found", "--wait=true"])
+                self.call(["delete", kind, *names, "--ignore-not-found", "--wait=true",
+                           "--timeout=%ds" % DELETE_TIMEOUT_S])
             except Failure as e:
                 say("LEFT BEHIND %s %s: %s" % (kind, " ".join(names), e))
                 left += names

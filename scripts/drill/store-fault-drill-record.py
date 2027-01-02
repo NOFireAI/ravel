@@ -33,16 +33,18 @@ What it does, in order:
      over the last 30 scrapes is inside --quiet-mb, no counter of the band
      file's [refuses] list has risen since the first scrape, and the startup
      line "ingest flush permits and head hold (ADR-3718) resolved" has the rule
-     of --expect-refund and the permits of --expect-logs-permits for logs. If
-     not it exits 3 and the proxy is not armed.
-  4. It reads writer-before.prom and arms the proxy. Time zero is the
+     of --expect-refund and the permits of --expect-logs-permits for logs. It
+     reads writer-before.prom, which has to have logbench_answers_total with the
+     labels `system`, this one, and `code`: without that count the converter
+     refuses a cell in which the server refused. If one of these does not hold it
+     exits 3 and the proxy is not armed.
+  4. It arms the proxy. Time zero is the
      time_zero_unix_ms of the proxy's answer, and the scrapes of the cell are
      asked for at whole seconds from it. In a cell with no fault time zero is
      the time of this step and nothing is armed.
-  5. It scrapes to the cell's end, then reads writer-after.prom. When that file
-     has logbench_answers_total with the labels `system` and `code`, the rise
-     of each code that is not 2xx goes into writer-answers.json. When it has
-     not, that file is not written.
+  5. It scrapes to the cell's end, then reads writer-after.prom. The rise of
+     logbench_answers_total over each code that is not 2xx goes into
+     writer-answers.json.
   6. In a cell with a fault it waits until the proxy's log has a line for each
      held request of GET /report, at most 60 s, and stores both as
      proxy-report.json and faults.jsonl. When lines are still missing it says so
@@ -352,11 +354,13 @@ class Recorder:
         wrong = check_startup(startup, args.expect_refund, args.expect_logs_permits)
         if wrong:
             reasons.append(wrong)
+        before = ask_page(args.writer)
+        self.save("writer-before.prom", before)
+        if not self.answers_by_code(before):
+            reasons.append("the load generator's metrics have no %s with system=\"%s\" and a code" % (ANSWERS, args.system))
         if reasons:
             raise NotArmed("; ".join(reasons))
 
-        before = ask_page(args.writer)
-        self.save("writer-before.prom", before)
         zero = self.arm() if self.rules else clock.now_ms()
         length = 1000 * args.length_s if not self.rules else (
             max(rule["window"]["end_ms"] for rule in self.rules) + 1000 * args.drain_s)
@@ -406,18 +410,15 @@ class Recorder:
             raise Failed("the proxy answered the arming with %s and no time_zero_unix_ms" % json.dumps(answer))
         return zero
 
-    def count_answers(self, before, after):
-        """writer-answers.json, when the load generator counts its answers."""
-        def by_code(page):
-            counts = {}
-            for labels, value in series(page, ANSWERS):
-                if labels.get("system") == self.args.system and "code" in labels:
-                    counts[labels["code"]] = counts.get(labels["code"], 0) + value
-            return counts
+    def answers_by_code(self, page):
+        counts = {}
+        for labels, value in series(page, ANSWERS):
+            if labels.get("system") == self.args.system and "code" in labels:
+                counts[labels["code"]] = counts.get(labels["code"], 0) + value
+        return counts
 
-        old, new = by_code(before), by_code(after)
-        if not new:
-            return
+    def count_answers(self, before, after):
+        old, new = self.answers_by_code(before), self.answers_by_code(after)
         rises = {code: value - old.get(code, 0) for code, value in new.items()}
         for code in old.keys() | new.keys():
             if code not in new or rises[code] < 0:
