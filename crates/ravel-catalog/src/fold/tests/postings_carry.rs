@@ -10,21 +10,43 @@ use super::merged_postings::drop_postings;
 use super::*;
 use crate::fold::postings_build::POSTINGS_WHOLE_OBJECT_MAX_BYTES;
 
+/// Yields a held GET waits through: enough for every GET the fold has started
+/// to be in flight beside it.
+const HOLD_YIELDS: usize = 64;
+
+/// How a [`TraceStore`] delays data object GETs. By `yield_now` alone.
+#[derive(Clone, Copy, PartialEq)]
+enum Gate {
+    Open,
+    /// Each GET waits [`HOLD_YIELDS`].
+    HoldEach,
+    /// The n-th GET the store sees waits longest, so of the GETs in flight
+    /// together the latest started finishes first.
+    LastFirst,
+}
+
 #[derive(Default)]
 struct Trace {
     gets: Vec<(String, GetRange, u64)>,
+    finished: Vec<String>,
+    in_flight: usize,
+    peak: usize,
+    started: usize,
 }
 
-/// Records every data object GET: key, range, bytes returned.
+/// Records every data object GET (key, range, bytes returned), the order they
+/// finish in, and the most in flight at once.
 struct TraceStore {
     inner: Arc<MemoryStore>,
+    gate: Gate,
     trace: parking_lot::Mutex<Trace>,
 }
 
 impl TraceStore {
-    fn over(inner: &Arc<MemoryStore>) -> Arc<Self> {
+    fn over(inner: &Arc<MemoryStore>, gate: Gate) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::clone(inner),
+            gate,
             trace: parking_lot::Mutex::default(),
         })
     }
@@ -54,9 +76,27 @@ impl ObjectStoreBackend for TraceStore {
         if !key.ends_with(".rseg") {
             return self.inner.get(key, range).await;
         }
+        let nth = {
+            let mut trace = self.trace.lock();
+            trace.started += 1;
+            trace.in_flight += 1;
+            trace.peak = trace.peak.max(trace.in_flight);
+            trace.started
+        };
+        let yields = match self.gate {
+            Gate::Open => 0,
+            Gate::HoldEach => HOLD_YIELDS,
+            Gate::LastFirst => HOLD_YIELDS * (64 - nth.min(63)),
+        };
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
         let got = self.inner.get(key, range).await;
+        let mut trace = self.trace.lock();
+        trace.in_flight -= 1;
         let bytes = got.as_ref().map_or(0, |got| got.data.len() as u64);
-        self.trace.lock().gets.push((key.to_string(), range, bytes));
+        trace.gets.push((key.to_string(), range, bytes));
+        trace.finished.push(key.to_string());
         got
     }
 
@@ -339,7 +379,7 @@ impl Folded {
                 }
             }
         }
-        let store = TraceStore::over(&inner);
+        let store = TraceStore::over(&inner, Gate::Open);
         let config = CatalogConfig {
             snapshot_part_max_entries: 9,
             ..config(2)
@@ -425,7 +465,7 @@ async fn a_reconcile_with_the_label_index_on_reads_the_new_object_whole() {
     let big = (POSTINGS_WHOLE_OBJECT_MAX_BYTES / 8) as usize + 4096;
     l0(&inner, 0, 1, KIDX_HOUR, &["cpu"]).await;
     let first = l0(&inner, 0, 2, KIDX_HOUR, &["disk"]).await;
-    let store = TraceStore::over(&inner);
+    let store = TraceStore::over(&inner, Gate::Open);
     let cfg = CatalogConfig {
         metrics_label_index_max_ratio_ppm: 1_000_000,
         ..metrics_kidx_config()
@@ -475,7 +515,7 @@ async fn an_entry_moved_by_several_ordinals_keeps_its_names() {
     }
     let late_1 = l0(&store, 0, 6, 7, &["late_1", "late"]).await;
     let late_2 = l0(&store, 0, 7, 8, &["late_2", "late"]).await;
-    let traced = TraceStore::over(&store);
+    let traced = TraceStore::over(&store, Gate::Open);
     let catalog = Catalog::new(traced.clone(), config(1)).expect("catalog");
     fold_through(&catalog, Signal::Metrics, 10).await;
     traced.take();
@@ -530,7 +570,7 @@ async fn missing_postings_are_read_back_once_by_ranges_above_the_threshold() {
     fold_through(&catalog, Signal::Metrics, 10).await;
     drop_postings(&inner).await;
 
-    let store = TraceStore::over(&inner);
+    let store = TraceStore::over(&inner, Gate::Open);
     let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
     let report = fold_through(&catalog, Signal::Metrics, 11).await;
     assert!(report.postings_built && !report.rebuilt, "{report:?}");
@@ -576,7 +616,7 @@ async fn a_sparse_object_gives_its_names_by_range() {
     let record = l0(&inner, 0, 1, 5, &["a"]).await;
     let key = compact_sized(&inner, &[&record], &refs, 1).await;
     let size = inner.head(&key).await.expect("head").size;
-    let store = TraceStore::over(&inner);
+    let store = TraceStore::over(&inner, Gate::Open);
     let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
     let mut entries = {
         fold_through(&catalog, Signal::Metrics, 10).await;
@@ -613,6 +653,160 @@ async fn build(
             &mut counters,
         )
         .await
+}
+
+fn with_concurrency(concurrency: usize) -> CatalogConfig {
+    CatalogConfig {
+        fold_bucket_concurrency: concurrency,
+        ..config(1)
+    }
+}
+
+/// Twenty objects in hour 5, in entry order.
+async fn twenty_objects(store: &MemoryStore) -> Vec<CommitRecord> {
+    let mut records = Vec::new();
+    for seq in 1..=20 {
+        records.push(l0(store, 0, seq, 5, &[format!("own_{seq}").as_str(), "up"]).await);
+    }
+    records
+}
+
+#[tokio::test]
+async fn as_many_objects_are_read_at_once_as_the_fold_concurrency() {
+    for concurrency in [1, 3, 8] {
+        let inner = Arc::new(MemoryStore::new());
+        twenty_objects(&inner).await;
+        let store = TraceStore::over(&inner, Gate::HoldEach);
+        let catalog = Catalog::new(store.clone(), with_concurrency(concurrency)).expect("catalog");
+        let report = fold_through(&catalog, Signal::Metrics, 10).await;
+        assert!(report.postings_built, "{report:?}");
+        let trace = store.take();
+        assert_eq!(trace.gets.len(), 20);
+        assert_eq!(trace.peak, concurrency);
+    }
+}
+
+/// Folds `inner`'s objects at `concurrency`, each read finishing before the
+/// ones started ahead of it, and returns the finish order, whether postings
+/// were built, and the postings warnings.
+async fn fold_last_first(
+    inner: &Arc<MemoryStore>,
+    concurrency: usize,
+) -> (Vec<String>, bool, Vec<String>) {
+    let store = TraceStore::over(inner, Gate::LastFirst);
+    let catalog = Catalog::new(store.clone(), with_concurrency(concurrency)).expect("catalog");
+    let capture = LevelCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let report = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        fold_through(&catalog, Signal::Metrics, 10).await
+    };
+    let lines = capture.lines().into_iter().map(|(_, line)| line);
+    let warnings = lines.filter(|line| line.contains("postings")).collect();
+    (store.take().finished, report.postings_built, warnings)
+}
+
+#[tokio::test]
+async fn the_postings_do_not_depend_on_the_order_reads_finish_in() {
+    let mut built = Vec::new();
+    for concurrency in [1, 8] {
+        let inner = Arc::new(MemoryStore::new());
+        let records = twenty_objects(&inner).await;
+        let in_order: Vec<String> = records.iter().map(l0_key).collect();
+        let (finished, postings, warnings) = fold_last_first(&inner, concurrency).await;
+        assert_eq!(finished == in_order, concurrency == 1, "{finished:?}");
+        assert!(postings, "{warnings:?}");
+        built.push(npost(&inner).await);
+    }
+    assert_eq!(built[0], built[1]);
+}
+
+/// Objects 3 and 6 fail for different reasons, and at a concurrency of 8 the
+/// read of 6 finishes first.
+#[tokio::test]
+async fn the_first_failing_entry_is_logged_at_any_concurrency() {
+    let mut logged = Vec::new();
+    for concurrency in [1, 8] {
+        let inner = Arc::new(MemoryStore::new());
+        let records = twenty_objects(&inner).await;
+        let corrupt = l0_key(&records[2]);
+        let object = inner.get(&corrupt, GetRange::Full).await.expect("object");
+        let mut bytes = object.data.to_vec();
+        let (offset, _) = label_dict_range(&bytes);
+        bytes[offset as usize] ^= 0xff;
+        inner
+            .put(&corrupt, Bytes::from(bytes), PutOptions::default())
+            .await
+            .expect("put");
+        inner.delete(&l0_key(&records[5])).await.expect("delete");
+
+        let (finished, built, warnings) = fold_last_first(&inner, concurrency).await;
+        let place = |key: &str| finished.iter().position(|done| done == key);
+        if concurrency == 8 {
+            assert!(place(&l0_key(&records[5])) < place(&corrupt));
+        }
+        assert!(!built);
+        logged.push(warnings);
+    }
+    assert_eq!(logged[0].len(), 1, "{logged:?}");
+    assert!(logged[0][0].contains("crc"), "{logged:?}");
+    assert_eq!(logged[0], logged[1]);
+}
+
+/// Six objects whose decode charges 2048 bytes each, under a budget that holds
+/// one such charge and not two. The reads ahead take what is left, so the
+/// first decode is refused until they are dropped.
+#[tokio::test]
+async fn a_budget_for_one_decoded_catalog_builds_the_postings() {
+    const SAMPLES: usize = 64;
+    let inner = Arc::new(MemoryStore::new());
+    let mut entries = Vec::new();
+    for hour in 1..=6 {
+        let name = format!("m_{hour}");
+        entries.push(publish_l1_with_provenance(&inner, 0, hour, at(hour), &name, SAMPLES).await);
+    }
+    let limit = 2048 + entries[1].object_size / 2;
+    assert!(limit < 2 * 2048 && limit >= entries[1].object_size);
+    let budget = Arc::new(ravel_memory::MemoryBudget::new(limit));
+    let store = TraceStore::over(&inner, Gate::HoldEach);
+    let catalog = Catalog::new(store.clone(), with_concurrency(8))
+        .expect("catalog")
+        .with_memory_budget(Arc::clone(&budget));
+    let built = build(&catalog, &entries, None).await.expect("postings");
+    let expected: Vec<NamePostings> = (0..6u64)
+        .map(|ordinal| NamePostings {
+            name: format!("m_{}", ordinal + 1),
+            ordinals: vec![ordinal],
+        })
+        .collect();
+    assert_eq!(built, expected);
+    assert_eq!(budget.accounted_refusals(), 1, "the one refused decode");
+    assert_eq!(budget.reserved(), 0);
+}
+
+/// Entries that claim 20 MiB each: three fit in the 64 MiB of reads in flight,
+/// a fourth does not.
+#[tokio::test]
+async fn the_bytes_read_ahead_are_bounded() {
+    let inner = Arc::new(MemoryStore::new());
+    twenty_objects(&inner).await;
+    let catalog = Catalog::new(inner.clone(), with_concurrency(8)).expect("catalog");
+    fold_through(&catalog, Signal::Metrics, 10).await;
+    let mut entries = collect_head_entries(inner.as_ref(), &read_head(inner.as_ref()).await).await;
+    let expected = build(&catalog, &entries, None).await.expect("postings");
+    for entry in &mut entries {
+        entry.object_size = 20 << 20;
+    }
+    let store = TraceStore::over(&inner, Gate::HoldEach);
+    let catalog = Catalog::new(store.clone(), with_concurrency(8)).expect("catalog");
+    // Wanted by the leaf build, so read whole.
+    let wanted = std::iter::once(0..entries.len()).collect();
+    let mut held = HeldLabelDicts::new(wanted, u64::MAX);
+    let built = build(&catalog, &entries, Some(&mut held)).await;
+    assert_eq!(built.expect("postings"), expected);
+    let trace = store.take();
+    assert_eq!(trace.gets.len(), 20);
+    assert_eq!(trace.peak, 3);
 }
 
 /// HEAD's postings are bound to other parts, so their ordinals count another
@@ -685,7 +879,7 @@ async fn a_ranged_read_refuses_an_object_of_another_identity() {
         .expect("put");
     let mut coverage = declared_stats::StampCoverage::default();
     let entry = build_snapshot_entry("record", &claimed, &mut coverage).expect("entry");
-    let store = TraceStore::over(&inner);
+    let store = TraceStore::over(&inner, Gate::Open);
     let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
     assert_eq!(build(&catalog, &[entry], None).await, None);
     let gets = store.take().gets;
@@ -700,7 +894,7 @@ async fn a_ranged_read_refuses_an_object_of_another_identity() {
 async fn a_new_entry_that_sorts_before_covered_ones_does_not_take_their_names() {
     let inner = Arc::new(MemoryStore::new());
     l0(&inner, 0, 1, 10, &["covered"]).await;
-    let store = TraceStore::over(&inner);
+    let store = TraceStore::over(&inner, Gate::Open);
     let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
     fold_through(&catalog, Signal::Metrics, 10).await;
     store.take();
@@ -767,7 +961,7 @@ fn changes() -> impl Strategy<Value = Vec<Vec<Change>>> {
 /// build from nothing.
 async fn folds_equal_a_build_from_nothing(groups: Vec<Vec<Change>>, max_entries: usize) {
     let inner = Arc::new(MemoryStore::new());
-    let store = TraceStore::over(&inner);
+    let store = TraceStore::over(&inner, Gate::Open);
     let config = CatalogConfig {
         snapshot_part_max_entries: max_entries,
         ..config(2)
