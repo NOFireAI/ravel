@@ -2308,7 +2308,7 @@ impl QueryEngine {
         log_counts.record_dependency_chain(log_depth);
         log_counts.record_service_batches(crate::io_shape::service_batches(
             log_snapshot.segments.len() as u64,
-            self.config.fetch_concurrency.max(1) as u64,
+            self.config.promql_fetch_fanout().max(1) as u64,
         ));
         log_counts.service_batches = stats
             .io_shape

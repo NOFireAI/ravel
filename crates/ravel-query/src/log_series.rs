@@ -38,12 +38,16 @@
 //! `Predicate::StreamIn` naming every matching stream. A segment with at
 //! least one matching stream is then read exactly once, under Scan, with the
 //! projected column set the selector needs; a segment with none is pruned
-//! before any Scan-phase GET. No segment is read twice.
+//! before any Scan-phase GET. A segment is read a second time only when the
+//! memory budget refused it at a fan-out above 1 ([`fetch_log_series`]).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Instant;
 
 use futures::stream::{FuturesOrdered, StreamExt};
@@ -309,13 +313,14 @@ pub struct LogSeriesRequest<'a> {
     /// Checked after each segment that issued a read is merged, in segment
     /// order, against what `accounting` holds at that moment. That figure
     /// includes the segments still in flight, so a query can overshoot the
-    /// limit by up to `fan_out` segments' bytes, and a query over the limit
-    /// can be refused at an earlier segment than a `fan_out` of 1 refuses it
-    /// at. A query whose total is within the limit is not refused, and one
-    /// whose total is over it is.
+    /// limit by up to `fan_out` segments' bytes and one second read, and a
+    /// query over the limit can be refused at an earlier segment than a
+    /// `fan_out` of 1 refuses it at. A query whose total is within the limit is not refused, and one
+    /// whose total is over it is. The total includes the second read of a
+    /// segment the memory budget refused (see [`fetch_log_series`]).
     pub max_bytes_scanned: ByteLimit,
     /// Checked at the same point as `max_bytes_scanned`, with the same
-    /// overshoot of up to `fan_out` segments' requests.
+    /// overshoot of up to `fan_out` segments' requests and one second read.
     pub max_s3_requests: RequestLimit,
     /// Checked before a segment starts and after each block it decodes.
     pub deadline: Option<Instant>,
@@ -821,6 +826,17 @@ struct SegmentOutcome {
     failure: Option<LogSeriesError>,
 }
 
+impl SegmentOutcome {
+    fn refused_memory(&self) -> bool {
+        matches!(
+            self.failure,
+            Some(LogSeriesError::Fetch(
+                LogFetchError::FetchMemoryExhausted { .. }
+            ))
+        )
+    }
+}
+
 /// One log selector, resolved to what every segment's future reads.
 struct SegmentReader<'a> {
     fetcher: &'a LogSegmentFetcher,
@@ -839,6 +855,9 @@ struct SegmentReader<'a> {
     stream_labels: Mutex<StreamLabelCache>,
     /// How many segments are merged.
     merged: watch::Sender<usize>,
+    /// How many started segments are neither finished nor waiting for
+    /// `merged`. Only these can hold object bytes or issue a GET.
+    running: AtomicUsize,
 }
 
 impl<'a> SegmentReader<'a> {
@@ -885,6 +904,22 @@ impl<'a> SegmentReader<'a> {
             columns,
             stream_labels: Mutex::new(StreamLabelCache::default()),
             merged: watch::Sender::new(0),
+            running: AtomicUsize::new(0),
+        }
+    }
+
+    /// [`Self::read`], counted in `running` from this call on, not from the
+    /// first poll.
+    fn start<'s>(
+        &'s self,
+        seg_idx: usize,
+        seg_ref: &'s SegmentRef,
+    ) -> impl Future<Output = SegmentOutcome> + use<'s, 'a> {
+        self.running.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let out = self.read(seg_idx, seg_ref).await;
+            self.running.fetch_sub(1, Ordering::Relaxed);
+            out
         }
     }
 
@@ -905,7 +940,8 @@ impl<'a> SegmentReader<'a> {
     ///
     /// A blob that does not decode is an error only when no earlier segment
     /// holds a good one for the same stream, so the segment then waits until
-    /// every earlier segment is merged. It holds no GET permit while it waits.
+    /// every earlier segment is merged. It holds no GET permit and no reserved
+    /// bytes while it waits, and [`drain`] does not wait for it.
     async fn matching_streams(
         &self,
         seg_idx: usize,
@@ -920,12 +956,14 @@ impl<'a> SegmentReader<'a> {
             }
         }
         if found.iter().any(|(_, labels)| labels.is_err()) {
+            self.running.fetch_sub(1, Ordering::Relaxed);
             // Fails only once the sender is gone, and `self` holds it.
             let _ = self
                 .merged
                 .subscribe()
                 .wait_for(|merged| *merged >= seg_idx)
                 .await;
+            self.running.fetch_add(1, Ordering::Relaxed);
             let cache = self.stream_labels();
             for (stream_id, labels) in &mut found {
                 if labels.is_err()
@@ -1080,6 +1118,30 @@ impl<'a> SegmentReader<'a> {
     }
 }
 
+/// Polls `in_flight` until no segment in it is running, and returns the
+/// outcomes that are next in order. What stays in it is a segment that waits
+/// for an earlier one to merge, and the finished ones behind it.
+async fn drain<F: Future<Output = SegmentOutcome>>(
+    reader: &SegmentReader<'_>,
+    in_flight: &mut FuturesOrdered<F>,
+) -> VecDeque<SegmentOutcome> {
+    let mut finished = VecDeque::new();
+    poll_fn(|cx| {
+        while let Poll::Ready(Some(segment)) = in_flight.poll_next_unpin(cx) {
+            finished.push_back(segment);
+        }
+        // `running` falls only while `in_flight` is polled, so this check
+        // cannot miss the change that ends the wait.
+        if reader.running.load(Ordering::Relaxed) == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    finished
+}
+
 /// Answers one log selector by planning and scanning `segments`, up to
 /// [`LogSeriesRequest::fan_out`] of them at once (ADR-1103 decision 4). See
 /// the module doc for the Plan-phase stream discovery mechanism.
@@ -1087,8 +1149,8 @@ impl<'a> SegmentReader<'a> {
 /// Segments finish in any order and are merged in the order of `segments`, so
 /// the result, and which segment's error is returned, do not depend on the
 /// fan-out or on timing. The exceptions are the deadline, the two accounting
-/// limits (see [`LogSeriesRequest::max_bytes_scanned`]) and the memory budget
-/// (below). The futures are polled by this
+/// limits (see [`LogSeriesRequest::max_bytes_scanned`]) and what other holders
+/// of the memory budget leave free (below). The futures are polled by this
 /// one, never spawned: returning an error or dropping this future drops the
 /// segments in flight.
 ///
@@ -1099,11 +1161,18 @@ impl<'a> SegmentReader<'a> {
 /// segments. A segment being read holds its fetched object bytes, one decoded
 /// block and its matches so far; one that waits for its turn to merge holds
 /// its matches only. A segment's matches stop at `max_samples + 1` samples or
-/// `max_series + 1` series. The object bytes are reserved against the
-/// fetcher's memory budget, which refuses a reservation that does not fit and
-/// does not wait: under a budget that holds fewer than `fan_out` objects, this
-/// returns [`LogFetchError::FetchMemoryExhausted`] where a smaller fan-out
-/// would have succeeded.
+/// `max_series + 1` series.
+///
+/// The object bytes are reserved against the fetcher's memory budget, which
+/// refuses a reservation that does not fit and does not wait. When a segment
+/// that was read at a `fan_out` above 1 was refused, this starts no further
+/// segment at its turn, waits until the ones in flight hold no object bytes,
+/// and reads the refused one again alone. From there on segments are read one
+/// at a time, and only the refused ones a second time. So
+/// [`LogFetchError::FetchMemoryExhausted`] is returned when one segment read
+/// alone does not fit beside what others hold of the budget. A second read
+/// starts over: the GETs it repeats, their bytes and a repeated open are
+/// counted in `accounting` again, so both accounting limits include them.
 pub async fn fetch_log_series(
     fetcher: &LogSegmentFetcher,
     tenant_hash: TenantHash,
@@ -1112,7 +1181,7 @@ pub async fn fetch_log_series(
     accounting: &PhaseAccounting,
 ) -> Result<LogSeriesOutput, LogSeriesError> {
     let reader = SegmentReader::new(fetcher, tenant_hash, req, accounting);
-    let fan_out = req.fan_out.max(1);
+    let mut fan_out = req.fan_out.max(1);
 
     let mut merged = MergedMatches::default();
     let mut segments_pruned = 0usize;
@@ -1122,18 +1191,38 @@ pub async fn fetch_log_series(
 
     let mut waiting = segments.iter().enumerate();
     let mut in_flight = FuturesOrdered::new();
+    // Outcomes that come before everything in `in_flight`.
+    let mut finished: VecDeque<SegmentOutcome> = VecDeque::new();
+    // The segments before this index were started at a fan-out above 1.
+    let mut started_wide = 0usize;
     let mut seg_idx = 0usize;
     loop {
-        // `len` counts a finished segment until it is merged, so an early
-        // segment that is slow cannot let finished ones pile up behind it.
-        while in_flight.len() < fan_out
-            && let Some((seg_idx, seg_ref)) = waiting.next()
+        // A finished segment counts until it is merged, so an early segment
+        // that is slow cannot let finished ones pile up behind it.
+        while finished.len() + in_flight.len() < fan_out
+            && let Some((next_idx, seg_ref)) = waiting.next()
         {
-            in_flight.push_back(reader.read(seg_idx, seg_ref));
+            in_flight.push_back(reader.start(next_idx, seg_ref));
+            if fan_out > 1 {
+                started_wide = next_idx + 1;
+            }
         }
-        let Some(segment) = in_flight.next().await else {
+        let next = match finished.pop_front() {
+            Some(segment) => Some(segment),
+            None => in_flight.next().await,
+        };
+        let Some(mut segment) = next else {
             break;
         };
+        if segment.refused_memory() && seg_idx < started_wide {
+            if fan_out > 1 {
+                fan_out = 1;
+                finished = drain(&reader, &mut in_flight).await;
+            }
+            // `in_flight` is not polled during this read, and nothing in it is
+            // running, so the read has this query's share of the budget alone.
+            segment = reader.start(seg_idx, &segments[seg_idx]).await;
+        }
 
         merged.merge(segment.matches, req)?;
         if let Some(err) = segment.failure {
