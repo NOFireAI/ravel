@@ -933,7 +933,8 @@ by the Ravel operator, set `spec.gateway.maxIngestBufferBytes`
 ([Kubernetes guide](../kubernetes.md)). Left unset, both give the default of
 512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->.
 
-**From seconds to a value.** To lose at most a given number of seconds of input:
+**From seconds to a value.** To hold a given number of seconds of input at the
+highest rate of the day:
 
 1. Read the highest input rate of one process, in bytes a second, over a normal
    day:
@@ -947,7 +948,13 @@ by the Ravel operator, set `spec.gateway.maxIngestBufferBytes`
 3. Restart with that value, and check it with
    [the crash window in seconds](../../ingest.md#the-crash-window-in-seconds).
 
-A server that ingests metrics can hold fewer seconds than you asked for, because
+The value limits bytes, so at a lower rate it holds more seconds. The ceiling of
+this example is 10 s at the highest rate and 100 s at a tenth of it, and a crash
+then can lose up to 100 s of input. For a limit in seconds that holds at a lower
+rate too, use that rate in step 2. The server then refuses writes sooner at the
+highest rate.
+
+A server that ingests metrics can hold fewer seconds than this gives, because
 the rate can count metrics lower than the ceiling does.
 
 **What the value costs.** The same bytes are what the server can take in while
