@@ -82,6 +82,7 @@ fn settings() -> Settings {
 fn record(pairs: Vec<Pair>) -> Record {
     Record {
         pairs,
+        not_overlapping: Vec::new(),
         pairs_unfinished: 0,
         refused: Vec::new(),
         breaks: Vec::new(),
@@ -302,7 +303,9 @@ fn every_count_is_of_what_it_names() {
     });
     pairs[0].second.status = Some(409);
     pairs[1].second.read = Some("absent");
-    pairs[2].second.read = Some("other");
+    pairs[2].control = attempt(pairs[2].control.sent_ns, pairs[2].control.ended_ns, 412);
+    pairs[2].control.read = Some("other");
+    pairs[2].second = attempt(pairs[2].second.sent_ns, pairs[2].second.ended_ns, 503);
     pairs[3].second.read = Some("failed");
     pairs[4].second = attempt(pairs[4].second.sent_ns, pairs[4].second.ended_ns, 200);
     pairs[5].second.status = None;
@@ -315,6 +318,7 @@ fn every_count_is_of_what_it_names() {
             control_over_1s: 2,
             both_over_1s: 2,
             second_ended_before_first: 4,
+            second_answered_before_first: 3,
             second_ended_within_300ms_of_first: 1,
             control_ended_within_300ms_of_first: 1,
             answers_409: 1,
@@ -322,7 +326,7 @@ fn every_count_is_of_what_it_names() {
             answers_412_other_bytes: 1,
             answers_412_read_failed: 1,
             pairs_with_two_2xx: 1,
-            second_failed: 1,
+            second_failed: 2,
         }
     );
 }
@@ -343,6 +347,125 @@ fn a_409_is_a_row_on_gcs_and_a_count_on_s3() {
     assert_eq!(report.answers_409, 1);
 }
 
+/// A second request that got no usable answer is no evidence that it behaves
+/// like one on another key: 90 of 100 have to be answered.
+#[test]
+fn only_answered_second_requests_count_as_ended_first() {
+    let failed_from = |answered: usize, fail: fn(&mut Attempt)| {
+        let mut pairs = pairs(MIX);
+        for pair in &mut pairs[answered..] {
+            pair.second.read = None;
+            fail(&mut pair.second);
+        }
+        Report::new("gs://b", &settings(), record(pairs))
+    };
+    let fails: [fn(&mut Attempt); 2] = [
+        |a| a.status = Some(503),
+        |a| (a.status, a.failure) = (None, Some("connect")),
+    ];
+    for fail in fails {
+        for (answered, want, code) in [
+            (90, &["like-another-key"][..], EXIT_DECIDED),
+            (89, &[], EXIT_UNDECIDED),
+            (0, &[], EXIT_UNDECIDED),
+        ] {
+            let report = failed_from(answered, fail);
+            assert_eq!(report.first_100.second_ended_before_first, 100);
+            assert_eq!(report.first_100.second_answered_before_first, answered);
+            assert_eq!(rows(&report), want, "{answered}");
+            assert_eq!(report.exit_code, code, "{answered}");
+            let text = report.text();
+            let line = format!("second answered before the first ended    {answered:>4}\n");
+            assert!(text.contains(&line), "{text}");
+        }
+    }
+    // Each of the three statuses is an answer.
+    for status in [200, 409, 412] {
+        let mut pairs = pairs(MIX);
+        for pair in &mut pairs {
+            pair.first.status = Some(503);
+            pair.second = attempt(pair.second.sent_ns, pair.second.ended_ns, status);
+        }
+        let counts = Counts::of(&pairs);
+        assert_eq!(counts.second_answered_before_first, 100, "{status}");
+    }
+}
+
+/// A second request that hangs until the timeout is over 1 s, answered or not.
+#[test]
+fn second_requests_that_time_out_are_slow() {
+    let mut pairs = pairs(Mix { slow: 10, ..MIX });
+    for pair in &mut pairs[..10] {
+        (pair.second.status, pair.second.failure) = (None, Some("timeout"));
+        pair.second.read = None;
+    }
+    let report = Report::new("gs://b", &settings(), record(pairs));
+    assert_eq!(rows(&report), ["held-by-the-first"]);
+    assert_eq!(report.exit_code, EXIT_DECIDED);
+}
+
+/// A 409 on GCS is listed, and decides nothing that the shares leave open.
+#[test]
+fn a_409_does_not_decide_what_the_shares_leave_open() {
+    let open = pairs(Mix { before: 89, ..MIX });
+    let mut in_a_pair = record(open.clone());
+    in_a_pair.pairs[7].second.status = Some(409);
+    let mut in_no_pair = record(open.clone());
+    in_no_pair.refused.push(Refused {
+        name: "single".into(),
+        attempt: attempt(0, S, 409),
+    });
+    let mut not_overlapping = record(open);
+    not_overlapping.not_overlapping = pairs(Mix { pairs: 1, ..MIX });
+    not_overlapping.not_overlapping[0].control.status = Some(409);
+    let mut over_300 = record(pairs(Mix {
+        pairs: 300,
+        before: 300,
+        ..MIX
+    }));
+    // 9 of the first 100 and 7 of the rest: 16 slow second requests.
+    for pair in over_300.pairs.iter_mut().step_by(12).take(16) {
+        pair.second.ended_ns += 1;
+        pair.first.ended_ns += 1;
+    }
+    over_300.pairs[1].second.status = Some(409);
+    for (case, record) in [
+        ("in a pair", in_a_pair),
+        ("in no pair", in_no_pair),
+        ("in a pair that does not overlap", not_overlapping),
+        ("over 300 pairs", over_300),
+    ] {
+        let report = Report::new("gs://b", &settings(), record);
+        assert_eq!(rows(&report), ["conflict-on-gcs"], "{case}");
+        assert_eq!(report.answers_409, 1, "{case}");
+        assert_eq!(report.exit_code, EXIT_UNDECIDED, "{case}");
+        let over_300 = report.first_300.map(|counts| counts.second_over_1s);
+        assert_eq!(over_300, (case == "over 300 pairs").then_some(16));
+    }
+}
+
+/// Both requests have to be handed over while the first is open, and a create
+/// that ended with no request was not handed over at all.
+#[test]
+fn a_pair_overlaps_when_both_requests_were_sent_before_the_first_ended() {
+    let first = attempt(0, 2 * S, 200);
+    let before = attempt(2 * S - 1, 3 * S, 200);
+    let at_the_end = attempt(2 * S, 3 * S, 200);
+    let mut not_sent = before.clone();
+    (not_sent.status, not_sent.failure) = (None, Some("not_sent"));
+    for (second, control, want) in [
+        (&before, &before, true),
+        (&at_the_end, &before, false),
+        (&before, &at_the_end, false),
+        (&not_sent, &before, false),
+        (&before, &not_sent, false),
+    ] {
+        assert_eq!(overlapped(&first, second, control), want);
+    }
+    assert!(attempt_text(&before).starts_with("sent "));
+    assert!(attempt_text(&not_sent).starts_with("called "));
+}
+
 /// Each of these keeps a result that would decide from deciding.
 #[test]
 fn a_run_with_an_open_question_does_not_decide() {
@@ -353,6 +476,11 @@ fn a_run_with_an_open_question_does_not_decide() {
     unread[99].second.read = Some("failed");
     let report = Report::new("gs://b", &settings(), record(unread));
     assert_eq!(report.exit_code, EXIT_UNDECIDED, "a 412 was not read");
+    let mut unread = record(pairs(MIX));
+    unread.not_overlapping = pairs(Mix { pairs: 1, ..MIX });
+    unread.not_overlapping[0].second.read = Some("failed");
+    let report = Report::new("gs://b", &settings(), unread);
+    assert_eq!(report.exit_code, EXIT_UNDECIDED, "nor was this one");
 
     for stopped in [Stopped::Interrupted, Stopped::Short] {
         let record = Record {

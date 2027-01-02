@@ -23,6 +23,14 @@
 //! not store requests: they go through the client `object_store` would build
 //! for them and are not reported.
 //!
+//! # The hand-over
+//!
+//! A create is called before its request is sent: `object_store` can wait for
+//! an access token first, and every create that needs the same token waits with
+//! it. A caller that times a request passes a oneshot sender. It gets
+//! [`CreateAnswer::sent_nanos`] as the request is handed to the HTTP client,
+//! and is dropped unused when the create ends without sending one.
+//!
 //! # A create with a held tail
 //!
 //! [`CreateProbe::create_with_held_tail`] sends the headers and all of the
@@ -70,7 +78,9 @@ pub enum FailureKind {
     Connect,
     /// The connection ended before the answer.
     Dropped,
-    /// Anything else, a request that was not sent included.
+    /// The create ended before its request was handed to the HTTP client.
+    NotSent,
+    /// Anything else.
     Other,
 }
 
@@ -80,6 +90,7 @@ impl FailureKind {
             FailureKind::Timeout => "timeout",
             FailureKind::Connect => "connect",
             FailureKind::Dropped => "dropped",
+            FailureKind::NotSent => "not_sent",
             FailureKind::Other => "other",
         }
     }
@@ -104,8 +115,8 @@ impl CreateResult {
 /// What one create got, and when, on the probe's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateAnswer {
-    /// Just before the request was handed to the HTTP client. For a create
-    /// that failed before that, the time of the call.
+    /// Just before the request was handed to the HTTP client. With
+    /// [`FailureKind::NotSent`], the time of the call.
     pub sent_nanos: u64,
     /// When the response headers arrived, or the failure.
     pub ended_nanos: u64,
@@ -194,9 +205,15 @@ impl CreateProbe {
         self.request_timeout
     }
 
-    /// One create-if-absent of `data` at `key`.
-    pub async fn create(&self, key: &str, data: Bytes) -> CreateAnswer {
-        self.send_create(key, data, None).await
+    /// One create-if-absent of `data` at `key`. `handed_over` is told when its
+    /// request is handed over (see the [module docs](self)).
+    pub async fn create(
+        &self,
+        key: &str,
+        data: Bytes,
+        handed_over: Option<oneshot::Sender<u64>>,
+    ) -> CreateAnswer {
+        self.send_create(key, data, None, handed_over).await
     }
 
     /// As [`Self::create`], with the last [`HELD_TAIL_BYTES`] of the body sent
@@ -207,8 +224,10 @@ impl CreateProbe {
         key: &str,
         data: Bytes,
         release: oneshot::Receiver<()>,
+        handed_over: Option<oneshot::Sender<u64>>,
     ) -> CreateAnswer {
-        self.send_create(key, data, Some(release)).await
+        self.send_create(key, data, Some(release), handed_over)
+            .await
     }
 
     async fn send_create(
@@ -216,10 +235,12 @@ impl CreateProbe {
         key: &str,
         data: Bytes,
         release: Option<oneshot::Receiver<()>>,
+        handed_over: Option<oneshot::Sender<u64>>,
     ) -> CreateAnswer {
         let called_nanos = self.clock.now_nanos();
         let slot = Arc::new(CreateSlot {
             release: Mutex::new(release),
+            handed_over: Mutex::new(handed_over),
             answer: Mutex::new(None),
         });
         let outcome = CREATE.scope(Arc::clone(&slot), async {
@@ -240,7 +261,7 @@ impl CreateProbe {
             sent_nanos: called_nanos,
             ended_nanos: self.clock.now_nanos(),
             result: CreateResult::Failed {
-                kind: FailureKind::Other,
+                kind: FailureKind::NotSent,
                 detail: match outcome {
                     Ok(_) => "the client sent no request".to_string(),
                     Err(e) => format!("not sent: {e}"),
@@ -291,6 +312,8 @@ tokio::task_local! {
 struct CreateSlot {
     /// Taken by the request: what its tail waits for.
     release: Mutex<Option<oneshot::Receiver<()>>>,
+    /// Taken by the request, and told when it is handed over.
+    handed_over: Mutex<Option<oneshot::Sender<u64>>>,
     answer: Mutex<Option<CreateAnswer>>,
 }
 
@@ -353,6 +376,10 @@ impl HttpService for ProbeService {
         };
         let request = create_request(req, slot.release.lock().take())?;
         let sent_nanos = self.clock.now_nanos();
+        if let Some(handed_over) = slot.handed_over.lock().take() {
+            // An error is a caller that no longer listens.
+            let _ = handed_over.send(sent_nanos);
+        }
         let sent = self.store.execute(request).await;
         let ended_nanos = self.clock.now_nanos();
         let (result, response) = match sent {
@@ -435,7 +462,7 @@ fn http_kind(kind: FailureKind) -> HttpErrorKind {
         FailureKind::Timeout => HttpErrorKind::Timeout,
         FailureKind::Connect => HttpErrorKind::Connect,
         FailureKind::Dropped => HttpErrorKind::Interrupted,
-        FailureKind::Other => HttpErrorKind::Unknown,
+        FailureKind::NotSent | FailureKind::Other => HttpErrorKind::Unknown,
     }
 }
 

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use ravel_object_store::create_probe::{CreateAnswer, CreateResult, ReadAnswer};
+use ravel_object_store::create_probe::{CreateAnswer, CreateResult, FailureKind, ReadAnswer};
 use serde::Serialize;
 
 use super::{Arm, Settings};
@@ -37,11 +37,14 @@ const EXPOSED_LANDING_NS: u64 = 65 * 60 * 1_000_000_000;
 /// One create of a pair, or one upload, with times from the run's start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Attempt {
+    /// When the request was handed to the HTTP client, or, for a create that
+    /// ended without one, when it was called.
     pub sent_ns: u64,
     pub ended_ns: u64,
     /// The status the store answered with, or `null`.
     pub status: Option<u16>,
-    /// Why there was no answer: `timeout`, `connect`, `dropped` or `other`.
+    /// Why there was no answer: `timeout`, `connect`, `dropped`, `not_sent` or
+    /// `other`.
     pub failure: Option<&'static str>,
     /// What the name held after a 409 or a 412, or `null` after any other end.
     pub read: Option<&'static str>,
@@ -69,6 +72,15 @@ impl Attempt {
     /// A 409 or a 412, after which the name is read.
     pub fn is_refused(&self) -> bool {
         matches!(self.status, Some(409 | 412))
+    }
+
+    /// Whether the end says what the store made of the create.
+    fn is_answered(&self) -> bool {
+        self.is_created() || self.is_refused()
+    }
+
+    fn was_sent(&self) -> bool {
+        self.failure != Some(FailureKind::NotSent.name())
     }
 
     fn is_slow(&self) -> bool {
@@ -109,6 +121,14 @@ impl Pair {
     }
 }
 
+/// Whether the requests of the second create and of the control were both
+/// handed over while the first one's was open. Only then are the three a pair.
+pub(super) fn overlapped(first: &Attempt, second: &Attempt, control: &Attempt) -> bool {
+    [second, control]
+        .iter()
+        .all(|a| a.was_sent() && a.sent_ns < first.ended_ns)
+}
+
 /// The counts over the first pairs, in order of the second request's send.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(super) struct Counts {
@@ -117,6 +137,8 @@ pub(super) struct Counts {
     pub control_over_1s: usize,
     pub both_over_1s: usize,
     pub second_ended_before_first: usize,
+    /// Those of the line above whose second request got a 2xx, a 409 or a 412.
+    pub second_answered_before_first: usize,
     pub second_ended_within_300ms_of_first: usize,
     /// The chance level of the line above.
     pub control_ended_within_300ms_of_first: usize,
@@ -128,7 +150,8 @@ pub(super) struct Counts {
     pub answers_412_read_failed: usize,
     pub pairs_with_two_2xx: usize,
     /// Second requests that ended with neither a 2xx, a 409 nor a 412. They
-    /// are in the counts of times above.
+    /// are in the counts of times above, and not in
+    /// `second_answered_before_first`.
     pub second_failed: usize,
 }
 
@@ -148,6 +171,9 @@ impl Counts {
             control_over_1s: pairs_where(&|p| p.control.is_slow()),
             both_over_1s: pairs_where(&|p| p.second.is_slow() && p.control.is_slow()),
             second_ended_before_first: pairs_where(&|p| p.second.ended_ns < p.first.ended_ns),
+            second_answered_before_first: pairs_where(&|p| {
+                p.second.is_answered() && p.second.ended_ns < p.first.ended_ns
+            }),
             second_ended_within_300ms_of_first: pairs_where(&|p| p.second.ended_with(&p.first)),
             control_ended_within_300ms_of_first: pairs_where(&|p| p.control.ended_with(&p.first)),
             answers_409: answers(&|a| a.status == Some(409)),
@@ -155,7 +181,7 @@ impl Counts {
             answers_412_other_bytes: answers(&|a| a.is_412_with("other")),
             answers_412_read_failed: answers(&|a| a.is_412_with("failed")),
             pairs_with_two_2xx: pairs_where(&|p| p.first.is_created() && p.second.is_created()),
-            second_failed: pairs_where(&|p| !p.second.is_created() && !p.second.is_refused()),
+            second_failed: pairs_where(&|p| !p.second.is_answered()),
         }
     }
 
@@ -176,7 +202,7 @@ impl Counts {
         let slow_is_rare = self.at_most(self.second_over_1s, 5);
         let slow_is_common = self.at_least(self.second_over_1s, 10);
         let mut rows = Vec::new();
-        if slow_is_rare && self.at_least(self.second_ended_before_first, 90) {
+        if slow_is_rare && self.at_least(self.second_answered_before_first, 90) {
             rows.push(Row::LikeAnotherKey);
         }
         if slow_is_common || self.at_least(self.second_ended_within_300ms_of_first, 10) {
@@ -212,9 +238,9 @@ impl Row {
         match self {
             Row::LikeAnotherKey => (
                 "like-another-key",
-                "the second request is over 1 s in at most 5 percent of the pairs and ends \
-                 before the first in 90 percent or more: it behaves like a request on another \
-                 key",
+                "the second request is over 1 s in at most 5 percent of the pairs, and is \
+                 answered with a 2xx, a 409 or a 412 before the first ends in 90 percent or \
+                 more: it behaves like a request on another key",
                 "a follow-up decision may add a second request",
             ),
             Row::HeldByTheFirst => (
@@ -367,8 +393,8 @@ impl Late {
 pub(super) enum Stopped {
     /// The pairs, or the dropped creates, asked for are done.
     Completed,
-    /// `--max-puts` was reached first, or an attempt of the forced arm ended
-    /// before its second request was due.
+    /// The PUTs the run may send were used up first, or an attempt of the
+    /// forced arm ended before its second request was due.
     Short,
     Interrupted,
     ContractBroken,
@@ -379,6 +405,8 @@ pub(super) enum Stopped {
 pub(super) struct Record {
     /// Pairs all of whose creates have ended and been read.
     pub pairs: Vec<Pair>,
+    /// The same of creates that did not overlap. They are no pairs.
+    pub not_overlapping: Vec<Pair>,
     /// Pairs that had not when the run ended.
     pub pairs_unfinished: usize,
     pub refused: Vec<Refused>,
@@ -446,6 +474,9 @@ pub struct Report {
     answers_409: usize,
     contract_breaks: Vec<ContractBreak>,
     pairs: Vec<Pair>,
+    /// Creates made as a pair whose second request or control was not sent
+    /// while the first was open. They are in no count over the pairs.
+    not_overlapping: Vec<Pair>,
     /// 409s and 412s of creates that are in no pair.
     refused_uploads: Vec<Refused>,
     late: Vec<LateReport>,
@@ -481,19 +512,14 @@ impl Report {
         let open = natural && needs_more(&record.pairs);
         let first_300 = (open && record.pairs.len() >= SECOND_WINDOW)
             .then(|| Counts::of(&window(&record.pairs, SECOND_WINDOW)));
-        let answers_409 = record
-            .pairs
-            .iter()
-            .flat_map(Pair::attempts)
-            .chain(record.refused.iter().map(|r| &r.attempt))
-            .filter(|a| a.status == Some(409))
-            .count();
-        let unread = record
-            .pairs
-            .iter()
-            .flat_map(Pair::attempts)
-            .chain(record.refused.iter().map(|r| &r.attempt))
-            .any(|a| a.is_412_with("failed"));
+        let attempts = || {
+            let pairs = record.pairs.iter().chain(&record.not_overlapping);
+            pairs
+                .flat_map(Pair::attempts)
+                .chain(record.refused.iter().map(|r| &r.attempt))
+        };
+        let answers_409 = attempts().filter(|a| a.status == Some(409)).count();
+        let unread = attempts().any(|a| a.is_412_with("failed"));
         let late: Vec<LateReport> = record.late.iter().map(Late::report).collect();
 
         // In the forced arm the first request ends because the second did, so
@@ -502,6 +528,10 @@ impl Report {
             true => first_300.as_ref().unwrap_or(&first_100).share_rows(),
             false => Vec::new(),
         };
+        // Judged on the shares alone: no row added below answers what they
+        // leave open.
+        let contradict = rows.contains(&Row::LikeAnotherKey) && rows.contains(&Row::HeldByTheFirst);
+        let shares_decide = !rows.is_empty() && !rows.contains(&Row::NotDecided) && !contradict;
         if settings.on_gcs && answers_409 > 0 {
             rows.push(Row::ConflictOnGcs);
         }
@@ -514,15 +544,11 @@ impl Report {
             rows.push(Row::LateLanding);
         }
 
-        let contradict = rows.contains(&Row::LikeAnotherKey) && rows.contains(&Row::HeldByTheFirst);
         let decided = record.stopped == Stopped::Completed
             && !unread
             && match settings.arm {
                 Arm::Natural => {
-                    record.pairs.len() >= settings.pairs.max(FIRST_WINDOW)
-                        && !rows.is_empty()
-                        && !rows.contains(&Row::NotDecided)
-                        && !contradict
+                    record.pairs.len() >= settings.pairs.max(FIRST_WINDOW) && shares_decide
                 }
                 Arm::Forced => false,
                 Arm::Late => {
@@ -540,8 +566,10 @@ impl Report {
 
         let mut times = record.upload_times;
         times.sort_unstable();
-        let mut pairs = record.pairs;
-        pairs.sort_by_key(|p| p.second.sent_ns);
+        let (mut pairs, mut not_overlapping) = (record.pairs, record.not_overlapping);
+        for listed in [&mut pairs, &mut not_overlapping] {
+            listed.sort_by_key(|p| p.second.sent_ns);
+        }
         Report {
             version: REPORT_VERSION,
             bucket: bucket.to_string(),
@@ -574,6 +602,7 @@ impl Report {
             answers_409,
             contract_breaks: record.breaks,
             pairs,
+            not_overlapping,
             refused_uploads: record.refused,
             late,
             uploads: Uploads {
@@ -611,10 +640,11 @@ impl Report {
         if self.arm != Arm::Late.name() {
             writeln!(
                 out,
-                "pairs: {} of {} asked for, {} unfinished",
+                "pairs: {} of {} asked for, {} unfinished, {} not overlapping and not counted",
                 self.pairs.len(),
                 self.pairs_asked,
-                self.pairs_unfinished
+                self.pairs_unfinished,
+                self.not_overlapping.len()
             )?;
             for (most, counts) in [
                 (FIRST_WINDOW, Some(&self.first_100)),
@@ -649,8 +679,10 @@ impl Report {
             self.exit_code
         )?;
         writeln!(out)?;
-        for pair in &self.pairs {
-            writeln!(out, "pair {}", pair.name)?;
+        let counted = self.pairs.iter().map(|p| ("pair", p));
+        let apart = self.not_overlapping.iter().map(|p| ("not overlapping", p));
+        for (what, pair) in counted.chain(apart) {
+            writeln!(out, "{what} {}", pair.name)?;
             writeln!(out, "  control {}", pair.control_name)?;
             for (role, attempt) in ["first", "second", "control"].iter().zip(pair.attempts()) {
                 writeln!(out, "  {role:<8}{}", attempt_text(attempt))?;
@@ -719,6 +751,10 @@ fn write_counts(out: &mut String, most: usize, counts: &Counts) -> std::fmt::Res
             counts.second_ended_before_first,
         ),
         (
+            "second answered before the first ended",
+            counts.second_answered_before_first,
+        ),
+        (
             "second ended within 0.3 s of the first",
             counts.second_ended_within_300ms_of_first,
         ),
@@ -750,8 +786,9 @@ fn attempt_text(attempt: &Attempt) -> String {
         Some(read) => format!(", then read: {read}"),
         None => String::new(),
     };
+    let began = if attempt.was_sent() { "sent" } else { "called" };
     format!(
-        "sent {} ns, ended {} ns, {end}{read}",
+        "{began} {} ns, ended {} ns, {end}{read}",
         attempt.sent_ns, attempt.ended_ns
     )
 }
