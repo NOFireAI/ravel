@@ -38,8 +38,10 @@
 //! `Predicate::StreamIn` naming every matching stream. A segment with at
 //! least one matching stream is then read exactly once, under Scan, with the
 //! projected column set the selector needs; a segment with none is pruned
-//! before any Scan-phase GET. A segment is read a second time only when the
-//! memory budget refused it at a fan-out above 1 ([`fetch_log_series`]).
+//! before any Scan-phase GET. At a fan-out above 1 a segment is read a second
+//! time when the memory budget refused it, or when it was stopped because the
+//! matches of all segments together passed `max_samples`
+//! ([`fetch_log_series`]).
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -303,10 +305,15 @@ pub struct LogSeriesRequest<'a> {
     /// Closed `[start_ns, end_ns]` event-time window.
     pub window: TimeRange,
     pub erasure: &'a [ErasurePredicate],
-    /// Applied to the merged result, and to each segment's own matches while
-    /// it is decoded, so one segment stops at its first match past the limit.
+    /// Applied to the merged result. While segments are decoded it also limits
+    /// the matches of all of them together, merged or not: the segment that is
+    /// next to merge stops at its first match past what the merged ones leave
+    /// of the limit, and any other one at its first match past the limit of
+    /// the shared count (see [`fetch_log_series`]).
     pub max_samples: usize,
-    /// Applied like `max_samples`, to distinct label sets.
+    /// Applied to the distinct label sets of the merged result, and to each
+    /// segment's own while it is decoded. There is no count over the segments
+    /// that are not merged yet: a series that two of them hold is one series.
     pub max_series: usize,
     /// How many segments are read at once; 0 reads as 1.
     pub fan_out: usize,
@@ -316,9 +323,11 @@ pub struct LogSeriesRequest<'a> {
     /// limit by up to `fan_out` segments' bytes and one second read, and a
     /// query over the limit can be refused at an earlier segment than a
     /// `fan_out` of 1 refuses it at. A query whose total is within the limit is
-    /// not refused, and one whose total is over it is. The total includes the
-    /// second read of a segment the memory budget refused (see
-    /// [`fetch_log_series`]).
+    /// not refused by it, and one that no other limit or error ends first is
+    /// refused when its total is over it. The total includes second reads (see
+    /// [`fetch_log_series`]). A query that passes `max_samples` is refused
+    /// with or without them, but what they add can make this limit or
+    /// `max_s3_requests` the one it is refused by.
     pub max_bytes_scanned: ByteLimit,
     /// Checked at the same point as `max_bytes_scanned`, with the same
     /// overshoot of up to `fan_out` segments' requests and one second read.
@@ -709,6 +718,40 @@ struct SegmentSeries {
     matches_before: usize,
 }
 
+/// How many samples one call holds: merged, finished and in flight together.
+#[derive(Default)]
+struct HeldSamples {
+    now: AtomicUsize,
+    #[cfg(test)]
+    peak: AtomicUsize,
+}
+
+impl HeldSamples {
+    fn get(&self) -> usize {
+        self.now.load(Ordering::Relaxed)
+    }
+
+    fn add_one(&self) {
+        let _before = self.now.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.peak.fetch_max(_before + 1, Ordering::Relaxed);
+    }
+
+    /// Drops `matches` and takes its samples out of the count.
+    fn discard(&self, matches: SegmentMatches) {
+        self.now.fetch_sub(matches.records, Ordering::Relaxed);
+    }
+}
+
+/// How far the merge has got.
+#[derive(Clone, Copy, Default)]
+struct MergeProgress {
+    /// How many segments are merged, which is the index of the next one.
+    segments: usize,
+    /// How many samples they had.
+    samples: usize,
+}
+
 /// One segment's matching samples by series, in first-match order.
 #[derive(Default)]
 struct SegmentMatches {
@@ -718,14 +761,18 @@ struct SegmentMatches {
 }
 
 impl SegmentMatches {
-    /// Adds one matching record. Fails at the first record that takes this
-    /// segment alone past a limit; what was added before it, and the series it
-    /// opened, stay for [`MergedMatches::merge`] to judge.
+    /// Adds one matching record and counts it in `held`. Fails at the first
+    /// record that takes this segment past `max_series` by itself, or past
+    /// `samples_left`, what the merged segments leave of `max_samples`. What was
+    /// added before it, and the series it opened, stay for
+    /// [`MergedMatches::merge`] to judge.
     fn push(
         &mut self,
         labels: LabelSet,
         sample: Sample,
         req: &LogSeriesRequest<'_>,
+        samples_left: usize,
+        held: &HeldSamples,
     ) -> Result<(), LogSeriesError> {
         let key = labels.iter().fold(Vec::new(), |mut acc, l| {
             acc.extend_from_slice(l.name.as_bytes());
@@ -756,9 +803,10 @@ impl SegmentMatches {
         };
         self.series[at].samples.push(sample);
         self.records += 1;
-        if self.records > req.max_samples {
+        held.add_one();
+        if self.records > samples_left {
             return Err(LogSeriesError::SamplesExceeded {
-                count: self.records,
+                count: req.max_samples.saturating_add(1),
                 max: req.max_samples,
             });
         }
@@ -825,6 +873,9 @@ struct SegmentOutcome {
     blocks_scanned: u64,
     blocks_total: u64,
     failure: Option<LogSeriesError>,
+    /// The segment gave up its matches because all segments together passed
+    /// `max_samples` before its turn to merge. It has to be read again.
+    stopped: bool,
 }
 
 impl SegmentOutcome {
@@ -854,8 +905,9 @@ struct SegmentReader<'a> {
     severity_post: Vec<&'a LabelMatcher>,
     columns: ColumnSelection,
     stream_labels: Mutex<StreamLabelCache>,
-    /// How many segments are merged.
-    merged: watch::Sender<usize>,
+    /// Changes only while no segment's future is being polled.
+    merged: watch::Sender<MergeProgress>,
+    held: HeldSamples,
     /// How many started segments are neither finished nor waiting for
     /// `merged`. Only these can hold object bytes or issue a GET.
     running: AtomicUsize,
@@ -904,7 +956,8 @@ impl<'a> SegmentReader<'a> {
             severity_post: severity_postfilters(req.matchers, severity_eq.map(|(i, _)| i)),
             columns,
             stream_labels: Mutex::new(StreamLabelCache::default()),
-            merged: watch::Sender::new(0),
+            merged: watch::Sender::new(MergeProgress::default()),
+            held: HeldSamples::default(),
             running: AtomicUsize::new(0),
         }
     }
@@ -927,6 +980,9 @@ impl<'a> SegmentReader<'a> {
     async fn read(&self, seg_idx: usize, seg_ref: &SegmentRef) -> SegmentOutcome {
         let mut out = SegmentOutcome::default();
         out.failure = self.read_into(seg_idx, seg_ref, &mut out).await.err();
+        if out.stopped {
+            self.held.discard(std::mem::take(&mut out.matches));
+        }
         out
     }
 
@@ -962,7 +1018,7 @@ impl<'a> SegmentReader<'a> {
             let _ = self
                 .merged
                 .subscribe()
-                .wait_for(|merged| *merged >= seg_idx)
+                .wait_for(|merged| merged.segments >= seg_idx)
                 .await;
             self.running.fetch_add(1, Ordering::Relaxed);
             let cache = self.stream_labels();
@@ -1074,6 +1130,10 @@ impl<'a> SegmentReader<'a> {
             // over the merged resource + scope + record view, run before any
             // record is counted into a series.
             retain_unerased_log_records(&mut records, req.erasure)?;
+            // Nothing is awaited until the block is done, so this stays current.
+            let merged = *self.merged.borrow();
+            let is_next = merged.segments == seg_idx;
+            let samples_left = req.max_samples.saturating_sub(merged.samples);
             for record in &records {
                 if !self
                     .severity_post
@@ -1084,6 +1144,10 @@ impl<'a> SegmentReader<'a> {
                 }
                 if !body_matches(&self.body_ms, &record.body) {
                     continue;
+                }
+                if !is_next && self.held.get() >= req.max_samples {
+                    out.stopped = true;
+                    return Ok(());
                 }
 
                 // Every record surviving `Predicate::StreamIn` names a
@@ -1106,6 +1170,8 @@ impl<'a> SegmentReader<'a> {
                         value,
                     },
                     req,
+                    samples_left,
+                    &self.held,
                 )?;
             }
         }
@@ -1157,23 +1223,40 @@ async fn drain<F: Future<Output = SegmentOutcome>>(
 ///
 /// # Memory
 ///
-/// Alive at once: the merged samples (at most `max_samples`), the label sets
-/// and attribute blobs of the distinct streams seen, and up to `fan_out`
-/// segments. A segment being read holds its fetched object bytes, one decoded
-/// block and its matches so far; one that waits for its turn to merge holds
-/// its matches only. A segment's matches stop at `max_samples + 1` samples or
-/// `max_series + 1` series.
+/// Alive at once: the merged samples, the label sets and attribute blobs of
+/// the distinct streams seen, and up to `fan_out` segments. A segment being
+/// read holds its fetched object bytes, one decoded block and its matches so
+/// far; one that waits for its turn to merge holds its matches only.
+///
+/// At most `2 * max_samples + 1` samples are held at once, merged, finished and
+/// in flight together, at any `fan_out`. A segment that is not next to merge
+/// adds a match only while fewer than `max_samples` are held in total, so those
+/// segments hold at most `max_samples` together. The merged samples are at most
+/// `max_samples` too, and the segment that is next to merge stops at the first
+/// match that takes it past what they leave of the limit, or at its next match
+/// if it was past that when its turn came. At a `fan_out` of 1 there are no
+/// other segments and the bound is `max_samples + 1`. It counts samples, not
+/// the spare capacity of their vectors.
+///
+/// Series have no such shared bound: each segment in flight holds up to
+/// `max_series + 1` label sets of its own beside the merged ones.
 ///
 /// The object bytes are reserved against the fetcher's memory budget, which
-/// refuses a reservation that does not fit and does not wait. When a segment
-/// that was read at a `fan_out` above 1 was refused, this starts no further
-/// segment at its turn, waits until the ones in flight hold no object bytes,
-/// and reads the refused one again alone. From there on segments are read one
-/// at a time, and only the refused ones a second time. So
-/// [`LogFetchError::FetchMemoryExhausted`] is returned when one segment read
-/// alone does not fit beside what others hold of the budget. A second read
-/// starts over: the GETs it repeats, their bytes and a repeated open are
-/// counted in `accounting` again, so both accounting limits include them.
+/// refuses a reservation that does not fit and does not wait.
+///
+/// # Second reads
+///
+/// At a `fan_out` above 1 a segment can be refused by the memory budget, or
+/// stopped by the shared sample count before its turn to merge. At the turn of
+/// the first such segment this starts no further one, waits until the ones in
+/// flight hold no object bytes, and reads it again alone. From there on
+/// segments are read one at a time, and only the refused and the stopped ones a
+/// second time. So [`LogFetchError::FetchMemoryExhausted`] is returned when one
+/// segment read alone does not fit beside what others hold of the budget, and
+/// [`LogSeriesError::SamplesExceeded`] for the record that trips it at a
+/// `fan_out` of 1. A second read starts over: the GETs it repeats, their bytes
+/// and a repeated open are counted in `accounting` again, so both accounting
+/// limits include them.
 pub async fn fetch_log_series(
     fetcher: &LogSegmentFetcher,
     tenant_hash: TenantHash,
@@ -1182,6 +1265,15 @@ pub async fn fetch_log_series(
     accounting: &PhaseAccounting,
 ) -> Result<LogSeriesOutput, LogSeriesError> {
     let reader = SegmentReader::new(fetcher, tenant_hash, req, accounting);
+    fetch_segments(&reader, segments).await
+}
+
+/// [`fetch_log_series`] with a reader that no segment was read with yet.
+async fn fetch_segments(
+    reader: &SegmentReader<'_>,
+    segments: &[SegmentRef],
+) -> Result<LogSeriesOutput, LogSeriesError> {
+    let req = reader.req;
     let mut fan_out = req.fan_out.max(1);
 
     let mut merged = MergedMatches::default();
@@ -1215,10 +1307,12 @@ pub async fn fetch_log_series(
         let Some(mut segment) = next else {
             break;
         };
-        if segment.refused_memory() && seg_idx < started_wide {
+        // A segment read alone is next to merge, so it is not stopped.
+        if segment.stopped || (segment.refused_memory() && seg_idx < started_wide) {
+            reader.held.discard(std::mem::take(&mut segment.matches));
             if fan_out > 1 {
                 fan_out = 1;
-                finished = drain(&reader, &mut in_flight).await;
+                finished = drain(reader, &mut in_flight).await;
             }
             // `in_flight` is not polled during this read, and nothing in it is
             // running, so the read has this query's share of the budget alone.
@@ -1237,13 +1331,16 @@ pub async fn fetch_log_series(
         blocks_scanned += segment.blocks_scanned;
         blocks_total += segment.blocks_total;
         seg_idx += 1;
-        reader.merged.send_replace(seg_idx);
+        reader.merged.send_replace(MergeProgress {
+            segments: seg_idx,
+            samples: merged.records,
+        });
 
         // A pruned segment that read its stream directory is checked too:
         // otherwise whether the spend of the last ones counts would depend on
         // how far they had got when an earlier segment was merged.
         if segment.read {
-            let spent = accounting.snapshot().pooled();
+            let spent = reader.accounting.snapshot().pooled();
             if let Some(err) = bytes_scanned_exceeded(spent.total_s3_bytes(), req.max_bytes_scanned)
             {
                 return Err(err);
