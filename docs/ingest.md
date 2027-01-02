@@ -2155,6 +2155,18 @@ for. The gauge, its configured ceiling, and the shed counter render on
 `/metrics` as `ravel_ingest_buffer_bytes`, `ravel_ingest_buffer_bytes_limit`,
 and `ravel_ingest_buffer_shed_total`.
 
+A scrape sees the gauge only at that moment, so the budget also keeps a
+high-water mark that every charge raises
+(`IngestByteBudget::take_recent_peak`). Once a second a task of the server
+(`services/ravel-server/src/ingest_buffer_watch.rs`) takes the mark, which
+starts again from what is held then, and
+`ravel_ingest_buffer_bytes_peak_1m` is the largest of the last 60 marks and of
+the one not taken yet. The same task reads the shed counter and writes one WARN
+line when refusals start and one INFO line when 10 s have passed with none. Both
+times are right to within one tick. The
+[observability guide](guides/observability.md#refused-writes-in-the-log) has
+their fields.
+
 One charge is taken by a flush rather than a request. A log flush that extracts
 declared body paths charges the cells it builds while it encodes, on top of the
 ceiling if they do not fit ("Declared body paths" above).

@@ -4,8 +4,8 @@ Status: Proposed (2026-12-30). Issue #5567, part of epic #5329. The number is
 the issue number. It changes no persistent format, no object key, no commit
 protocol and no rule of the PUT retry loops. When its defaults move it adds
 amendments to ADR-0069, ADR-2614, ADR-2708, ADR-3718, ADR-4314 and ADR-5361,
-listed under "Changes to other ADRs".
-Amends: none
+listed under "Changes to other ADRs" with the one to ADR-1692 that has landed.
+Amends: ADR-1692 (decisions 3, 5 and 6, and Consequences)
 
 The measurements and most line citations are from before PR #5678 (issue
 #5664). Until that change a flush gave up after five store calls. It now
@@ -742,8 +742,8 @@ are updated in the same change: ADR-4314 names it as a signal for a user's
 own scaler (`docs/adrs/4314-operator-autoscaling.md:69-73`), and the Grafana
 dashboard plots it against the limit
 (`deploy/grafana/dashboards-standalone/ravel.json:372`). The changelog says
-that a threshold on it fires later. The series below are new with this ADR;
-all but the last have landed (tasks 1a, 1b and 7a).
+that a threshold on it fires later. The series below are new with this ADR,
+and all have landed (tasks 1a, 1b, 7a and 7b).
 
 | Series | Type | Meaning | Where |
 |---|---|---|---|
@@ -751,7 +751,7 @@ all but the last have landed (tasks 1a, 1b and 7a).
 | `ravel_ingest_flush_store_requests_total{signal,put}` | counter | Every HTTP request sent inside a flush's store calls; `put` is `data` or `commit`. It is a count of requests and nothing is derived from it by subtraction. For `commit` the scope is the call ingest awaits, `publish_deferring_evidence`, so it includes the read-back GET that follows an `AlreadyExists` (`crates/ravel-commit/src/publish.rs:133-135`, `:231-239`), which is the path a 5xx whose write was applied takes. On S3 and Azure a create that settles a conflict with a HEAD counts 2 (`crates/ravel-object-store/src/s3/connector.rs:54-65`) | a `RequestTally` scope at the six call sites, awaited in place in the flush task (`crates/ravel-object-store/src/request_tally.rs:96-125`) |
 | `ravel_ingest_shard_open_flushes{signal,shard}`, `ravel_ingest_flush_permits{signal}` | gauges | Flushes spawned and not ended on a shard, and the permits a shard of that router has. Both also carry `mode`, as every per-shard series does | the count is the one the shard actors already kept for `--max-queued-flushes`, and the permits come from the router's resolved configuration; one series for each shard index in use, which is `--shards` and any higher index of a tenant resharded above it (`docs/guides/observability.md:438-460`) |
 | `ravel_ingest_unwritten_oldest_seconds{signal}` | gauge | Age of the oldest row, of a buffered or a strict write, in an open buffer or in a flush that has not ended; 0 when there is none | each shard actor publishes the least arrival time over its open buffers and its flushes that have not ended, and keeps one arrival for each flush until the task is reaped (`crates/ravel-ingest/src/unwritten_age.rs`). The router takes the age when it is asked. It can be too old by one flush tick, and a row still in a shard's channel is not in it |
-| `ravel_ingest_buffer_bytes_peak_1m` | gauge | Highest reading of `ravel_ingest_buffer_bytes` in the last 60 s | the budget keeps a second high-water mark that `note_peak` raises (`budget.rs:238-241`); a 1 s ticker in the server takes it, resets it to the current gauge, and exports the largest of the last 60 values |
+| `ravel_ingest_buffer_bytes_peak_1m` | gauge | Highest reading of `ravel_ingest_buffer_bytes` in the last 60 s | the budget keeps a second high-water mark that every charge raises (`IngestByteBudget::take_recent_peak`). A 1 s ticker in the server takes it, which starts it again from the current gauge (`services/ravel-server/src/ingest_buffer_watch.rs`). The series is the largest of the last 60 marks taken and of the one not taken yet, so in the first 60 s it is the peak since start. It carries `mode`, as the gauge does |
 
 Retries inside the store client are read from the connector's own mark: the
 count of `ravel_store_attempt_seconds{sent="retry"}`, and
@@ -771,12 +771,14 @@ split by PUT.
 **Logs.** The `requests` field of the two flush lines below is the same
 tally as the counter, with the same contents.
 
-- `WARN ingest buffer refusing requests`, when `try_charge` refuses after
-  10 s with no refusal: the gauge, the ceiling, the unwritten rows by
-  signal, open flushes by shard, the oldest unwritten age.
-  `INFO ingest buffer refusals ended`, when 10 s pass with none: how many
-  were refused and for how long. The server writes no line for a refusal
-  today.
+- `WARN ingest buffer refusing requests`, at the first tick of that 1 s ticker
+  that sees a refusal after 10 s with none: how many were refused since the
+  tick before, the gauge, the mark the tick took, the ceiling, and for each
+  signal the unwritten rows, the open flushes by shard and the oldest unwritten
+  age. `INFO ingest buffer refusals ended`, at the first tick 10 s after the
+  last that saw one: how many were refused and for how long. The ticker reads
+  the budget's count of refusals, and the call that refuses writes neither, so
+  both times are right to within one tick.
 - `INFO flush upload slow`, when a flush store call returns after 1 s or
   more: signal, shard, tenant hash, `writer_seq`, `put`, `open_ms`,
   `requests`, outcome. At most 20 a second for a signal; the rest are
@@ -1487,7 +1489,8 @@ No Accepted text is edited in place. Each change is an amendment section
 at the end of the other ADR, with its marker, and the earlier text it
 changes gets an inline pointer to that section (`docs/adrs/README.md`,
 "Amending an ADR"). Each lands in the pull request that moves the default
-it describes.
+it describes, except the one to ADR-1692, which moves no default and landed
+with task 7b.
 
 | ADR | Task | What the amendment says | Marker |
 |---|---|---|---|
@@ -1495,6 +1498,7 @@ it describes.
 | ADR-0069, decision 1 | 10 | Its text says the charge "refunds on flush completion or error", which stays true. The amendment adds that for a logs router with 16 permits or more the refund is by shard piece | `amendment-applies: none`, with the reason that it adds a decision and retires no wording |
 | ADR-2614 | 10 | Its text says the charge "is cloned into every shard message and refunded when the flush holding the bytes completes or fails" (`docs/adrs/2614-loader-memory-typed-columnar-batch-and-byte-budget.md:186-188`). Under `ShardPiece` a caller's charge is split and not cloned | `amendment-applies` naming that section, with a pointer |
 | ADR-5361, Consequences | 10 | The loss window has a limit in bytes, the ceiling, and this ADR states it | `amendment-applies` naming Consequences, with a pointer |
+| ADR-1692, decisions 3, 5 and 6, and Consequences | 7b, landed | The per-shard family has a seventh series, `ravel_ingest_shard_open_flushes` of task 7a, so 84 series at the defaults where the text says 72. Two shard generations at one index are not summed for it: the last writer wins (issue #6013) | `amendment-applies` naming the sections, and `amendment-supersedes` for the two size figures, with pointers |
 | ADR-4314 | 10 | What `ravel_ingest_buffer_bytes` counts as a scaler signal on a server that ingests logs | `amendment-applies` naming the section that lists the signal, with a pointer |
 | ADR-2708, the flush slots section | 11 | The logs default is 16, and 8 under `--store-scheduling`; metrics and spans keep 8 | `amendment-applies` naming the sections that state 8 for all signals, with a pointer |
 | ADR-3718, "D3 replaced: the flags" | 11 | A router's limit is still its shard count times its queue cap, but the logs router's queue cap is now 16 by default, so the sentence "At the default `--shards 4` the bound is 32" holds for metrics and spans and is 64 for logs, when `--ingest-hold-queued-flushes` is unset. The amendment says that the flag still replaces every router's bound, and that logs then keeps 8 permits unless the value is at least shards x max(`--max-queued-flushes`, 16). It carries gate K's figures | `amendment-supersedes` for that sentence and `amendment-applies` naming the section, with a pointer |
@@ -1539,6 +1543,7 @@ has moved: the new rule applies only when the hidden flag
 `--ingest-budget-refund piece` is given. Task 1b has landed: the counter
 `ravel_ingest_flush_store_requests_total` (#5998) and the two log lines,
 `flush upload slow` and `flush committed` (#6005). Task 7a has landed (#6009).
+Task 7b has landed (#6014).
 
 | # | Task | Acceptance tests |
 |---|---|---|
@@ -1550,7 +1555,7 @@ has moved: the new rule applies only when the hidden flag
 | 4 | Permits resolved for logs and for the other signals, `--max-inflight-flushes-logs` (logs default still 8), the startup line with the hold override and bounds, the two WARN cases of decision 1 | B1 |
 | 5 | Fixtures for the pair of decisions and for what is not claimed | C2, C2a, C2a8, C3, C4, C5 |
 | 6 | Fast-failure and no-answer fixtures: no flush is abandoned at either permit count, and the PUT calls are counted. The ride-out itself is already pinned by the tests of PR #5678 | FF0, FF1, FF2 |
-| 7a | Open flushes by shard, permits by signal, the oldest unwritten age. Needs tasks 1b and 2, not task 3 | E4, E4r, E5, inside the request-rule run of T1 |
+| 7a | Open flushes by shard, permits by signal, the oldest unwritten age. Needs tasks 1b and 2, not task 3 | E4, E4r, E5, inside the request-rule run of T1. E4 reads 9 open flushes on the stalled shard: seven fill the tenant's share, and two more start at the object backstop |
 | 7b | The 60 s peak and the refusal lines. Needs tasks 2 and 7a | E6, E6r, E7 |
 | 7c | The documents that depend on no default and on no gate: the crash bound, the expression, who can set the ceiling, the section on recognising a store fault, the sender queue | E8 |
 | 8 | Operator field for the refund rule, and the rule for removing the flag in `docs/guides/kubernetes.md` | O1 |
@@ -1656,7 +1661,9 @@ The other fixtures store the object after the hold.
   whose data object is absent. A code read on issue #5747 covers the other
   readers, with no test behind it.
 - Whether the server writes a log line for a refusal on every transport
-  today. No log call was found at the refusal sites that were searched.
+  today. No log call was found at the refusal sites that were searched. The
+  pair of lines of task 7b does not depend on it: it reads the one count that
+  every refusal for the ceiling adds to.
 
 - Some fixture figures. Not checked against a build are those for 16 permits,
   other than today's C5 run; those of C4; and those of C2, C2a, C2a8, C3 and

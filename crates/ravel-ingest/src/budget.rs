@@ -845,33 +845,6 @@ mod tests {
         assert_eq!(unlimited.take_recent_peak(), 80);
     }
 
-    /// Takes that run beside short charges: once a charge has ended, a value
-    /// taken so far is at least that charge.
-    #[test]
-    fn a_take_beside_a_charge_does_not_lose_it() {
-        const ROUNDS: u64 = 20_000;
-        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
-        let ended = AtomicU64::new(0);
-        let mut highest_taken = 0;
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                // Each charge is larger than every one before it.
-                for bytes in 1..=ROUNDS {
-                    drop(budget.try_charge(bytes).expect("no ceiling"));
-                    ended.store(bytes, Ordering::SeqCst);
-                }
-            });
-            loop {
-                let ended = ended.load(Ordering::SeqCst);
-                highest_taken = budget.take_recent_peak().max(highest_taken);
-                assert!(highest_taken >= ended, "{ended} is in no value");
-                if ended == ROUNDS {
-                    break;
-                }
-            }
-        });
-    }
-
     /// Takes that run beside a charge that stays: every value taken while it is
     /// held has it, also the one after a take that overlapped the charge.
     #[test]

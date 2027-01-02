@@ -313,6 +313,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_pending_strict_acks` | Gauge. Strict ingest requests holding a pending-ack permit until their durability acknowledgement, process-wide (`mode` label only). |
 | `ravel_ingest_pending_ack_shed_total` | Strict ingest writes refused by the process-wide pending strict-acknowledgement ceiling (`--max-pending-strict-acks`), `mode` label only. |
 | `ravel_ingest_buffer_bytes` | Gauge. Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state, plus the [declared body-path](operations/configuration.md#declared-log-body-paths) columns of the log flushes being encoded. That last part is never refused, so it can take the gauge past `ravel_ingest_buffer_bytes_limit`; new writes are then shed until the encode ends (`mode` label only). |
+| `ravel_ingest_buffer_bytes_peak_1m` | Gauge. The highest value of `ravel_ingest_buffer_bytes` in the last 60 s (`mode` label only). It includes a charge that came and went between two scrapes, which the gauge does not show. Once a second the server takes the highest value since it last did so and keeps the last 60. In the first 60 s of the process this is the highest value since start. |
 | `ravel_ingest_buffer_bytes_limit` | Gauge. Configured ingest buffer byte budget ceiling (`--max-ingest-buffer-bytes`), where `0` means unlimited (`mode` label only). |
 | `ravel_ingest_buffer_shed_total` | Ingest requests shed before buffering by the process-wide ingest byte budget ceiling (`--max-ingest-buffer-bytes`), `mode` label only. |
 
@@ -418,6 +419,52 @@ whose commit record landed with the reply lost.
 | `deferred_ms` | How long before the flush opened it was first refused a slot (`ravel_ingest_flush_trigger_deferred_total`), or 0 when it was not refused. |
 | `seal_to_commit_ms` | From the moment the flush took the buffer to the published commit record. It is too short, down to 0, when the clock went back. It includes the wait for a permit, the encode and every retry. |
 | `data_requests`, `commit_requests` | HTTP requests of each store call, summed over the attempts of this flush. |
+
+#### Refused writes in the log
+
+When an ingest request does not fit in the ingest buffer
+(`--max-ingest-buffer-bytes`), the server refuses it with HTTP 429 (gRPC
+`RESOURCE_EXHAUSTED`) and adds 1 to `ravel_ingest_buffer_shed_total`. On OTAP,
+where one stream carries many batches, each refused batch adds 1. The log has
+one pair of lines for each period of refusals, and not a line for each request.
+Both have the `tracing` target `ravel_server::ingest_buffer_watch` and show at
+the default level `info`. Neither names a tenant or an object key.
+
+`ingest buffer refusing requests`, at `WARN`, starts a period. A task that
+reads the counter once a second writes it when it sees a new refusal and saw
+none in the 10 s before.
+
+| Field | Meaning |
+|---|---|
+| `refused` | Requests refused since the tick before. |
+| `buffer_bytes`, `limit_bytes` | `ravel_ingest_buffer_bytes` at this tick, and its limit. |
+| `buffer_peak_bytes` | The highest value of `ravel_ingest_buffer_bytes` since the tick before. |
+| `metrics_unwritten_rows`, `logs_unwritten_rows`, `spans_unwritten_rows` | `ravel_ingest_acknowledged_rows_unwritten` of that signal. |
+| `metrics_open_flushes`, `logs_open_flushes`, `spans_open_flushes` | `ravel_ingest_shard_open_flushes` of that signal, as `shard:flushes` with commas between: `0:1,2:9` is one on shard 0 and nine on shard 2. Shards with none are left out, and `none` says that no shard has one. |
+| `metrics_oldest_unwritten_ms`, `logs_oldest_unwritten_ms`, `spans_oldest_unwritten_ms` | `ravel_ingest_unwritten_oldest_seconds` of that signal, in milliseconds. |
+
+`ingest buffer refusals ended`, at `INFO`, ends the period, at the first tick
+that comes 10 s or more after the last tick that saw a refusal.
+
+| Field | Meaning |
+|---|---|
+| `refused` | Requests refused in the whole period. |
+| `duration_ms` | From the first tick that saw a refusal to the last one that did. It is 0 when one tick saw them all. |
+
+How to read them:
+
+- The times are those of a tick and not of a refusal. The start of a period and
+  `duration_ms` are right to within one tick, 1 s, unless the process itself
+  stalls and the tick comes late.
+- Refusals less than 10 s apart are one period, so a buffer that fills again
+  every few seconds writes one pair.
+- The buffer can have drained between the refusal and the tick. Then
+  `buffer_bytes` is low and `buffer_peak_bytes` is near `limit_bytes`. When both
+  are well under the limit, a request was refused because it is large itself.
+- One shard with many more open flushes than the others, and a high age for that
+  signal, is a shard whose flushes do not end: see
+  [Find a stalled shard](#find-a-stalled-shard).
+- A process that stops inside a period does not write the second line.
 
 #### The writer clock-lag alert
 
@@ -621,10 +668,11 @@ shard stands there, suspect the object store and not one shard.
 The age is taken at the scrape, from an arrival that each shard publishes:
 
 - Unless the clock steps back, it can be too old but not too young. A shard
-  looks for its oldest row again at each flush tick (200 ms, or a quarter of `--max-flush-delay` when that is
-  shorter, but not under 25 ms), so a row written since the last tick can still
-  be the one it names. A shard that is busy ticks late. On metrics, a flush that
-  checks an earlier abandoned commit after its own counts until that check ends.
+  looks for its oldest row again at each flush tick (200 ms, or a quarter of
+  `--max-flush-delay` when that is shorter, but not under 25 ms), so a row
+  written since the last tick can still be the one it names. A shard that is
+  busy ticks late. On metrics, a flush that checks an earlier abandoned commit
+  after its own counts until that check ends.
 - A row that waits in a shard's channel is not in the age yet.
   `ravel_ingest_shard_queue_depth` shows those writes.
 - When a flush task panics, its shard actor dies. The age then keeps the oldest
