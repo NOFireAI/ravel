@@ -59,6 +59,7 @@ use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::TenantPutAttribution;
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
+use crate::flush_log::SlowLineLimiter;
 use crate::flush_requests::{FlushPut, FlushStoreRequestCounters, FlushStoreRequestsSnapshot};
 use crate::generation::HandBackReason;
 
@@ -102,6 +103,21 @@ pub enum FlushTrigger {
     /// decision 2). Raised by all three shard actors.
     Arrival,
     Manual,
+}
+
+impl FlushTrigger {
+    /// The trigger's name in a log line, as the `ravel_ingest_data_puts_*`
+    /// series spell it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FlushTrigger::Size => "size",
+            FlushTrigger::Age => "age",
+            FlushTrigger::AgeAdaptive => "age_adaptive",
+            FlushTrigger::AgeFloor => "age_floor",
+            FlushTrigger::Arrival => "arrival",
+            FlushTrigger::Manual => "manual",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -502,6 +518,9 @@ pub struct IngestMetrics {
     /// HTTP requests of the flushes' data and commit calls (ADR-5567 task 1b),
     /// added when a call ends.
     flush_store_requests: FlushStoreRequestCounters,
+    /// Not a metric: the limit on the `flush upload slow` lines, kept here
+    /// because every shard actor of the router shares this value.
+    slow_lines: SlowLineLimiter,
 }
 
 /// Accumulator behind [`IngestMetrics::shard_skew`], one per shard. Each field
@@ -1222,6 +1241,11 @@ impl IngestMetrics {
     /// requests.
     pub(crate) fn record_flush_store_requests(&self, put: FlushPut, requests: u64) {
         self.flush_store_requests.record(put, requests);
+    }
+
+    /// The limit on this router's `flush upload slow` lines.
+    pub(crate) fn slow_lines(&self) -> &SlowLineLimiter {
+        &self.slow_lines
     }
 
     pub(crate) fn record_put_retry(&self) {
