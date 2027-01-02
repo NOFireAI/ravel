@@ -3005,7 +3005,7 @@ the server, in this order:
 |---|---|---|
 | 1. `ravel_ingest_unwritten_oldest_seconds`, by `signal` | At most the delay that opens the flush, plus one flush: about 2 s for a busy tenant, about 40 s for a small buffer, and up to about an hour with `--idle-flush-byte-floor` set | Rises by 1 s each second, past that delay |
 | 2. `ravel_ingest_shard_open_flushes`, by `signal` and `shard`, beside `ravel_ingest_flush_permits` | Goes up and down as flushes end. A busy shard can reach the permits | Stays near the permits or above them: on every shard when the whole store is slow, on one shard when only its flushes hang |
-| 3. `rate(ravel_ingest_flush_trigger_deferred_total[1m])`, together with the store's latency, `ravel_store_latency_seconds{op="put"}` | The latency is as usual. The rate is 0 or steady: a busy server defers some triggers | Both rise. When only the rate rises, the PUTs are not the cause: compare the input with the permits |
+| 3. `rate(ravel_ingest_flush_trigger_deferred_total[1m])`, together with the store's latency, `ravel_store_latency_seconds{op="put"}` | The latency is as usual. The rate is 0 or steady: a busy server defers some triggers | Both rise. When only the rate rises and flushes still end, the PUTs are not the cause: compare the input with the permits |
 | 4. `ravel_store_attempt_seconds{op="put"}`, by `sent` | Nearly all of it under `sent="first"`, in the buckets that are usual for this store | `first` moves to the high buckets, and the count under `retry` rises |
 | 5. `ravel_ingest_buffer_bytes_peak_1m` against `ravel_ingest_buffer_bytes_limit` | Well below the limit | Climbs to the limit. Then the server refuses writes, and `ravel_ingest_buffer_shed_total` rises |
 
@@ -3016,7 +3016,8 @@ Four limits of these readings:
   `--ingest-hold-max-wait`, and counts it on
   `ravel_ingest_head_hold_total{outcome="refused"}`.
 - A request or a call is in a store histogram only after it ends. While every
-  PUT hangs, the first two rows show it and the fourth does not yet.
+  PUT hangs, the first two rows show it, and the histograms of the third and
+  the fourth do not yet.
 - Both store histograms cover every PUT of the process and not only ingest. In
   `--mode all` those of compaction are in them too.
 - The peak includes rows that are stored already
@@ -3047,7 +3048,8 @@ kinds of store call, and neither of those two shows them:
 
 So a long `total` with every named phase as usual points at the fence. One more
 wait reads the same and is not a store call: a flush that gets its permit while
-the view of `sys/compat` is stale waits until a read of that record succeeds.
+the view of `sys/compat` is stale waits until a read of that record succeeds or
+its deadline is near.
 
 `ravel_ingest_flush_phase_seconds` exists for logs only. For both calls on all
 three signals, read `ravel_store_attempt_seconds` by `op`. It times every
