@@ -3013,36 +3013,51 @@ async fn a_memory_budget_shared_with_another_holder_answers() {
     }
 }
 
-/// The reads stay one at a time after a refusal even when the whole budget is
-/// free again, so it is the fetch and not the budget that holds them back.
+/// From the second read of the first refused segment on, one segment is in
+/// flight, although the whole budget is free again by then: it is the fetch and
+/// not the budget that holds the others back.
 #[tokio::test]
 async fn one_segment_is_in_flight_after_a_memory_refusal() {
     let mem = Arc::new(MemoryStore::new());
-    let refs = equal_segments(&mem, 16).await;
+    let refs = equal_segments(&mem, 32).await;
     let largest = largest_object(&refs);
     let matchers = lines_matchers();
-    for release in RELEASES {
-        let budget = Arc::new(MemoryBudget::new(64 * largest));
-        let other = budget.reserve(63 * largest).expect("reserve");
-        let (fetcher, gate, _) = held_fetcher(&mem, FaultPlan::empty());
-        let fetcher = fetcher.with_memory_budget(Arc::clone(&budget));
-        let req = LogSeriesRequest {
-            fan_out: 8,
-            ..lines_request(&matchers, full_window())
-        };
-        let accounting = PhaseAccounting::new();
-        let mut fetch =
-            std::pin::pin!(fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting));
-        assert!(settle(&mut fetch.as_mut()).await.is_pending());
-        assert_eq!(budget.accounted_refusals(), 7);
-        drop(other);
+    for room in [1usize, 3] {
+        for release in RELEASES {
+            let case = format!("room {room}, {release:?}");
+            let budget = Arc::new(MemoryBudget::new(64 * largest));
+            let other = budget
+                .reserve((64 - room as u64) * largest)
+                .expect("reserve");
+            let (fetcher, gate, _) = held_fetcher(&mem, FaultPlan::empty());
+            let fetcher = fetcher.with_memory_budget(Arc::clone(&budget));
+            let req = LogSeriesRequest {
+                fan_out: 8,
+                ..lines_request(&matchers, full_window())
+            };
+            let accounting = PhaseAccounting::new();
+            let mut fetch =
+                std::pin::pin!(fetch_log_series(&fetcher, TENANT, &refs, &req, &accounting));
+            assert!(settle(&mut fetch.as_mut()).await.is_pending());
+            assert_eq!(budget.accounted_refusals(), 8 - room as u64, "{case}");
+            drop(other);
 
-        let (out, steps) = drive(fetch, &gate, release).await;
-        assert_eq!(out.expect("fetch_log_series").records_scanned, 64);
-        let open: BTreeSet<usize> = steps.iter().map(|(held, _)| held.len()).collect();
-        assert_eq!(open, BTreeSet::from([1]), "{release:?}");
-        assert_eq!(gets_by_key(&steps), each_segment(16, 2), "{release:?}");
-        assert_eq!(budget.accounted_refusals(), 7, "{release:?}");
+            let (out, steps) = drive(fetch, &gate, release).await;
+            assert_eq!(out.expect("fetch_log_series").records_scanned, 128);
+            let second_read = steps
+                .iter()
+                .position(|(held, _)| held.contains(&segment_key(room)))
+                .expect("the first refused segment is read again");
+            assert_eq!(steps[0].0.len(), room, "{case}");
+            let open: Vec<usize> = steps[second_read..]
+                .iter()
+                .map(|(held, _)| held.len())
+                .collect();
+            assert!(open.len() > 2 * 16, "{case}: most segments come after it");
+            assert!(open.iter().all(|n| *n == 1), "{case}: {open:?}");
+            assert_eq!(gets_by_key(&steps), each_segment(32, 2), "{case}");
+            assert_eq!(budget.accounted_refusals(), 8 - room as u64, "{case}");
+        }
     }
 }
 

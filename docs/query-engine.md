@@ -120,29 +120,30 @@ log segments at once (`fetch_log_series`), and so does a `match[]` log
 selector on the series and label endpoints. Segments can finish in any order;
 their results are merged in snapshot order, so the samples, the counters and
 which failing segment's error is reported do not depend on the fan-out. The
-deadline, the byte and request budgets and what is already reserved of
-the memory budget below are the exceptions: they can refuse a query at a different segment. A finished
-segment keeps its place in the fan-out until it is merged. A decoded segment
-keeps only its matching samples while it waits, and it stops decoding at its
-first match past `max_samples` or `max_series`. Each object being read
-reserves its bytes against the process memory budget, which refuses a read
-that does not fit instead of waiting. When a segment of a fan-out above 1 was
-refused, the selector starts no further segment once that segment is next to
-merge, lets the reads in flight finish, and reads the refused one again with no
-other read of this query in flight. A segment that waits for an earlier one to
-merge, because it holds a stream attribute blob that does not decode, keeps
-waiting and has no object bytes reserved
+deadline, the byte and request budgets and what is already reserved of the
+memory budget below are the exceptions: they can refuse a query at a different
+segment. A finished segment keeps its place in the fan-out until it is merged.
+A decoded segment keeps only its matching samples while it waits, and it stops
+decoding at its first match past `max_samples` or `max_series`. Each object
+being read reserves its bytes against the process memory budget, which refuses
+a read that does not fit instead of waiting. When a segment of a fan-out above
+1 was refused, the selector starts no further segment once that segment is
+next to merge, lets the reads in flight finish, and reads the refused one
+again with no other read of this query in flight. A segment that waits for an
+earlier one to merge, because it holds a stream attribute blob that does not
+decode, keeps waiting and has no object bytes reserved
 (`a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge`). The
-selector then reads its remaining segments one at
-a time, and a second time only those that were refused
+selector then reads its remaining segments one at a time, and a second time
+only those that were refused
 (`one_segment_is_in_flight_after_a_memory_refusal` and
 `only_segments_refused_by_the_memory_budget_are_read_twice` in
 `crates/ravel-query/tests/log_series.rs`). The query fails with
 `FetchMemoryExhausted` when one object read alone does not fit beside what is
-reserved already. A second read repeats the GETs the segment had issued before it
-was refused, none if the first one was refused. Those requests and bytes count
-against `max_s3_requests` and `max_bytes_scanned`, so under memory pressure a
-query close to one of these limits can exceed it at a fan-out above 1.
+reserved already. A second read repeats the GETs the segment had issued before
+it was refused, none if the first one was refused. Those requests and bytes
+count against `max_s3_requests` and `max_bytes_scanned`, so under memory
+pressure a query close to one of these limits can exceed it at a fan-out above
+1.
 
 The log lane's `serviceBatches` is `ceil(segment_count / promql_fetch_fanout)`
 per query, added to the metrics lane's
