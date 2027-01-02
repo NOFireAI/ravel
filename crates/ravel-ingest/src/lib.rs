@@ -50,6 +50,7 @@ mod span_router;
 mod span_shard;
 mod stage_timing;
 mod storage_layout;
+mod unwritten_age;
 mod value;
 mod write_gate;
 

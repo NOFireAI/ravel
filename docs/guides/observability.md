@@ -260,6 +260,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header), `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ) or `required` (`--required-ingest-mode strict` made strict a write that named `buffered`, or that named nothing under a buffered default). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`, or `source="required"` under the requirement. Every combination renders, from 0: ten series per signal, three of which (`buffered` with `idempotency_key`, `unknown_value` or `required`) never move. Remote Write is not counted. |
 | `ravel_ingest_acknowledged_rows_lost_total` | Rows (metric points, log records or spans) acknowledged in buffered mode and then dropped before their commit was confirmed, by `cause`. A strict row whose client got an error is not counted, and rows lost in a crash are not either. An upper bound in the cases [the acknowledged-loss alert](#the-acknowledged-loss-alert) lists. Alert on any increase. |
 | `ravel_ingest_acknowledged_rows_unwritten` | Rows of buffered writes held in memory, neither in a published commit nor counted as lost (a gauge): the size of the crash window in rows. It rises just before the enqueue that acknowledges the write. It keeps the rows a dead shard actor held until the process exits. |
+| `ravel_ingest_unwritten_oldest_seconds` | Age of the oldest row that a shard holds in an open buffer or in a flush that has not ended, for buffered and strict writes (a gauge). `0` when there is none, or when the clock went back behind that row's arrival. [Find a stalled shard](#find-a-stalled-shard) says how far it can be from the true age. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision, or because one series had points of two value kinds in one shard buffer (`signal="metrics"` only). The kinds are scalar and native histogram, each cumulative or delta. The second cause is what a producer that migrates a series between a scalar and a native histogram can hit, and is not a hash collision; the counter does not tell the two apart. The error a strict writer gets names the cause (`series id collision` or `series value-kind mismatch`) when that error is the one that answers; when another shard failed retryably, or the acknowledgement timed out, the writer sees that failure and the counter still rises, once for each resend. |
@@ -295,6 +296,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_in_flight_flushes` | Flush tasks spawned but not yet acked, summed across shards (a gauge). A sustained high value means flushes are not keeping up with the load. |
 | `ravel_ingest_flush_permit_wait_seconds_total` | Total seconds every flush has spent waiting for a permit, summed across shards: its tenant's `--max-inflight-flushes-per-tenant` permit, then the shard's `--max-inflight-flushes` permit. It grows when a shard runs more flushes at once than it has permits, and also when one tenant has more flushes than its share while shard permits are free. A rising figure means `max_inflight_flushes` is the binding window. |
 | `ravel_ingest_queued_flushes` | Flush tasks spawned and not yet reaped, summed across shards (a gauge): the per-shard queue `--max-queued-flushes` caps. It can exceed the shard count times that cap for three reasons, none of which is a queue that lost its bound: a tenant with no flush in flight on its shard is never refused by the cap (at most one extra window per such tenant), a tenant buffer over its memory backstop spawns whatever the queue depth, and so does one whose object estimate has reached 4x the object-size target. This gauge rising while `ravel_ingest_flush_trigger_deferred_total` stays flat is one of those exemptions. |
+| `ravel_ingest_flush_permits` | Flushes that one shard of this signal's router can run at the same time: the configured `--max-inflight-flushes` (a gauge). It is the limit for each shard, not for the signal. |
 | `ravel_ingest_flush_trigger_deferred_total` | Size and age flush triggers refused because their shard was already holding `--max-queued-flushes` spawned flush tasks, or because their tenant already held its `--max-inflight-flushes-per-tenant` share of flushes on the shard, summed across shards. A refusal is a deferral, not a shed: the buffer rides back untouched and the next tick re-fires once a flush has been reaped, so a rising figure means flush latency slipped past `--max-flush-delay` while nothing was dropped. Once a shard's oldest deferred flush has waited the flush deferral cap (3,559.8 s at the defaults), the shard also refuses new writes, counted on `ravel_ingest_deferral_cap_refused_total`, while the deferred flush keeps waiting for a slot. |
 | `ravel_ingest_head_hold_total` | Ingest requests held at the request head while the node was congested, by `outcome`: `admitted` when the congestion cleared within `--ingest-hold-max-wait`, `refused` when it did not and the request was answered 429 (gRPC `RESOURCE_EXHAUSTED`). On OTLP HTTP, OTLP gRPC and Remote Write the hold runs before the tenant is resolved, once per request; on OTAP it runs once per batch, after the tenant was resolved at stream open, and a refused batch is NACKed and ends the stream. A request that is not held is not counted. Unlike the rest of this table, carries `mode` and `outcome`, never `signal`: the hold is process-wide across every OTLP, OTAP and Remote Write surface and is not split by signal (metrics, logs or traces). A rising `refused` figure means the backlog outlasts the max wait and the node is refusing load to protect itself; see [the ingest design doc](../ingest.md) for the detector and the hold. |
 | `ravel_ingest_head_hold_seconds` | Time each held request spent held, one observation per held request (a histogram, `mode` label only), admitted or refused. Observations bunch at `--ingest-hold-max-wait` when held requests are mostly refused. |
@@ -339,9 +341,11 @@ process still renders a real (possibly zero) sample for each:
 - `ravel_ingest_in_flight_flushes`
 - `ravel_ingest_flush_permit_wait_seconds_total`
 - `ravel_ingest_queued_flushes`
+- `ravel_ingest_flush_permits`
 - `ravel_ingest_flush_trigger_deferred_total`
 - `ravel_ingest_acknowledged_rows_lost_total`, every cause
 - `ravel_ingest_acknowledged_rows_unwritten`
+- `ravel_ingest_unwritten_oldest_seconds`
 - The twelve `ravel_ingest_data_put*` families, the adaptive one included
 - `ravel_ingest_abandoned_hour_bound_total`
 - `ravel_ingest_abandoned_stale_provisioning_total`
@@ -412,7 +416,7 @@ whose commit record landed with the reply lost.
 | `input_bytes` | The estimated size of the buffer that was flushed. It is not the size of the object. |
 | `trigger` | What opened the flush: `size`, `age`, `age_adaptive`, `age_floor`, `arrival` or `manual`. |
 | `deferred_ms` | How long before the flush opened it was first refused a slot (`ravel_ingest_flush_trigger_deferred_total`), or 0 when it was not refused. |
-| `seal_to_commit_ms` | From the moment the flush took the buffer to the published commit record, or 0 when the clock went back. It includes the wait for a permit, the encode and every retry. |
+| `seal_to_commit_ms` | From the moment the flush took the buffer to the published commit record. It is too short, down to 0, when the clock went back. It includes the wait for a permit, the encode and every retry. |
 | `data_requests`, `commit_requests` | HTTP requests of each store call, summed over the attempts of this flush. |
 
 #### The writer clock-lag alert
@@ -565,6 +569,7 @@ Labels: `mode`, `signal`, `shard`. No sample combines `shard` with
 | `ravel_ingest_shard_messages_enqueued_total` | Write messages the router sent into this shard's channel (`Write` on every signal, plus `WriteColumnar` on logs). |
 | `ravel_ingest_shard_messages_processed_total` | Write messages this shard's actor pulled and handled. |
 | `ravel_ingest_shard_queue_depth` | Gauge. `messages_enqueued - messages_processed` at read time, saturating at zero: write messages still in the channel. Flush and shutdown requests are not counted. |
+| `ravel_ingest_shard_open_flushes` | Gauge. Flushes this shard has spawned that have not ended, waiting for a permit or running. `ravel_ingest_queued_flushes` is the sum over the shards. |
 | `ravel_ingest_shard_on_actor_seconds_total` | Merge-and-pin work the single-threaded shard actor genuinely serialises, nanoseconds rendered as seconds. |
 | `ravel_ingest_shard_flush_permit_wait_seconds_total` | This shard's flush backpressure: a sum over concurrently waiting tasks, so it can exceed wall time. |
 | `ravel_ingest_shard_off_actor_seconds_total` | The whole of this shard's flushes once their permit is granted: encode, the data-object PUT, and the commit-record publish on every signal, plus exemplar admission on the metrics pipeline only. |
@@ -581,14 +586,15 @@ How the family renders:
   above the default does not render.
 - The accumulator is keyed by shard index alone. During a reshard, or when
   tenants run different shard counts, one `shard` value sums the actor of
-  every generation at that index.
-- Each gateway or `all` process adds `6 * signals * shards` series to its
+  every generation at that index. `ravel_ingest_shard_open_flushes` is the
+  exception: it shows the count of the actor that wrote it last.
+- Each gateway or `all` process adds `7 * signals * shards` series to its
   scrape when no tenant's shard count differs from the configured one. Three
-  signals and the `--shards` default of 4 <!-- pin: server:--shards --> make 72. The count grows when a
+  signals and the `--shards` default of 4 <!-- pin: server:--shards --> make 84. The count grows when a
   tenant resharded above the default records activity on a higher index.
 
 See [the per-shard skew section of the ingest
-reference](../ingest.md#per-shard-skew) for the meaning of the six underlying
+reference](../ingest.md#per-shard-skew) for the meaning of the seven underlying
 `ShardSkewStats` fields and the ordering guarantees that a single read does
 and does not carry.
 
@@ -599,6 +605,35 @@ resource attribute set lands entirely on one series. Raising `--shards` does
 not spread that load. See [the ingest
 guide](ingest.md#per-pod-resource-attributes-and-shard-spread) for the
 collector-side fix.
+
+#### Find a stalled shard
+
+Read three series together, for one `signal`. In a quiet tenant a row waits in
+its buffer for up to `--max-flush-delay-idle`, or about an hour when
+`--idle-flush-byte-floor` is set. When `ravel_ingest_unwritten_oldest_seconds`
+keeps rising past that, a row is overdue. The `shard` whose
+`ravel_ingest_shard_open_flushes` stands above the others, close to
+`ravel_ingest_flush_permits` or over it, is the one whose flushes do not end.
+One tenant alone stops at its `--max-inflight-flushes-per-tenant`, which is one
+less than the permits by default, until a buffer passes a backstop. When every
+shard stands there, suspect the object store and not one shard.
+
+The age is taken at the scrape, from an arrival that each shard publishes:
+
+- Unless the clock steps back, it can be too old but not too young. A shard
+  looks for its oldest row again at each flush tick (200 ms, or a quarter of `--max-flush-delay` when that is
+  shorter, but not under 25 ms), so a row written since the last tick can still
+  be the one it names. A shard that is busy ticks late. On metrics, a flush that
+  checks an earlier abandoned commit after its own counts until that check ends.
+- A row that waits in a shard's channel is not in the age yet.
+  `ravel_ingest_shard_queue_depth` shows those writes.
+- When a flush task panics, its shard actor dies. The age then keeps the oldest
+  arrival among the buffers and flushes with buffered-mode rows that the actor
+  held, until the process exits, as `ravel_ingest_acknowledged_rows_unwritten`
+  keeps their rows. This is the same on all three signals, and
+  `ravel_ingest_shard_deaths_total` shows the death. On logs and spans, whose
+  dead shards are not started again, `ravel_ingest_shard_open_flushes` keeps the
+  shard's last count too.
 
 ### Log postings and dynamic columns
 

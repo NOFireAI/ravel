@@ -286,6 +286,18 @@ impl PolicyServer {
         self.counter("ravel_ingest_flushes_by_age_total").await
     }
 
+    /// Whether `/metrics` gives this server's signal an unwritten row with an
+    /// age above 0 (ADR-5567).
+    pub async fn shows_an_unwritten_row(&self) -> bool {
+        let name = "ravel_ingest_unwritten_oldest_seconds";
+        let signal = self.signal.label();
+        let sample = format!("{name}{{mode=\"all\",signal=\"{signal}\"}} ");
+        let page = self.scrape().await;
+        let age = page.lines().find_map(|line| line.strip_prefix(&sample));
+        let age: f64 = age.expect("one sample").parse().expect("a number");
+        age > 0.0
+    }
+
     /// Waits until a data PUT is held, then asserts it is the only one.
     pub async fn wait_for_data_put(&self) {
         tokio::time::timeout(WAIT, self.gate.wait_until_held(1))
