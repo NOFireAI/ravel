@@ -32,10 +32,10 @@ use crate::snapshot_format::NamePostings;
 /// which this crate cannot name because `ravel-query` depends on it.
 pub(super) const POSTINGS_WHOLE_OBJECT_MAX_BYTES: u64 = 512 * 1024;
 
-/// Most object bytes the postings build holds or has requested ahead of the
-/// entry whose names it takes next. That entry's own read is admitted on top,
-/// so an object of any size is read.
-pub(super) const POSTINGS_READ_AHEAD_MAX_BYTES: u64 = 64 << 20;
+/// Most object bytes the postings build's reads hold or have requested
+/// together. The read whose names are taken next is admitted whatever the
+/// others hold, so an object of any size is read.
+pub(super) const POSTINGS_IN_FLIGHT_MAX_BYTES: u64 = 64 << 20;
 
 /// blake3 over every field [`segment_object_identity`] reads from an entry:
 /// two entries with one digest name one data object.
@@ -355,8 +355,7 @@ impl Catalog {
     /// entry or is not published.
     ///
     /// Up to `fold_bucket_concurrency` objects are read at once for metrics,
-    /// holding at most [`POSTINGS_READ_AHEAD_MAX_BYTES`] ahead of the entry
-    /// taken next. Objects of another signal are read one at a time, because
+    /// within [`POSTINGS_IN_FLIGHT_MAX_BYTES`]. Objects of another signal are read one at a time, because
     /// the first one ends the build: it is no RSEG object. Results are taken
     /// and decoded in entry order, one catalog at a time.
     ///
@@ -439,7 +438,7 @@ impl Catalog {
             _ => 1,
         };
         let budget = self.memory_budget();
-        let ahead = ReadAhead::new(budget, POSTINGS_READ_AHEAD_MAX_BYTES);
+        let ahead = ReadAhead::new(budget, POSTINGS_IN_FLIGHT_MAX_BYTES);
         let (whole, ahead, store) = (&whole, &ahead, self.store());
         // Positions rather than borrowed items: a borrowed item makes the fold
         // future fail the `Send` bound the server's spawned fold loop needs.

@@ -326,17 +326,17 @@ async fn relists_the_requested_hours_at(shards: u32) {
     );
     // The report counts HEAD and the tenant config, each previous part
     // once, then each dirty hour's late record and its one level-0 input:
-    // hour 10 lists only a level-0 record and reads nothing. Plus the
-    // folded-HEAD property's re-read where it is evaluated.
+    // hour 10 lists only a level-0 record and reads nothing. Plus the one
+    // postings fetch, which fails, and the folded-HEAD property's re-read
+    // where it is evaluated.
     let rereads = head_rereads(folder_id, &report);
     assert_eq!(
         report.get_requests,
-        2 + part_keys.len() as u64 + 3 * 2 + rereads,
+        2 + part_keys.len() as u64 + 3 * 2 + 1 + rereads,
         "{report:?}"
     );
     // The store sees no GET of a level-0 input, which the catalog's record
-    // cache holds from the first fold, and sees the postings fetch, which
-    // the report counts only when it succeeds.
+    // cache holds from the first fold, and sees the postings fetch.
     let head_key = head_object_key(&tenant(), Signal::Metrics);
     let mut expected_gets: Vec<String> = [
         head_key.clone(),

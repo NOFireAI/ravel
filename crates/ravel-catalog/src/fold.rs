@@ -17966,14 +17966,16 @@ pub(crate) mod tests {
         );
         // HEAD and the tenant config, each of the previous HEAD's parts once
         // (`covering` of them in the pre-check, the rest in the main load),
-        // then both commit records in the reconciled bucket H - 1, besides
-        // the folded-HEAD property's re-read where it is evaluated.
+        // then both commit records in the reconciled bucket H - 1 and the
+        // one object the postings build reads before it stops at its fake
+        // bytes, besides the folded-HEAD property's re-read where it is
+        // evaluated.
         let parts = part_keys.len() as u64;
         assert_eq!(parts, 4);
         assert_eq!(covering, 2);
         assert_eq!(
             next.get_requests - head_rereads(folder_id, &next),
-            2 + parts + 2,
+            2 + parts + 2 + 1,
             "{next:?}"
         );
     }
@@ -25154,11 +25156,9 @@ pub(crate) mod tests {
     /// A reconciled fold over a tenant whose parts are mostly reused holds
     /// LABEL_DICT pairs only for the part it builds a leaf for. One object
     /// per hour, one part per hour; a tombstone on the fourth hour makes the
-    /// next fold reconcile, so its postings build fetches every entry whole,
-    /// yet the parts for the first, second, third and fifth hours are reused
-    /// by reference and only the new tail (ordinal 4, nine pairs) is held,
-    /// and released once its leaf is built. Holding by fetch rather than by
-    /// need held all five entries, 45 pairs.
+    /// next fold reconcile. Its postings keep the names of the four entries
+    /// left, whose parts are reused by reference, and it reads the new tail's
+    /// object alone (ordinal 4, nine pairs), held until its leaf is built.
     #[tokio::test]
     async fn a_reconciled_metrics_fold_holds_no_pairs_for_reused_parts() {
         let store = recording_store();
@@ -25212,8 +25212,8 @@ pub(crate) mod tests {
             .filter(|(key, range, _)| key.ends_with(".rseg") && matches!(range, GetRange::Full))
             .count();
         assert_eq!(
-            whole, 5,
-            "the reconciled postings build fetches every entry"
+            whole, 1,
+            "the reconciled postings build reads the new entry"
         );
         assert_eq!(
             take_held_label_dict_log_for_test(),
@@ -25871,6 +25871,7 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod merged_postings;
+    mod postings_carry;
     mod refold_without_advance;
     mod rollup_builder;
     mod rollup_carry;
