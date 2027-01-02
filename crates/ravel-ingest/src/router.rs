@@ -812,6 +812,23 @@ impl IngestRouter {
         }
     }
 
+    /// Nanoseconds since the arrival of the oldest row this router's shards
+    /// hold in no published commit, by the router's clock at this call; 0 when
+    /// there is none, or when the clock went back (ADR-5567 task 7a). It can
+    /// read too old until the shard's next flush tick, never too young for a
+    /// row a shard has taken from its mailbox.
+    pub fn unwritten_oldest_age_ns(&self) -> u64 {
+        self.metrics
+            .unwritten_arrivals()
+            .oldest_age_ns(self.clock.as_ref())
+    }
+
+    /// The flush permits each shard of this router has: the size of the
+    /// semaphore its flushes wait on.
+    pub fn flush_permits(&self) -> u32 {
+        self.config.max_inflight_flushes
+    }
+
     /// Resolve the tenant's active shard-actor set for a write at `now_ns`
     /// through [`GenerationSwitch::route_write`], which says when the write
     /// waits for a re-read of the provisioning record, when it routes on the

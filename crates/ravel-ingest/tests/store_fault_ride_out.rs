@@ -241,11 +241,38 @@ impl Held {
     }
 }
 
-/// What a run held at two moments.
+/// What the router's metrics say at one moment of a run.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    /// Injected nanoseconds since the window opened.
+    since_open_ns: i64,
+    /// Flushes spawned and not reaped, by shard.
+    open_flushes: [u64; SHARDS as usize],
+    oldest_age_ns: u64,
+}
+
+impl Sample {
+    fn read(router: &LogIngestRouter, clock: &TokioClock, open_ns: i64) -> Self {
+        let mut open_flushes = [0; SHARDS as usize];
+        for (shard, stats) in router.metrics().shard_skew_by_shard() {
+            open_flushes[shard as usize] = stats.flushes_queued;
+        }
+        Sample {
+            since_open_ns: clock.now_ns() - open_ns,
+            open_flushes,
+            oldest_age_ns: router.unwritten_oldest_age_ns(),
+        }
+    }
+}
+
+/// What a run held at the moments a test reads it.
 struct Readings {
     first_refusal: Option<Held>,
     /// At the time since the window opened that the test asked for.
     asked: Option<Held>,
+    /// Just before each request, every 100 ms after the last one until no row
+    /// is unwritten, and one flush tick later.
+    samples: Vec<Sample>,
 }
 
 /// Sends one request every [`REQUEST_EVERY`], each from a task of its own,
@@ -257,8 +284,8 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
     drive_and_read(config, window, rules, None).await.0
 }
 
-/// [`drive`], with what was held at the first refusal and `read_at` after the
-/// window opens.
+/// [`drive`], with what was held at the first refusal, at each request, and
+/// `read_at` after the window opens.
 async fn drive_and_read(
     config: IngestConfig,
     window: Duration,
@@ -279,12 +306,15 @@ async fn drive_and_read(
     });
 
     let requests = (WARM_UP + LOAD_AFTER_OPEN).as_micros() / REQUEST_EVERY.as_micros();
+    let open_ns = rig.clock.at(open);
+    let mut samples = Vec::new();
     let mut submits = JoinSet::new();
     for i in 0..u32::try_from(requests).unwrap() {
         let due = LOAD_START + REQUEST_EVERY * i;
         rig.clock
             .sleep(due.saturating_sub(rig.clock.elapsed()))
             .await;
+        samples.push(Sample::read(&rig.router, &rig.clock, open_ns));
         let (clock, router, budget) = (rig.clock.clone(), rig.router.clone(), rig.budget.clone());
         let batch = batch.clone();
         submits.spawn(async move {
@@ -301,7 +331,6 @@ async fn drive_and_read(
         });
     }
 
-    let open_ns = rig.clock.at(open);
     let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
     let (mut admitted, mut peak_bytes, mut longest_ns) = (0, 0, 0);
     let mut first_refusal: Option<(i64, Held)> = None;
@@ -328,12 +357,16 @@ async fn drive_and_read(
     }
 
     for _ in 0..600 {
+        samples.push(Sample::read(&rig.router, &rig.clock, open_ns));
         let unwritten = rig.router.metrics_snapshot().acked_rows.unwritten;
         if unwritten == 0 && rig.budget.in_flight_bytes() == 0 {
             break;
         }
         rig.clock.sleep(Duration::from_millis(100)).await;
     }
+    // One flush tick, which publishes that no row is left.
+    rig.clock.sleep(config.effective_flush_tick()).await;
+    samples.push(Sample::read(&rig.router, &rig.clock, open_ns));
 
     let metrics = rig.router.metrics_snapshot();
     let puts = rig.store.counts();
@@ -369,6 +402,7 @@ async fn drive_and_read(
             Some(asked) => Some(asked.await.expect("read")),
             None => None,
         },
+        samples,
     };
     (run, readings)
 }
@@ -559,6 +593,65 @@ async fn one_stalled_shard_refuses_requests_today() {
         lines_by_second: vec![7_040, 7_040, 7_040, 5_280, 0, 0, 0, 0],
     };
     assert_eq!(run, today);
+}
+
+/// The run of [`one_stalled_shard_refuses_requests_today`].
+async fn one_stalled_shard_samples() -> Vec<Sample> {
+    let shard_2 = hold(Hold::ToWindowEndThenStore, |put| put.shard == 2);
+    let (run, read) = drive_and_read(config(8), EIGHT_SECONDS, shard_2, None).await;
+    assert_eq!((run.figures.refused, run.figures.holds), (344, 7));
+    read.samples
+}
+
+/// E4. Shard 2 has its tenant's share of 7 flushes and the two that its buffer
+/// opened past the share at the object backstop; no other shard has a second.
+#[tokio::test(start_paused = true)]
+async fn open_flushes_by_shard_names_the_stalled_shard() {
+    let samples = one_stalled_shard_samples().await;
+    let most: [u64; SHARDS as usize] = std::array::from_fn(|shard| {
+        let open = samples.iter().map(|sample| sample.open_flushes[shard]);
+        open.max().expect("samples")
+    });
+    assert!(most[2] >= 7, "{most:?}");
+    for other in [0, 1, 3] {
+        assert!(most[other] <= 3, "{most:?}");
+    }
+    assert_eq!(most, [1, 1, 9, 1]);
+}
+
+/// E5. The first flush shard 2 has held took its rows from the 20 requests
+/// before the window opened, 12.5 ms apart.
+#[tokio::test(start_paused = true)]
+async fn oldest_unwritten_age_covers_flushes_in_flight() {
+    const MS: i64 = 1_000_000;
+    let samples = one_stalled_shard_samples().await;
+    let age_ms = |sample: &Sample| sample.oldest_age_ns as f64 / 1e6;
+
+    let (held, after): (Vec<&Sample>, Vec<&Sample>) = samples
+        .iter()
+        .filter(|sample| sample.since_open_ns >= 0)
+        .partition(|sample| sample.since_open_ns < 8_000 * MS);
+    assert_eq!(held.len(), 640, "one for each request of the window");
+    for sample in &held {
+        let first_row_ns = sample.since_open_ns - sample.oldest_age_ns as i64;
+        assert_eq!(first_row_ns, -250 * MS, "{sample:?}");
+    }
+    let last = held.last().expect("samples");
+    assert!(last.oldest_age_ns >= 7_500_000_000, "{last:?}");
+    assert_eq!(age_ms(last), 7_988.0 + 250.0);
+
+    // That flush commits at 8,050 ms, and the shard's tick at 8,195 ms
+    // publishes what is left: the rows a flush took at 3,500 ms, the
+    // first of them from 2,500 ms. The tick at 8,395 ms finds that flush ended too.
+    let falls: Vec<(f64, f64)> = after
+        .windows(2)
+        .filter(|pair| pair[1].oldest_age_ns < pair[0].oldest_age_ns)
+        .map(|pair| (pair[1].since_open_ns as f64 / 1e6, age_ms(pair[1])))
+        .collect();
+    assert_eq!(falls[..2], [(8_200.0, 5_700.0), (8_400.0, 350.0)]);
+
+    let end = samples.last().expect("samples");
+    assert_eq!((end.open_flushes, end.oldest_age_ns), ([0; 4], 0));
 }
 
 /// The fault of [`one_stalled_shard_refuses_requests_today`]: shard 2 keeps only

@@ -42,7 +42,7 @@ use ravel_types::{
     shard_for,
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{self, JoinError, JoinSet};
 use tokio::time::Duration;
 use uuid::Uuid;
 
@@ -74,6 +74,7 @@ use crate::generation::{
 use crate::metrics::{FlushTrigger, IngestMetrics};
 #[cfg(feature = "stage-timing")]
 use crate::stage_timing::{MetricStage, MetricStageTimings};
+use crate::unwritten_age::{FlushRows, HandedArrival, OpenFlush, ShardUnwritten};
 use crate::value::{IngestExemplar, IngestPoint, IngestValue};
 use crate::write_gate::{GATE_DEADLINE_MESSAGE, WriteGateSlot};
 use ravel_cpu_gate::WriteSite;
@@ -118,6 +119,9 @@ pub(crate) enum ShardMsg {
         exemplars: Vec<IngestExemplar>,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
+        /// Keeps the oldest unwritten age at these rows' arrival until the
+        /// receiving actor has them.
+        unwritten: HandedArrival,
     },
     /// Flush every buffered tenant now, regardless of size/age thresholds.
     FlushNow { done: oneshot::Sender<()> },
@@ -1634,7 +1638,7 @@ impl FlushCtx {
 /// ran inline. A task ending by cancellation (never triggered in today's
 /// code; `flushes` is never explicitly aborted) is merely logged, since it
 /// carries no panic payload to propagate.
-fn handle_flush_join_result(shard: u32, result: Result<(), tokio::task::JoinError>) {
+fn handle_flush_join_result(shard: u32, result: Result<(), JoinError>) {
     if let Err(join_err) = result {
         if join_err.is_panic() {
             std::panic::resume_unwind(join_err.into_panic());
@@ -1790,6 +1794,9 @@ pub(crate) struct ShardActor {
     /// branch in `run`) rather than growing this set for the shard's whole
     /// lifetime.
     flushes: JoinSet<()>,
+    /// The arrivals of `flushes`, and the oldest arrival this actor publishes
+    /// over them and `tenants`.
+    unwritten: ShardUnwritten,
     rx: mpsc::Receiver<ShardMsg>,
     tenants: HashMap<TenantId, TenantBuf>,
     /// The configured ADR-0069 ceiling, shared live with the router so the
@@ -1856,6 +1863,7 @@ impl ShardActor {
         // from a dead one is deferred.
         cap_flag.publish(None, clock.now_ns());
         let rtt = Arc::new(RttTracker::new());
+        let unwritten = metrics.unwritten_arrivals().actor();
         let ctx = Arc::new(FlushCtx {
             shard,
             signal,
@@ -1886,6 +1894,7 @@ impl ShardActor {
             semaphore: Arc::new(Semaphore::new(config.max_inflight_flushes as usize)),
             shares: TenantFlushShares::new(config.flush_share_per_tenant()),
             flushes: JoinSet::new(),
+            unwritten,
             rx,
             tenants: HashMap::new(),
             backstop_ceiling,
@@ -1947,11 +1956,13 @@ impl ShardActor {
                             exemplars,
                             charges,
                             arrival,
+                            unwritten,
                         }) => {
                             self.handle_hand_back(
                                 tenant, points, buffered, exemplars, charges, arrival,
                             )
                             .await;
+                            self.unwritten.take_over(unwritten);
                         }
                         Some(ShardMsg::FlushNow { done }) => {
                             // Not a teardown: this arm does not break, so the
@@ -2001,8 +2012,8 @@ impl ShardActor {
                     self.flush_aged().await;
                     next_tick_ns = clock.now_ns().saturating_add(flush_tick_ns);
                 }
-                Some(result) = self.flushes.join_next(), if !self.flushes.is_empty() => {
-                    handle_flush_join_result(self.shard, result);
+                Some(result) = self.flushes.join_next_with_id(), if !self.flushes.is_empty() => {
+                    self.flush_reaped(result);
                     self.shares.prune();
                     self.flush_arrival_pending().await;
                     self.record_queued_flushes();
@@ -2032,8 +2043,10 @@ impl ShardActor {
                     exemplars,
                     charges,
                     arrival,
+                    unwritten,
                 } => {
                     self.absorb_rows(&tenant, points, buffered, exemplars, charges, arrival);
+                    self.unwritten.take_over(unwritten);
                 }
                 other => unprocessed.push(other),
             }
@@ -2111,6 +2124,7 @@ impl ShardActor {
             buf.waiters.push(ack);
         }
         self.metrics.record_buffered(bytes_added as u64, points_len);
+        self.unwritten.arrived(arrival_ns);
 
         let should_flush = self
             .tenants
@@ -2385,13 +2399,19 @@ impl ShardActor {
         let mut kept: Option<TenantBuf> = None;
         let mut target_dead = false;
         for (target, tx) in targets.into_iter().zip(senders) {
+            let buffered = buffered_by.remove(&target).unwrap_or_default();
+            let unwritten = self
+                .metrics
+                .unwritten_arrivals()
+                .hand_over(oldest_arrival_ns, !buffered.is_empty());
             let msg = ShardMsg::HandBack {
                 tenant: tenant.clone(),
                 points: points.remove(&target).unwrap_or_default(),
-                buffered: buffered_by.remove(&target).unwrap_or_default(),
+                buffered,
                 exemplars: exemplars_by.remove(&target).unwrap_or_default(),
                 charges: charges.clone(),
                 arrival,
+                unwritten,
             };
             let Err(refused) = send_hand_back(&tx, msg, wait).await else {
                 delivered = true;
@@ -2403,11 +2423,13 @@ impl ShardActor {
                 buffered,
                 exemplars,
                 charges: returned,
+                unwritten,
                 ..
             } = refused.msg
             else {
                 continue;
             };
+            unwritten.returned();
             let charges = if kept.is_some() { Vec::new() } else { returned };
             let rest = kept.get_or_insert_with(|| TenantBuf {
                 deferred_since_ns,
@@ -2514,6 +2536,7 @@ impl ShardActor {
             }
         }
         self.refresh_oldest_deferral();
+        self.publish_unwritten();
     }
 
     /// Answers a strict-mode write with [`WriteError::DeferralCapReached`],
@@ -2687,6 +2710,10 @@ impl ShardActor {
         self.drain_rereads = None;
         self.join_all_flushes().await;
         self.refresh_oldest_deferral();
+        match intent {
+            DrainIntent::Retryable => self.publish_unwritten(),
+            DrainIntent::Teardown => self.unwritten.drained(),
+        }
     }
 
     /// Whether a buffer still holds rows a generation-mismatch hand-back left
@@ -2719,11 +2746,40 @@ impl ShardActor {
     /// docs/consistency-model.md's "Buffered mode" tolerates only crash
     /// loss, not a graceful shutdown racing its own flushes.
     async fn join_all_flushes(&mut self) {
-        while let Some(result) = self.flushes.join_next().await {
-            handle_flush_join_result(self.shard, result);
+        while let Some(result) = self.flushes.join_next_with_id().await {
+            self.flush_reaped(result);
             self.record_queued_flushes();
+            self.publish_unwritten();
         }
         self.shares.prune();
+    }
+
+    /// Takes one ended flush task off the unwritten record, then hands its
+    /// outcome to [`handle_flush_join_result`], which ends this actor when the
+    /// task panicked.
+    fn flush_reaped(&mut self, result: Result<(task::Id, ()), JoinError>) {
+        match &result {
+            Ok((id, ())) => self.unwritten.reaped(*id),
+            Err(err) if err.is_panic() => {
+                let buffered = self
+                    .tenants
+                    .values()
+                    .filter(|buf| buffered_total(&buf.series) > 0);
+                self.unwritten
+                    .leave(buffered.map(|buf| buf.oldest_arrival_ns));
+            }
+            Err(err) => self.unwritten.reaped(err.id()),
+        }
+        handle_flush_join_result(self.shard, result.map(|(_, ())| ()));
+    }
+
+    /// Publishes this shard's oldest unwritten arrival. It reads every buffer,
+    /// so it runs at the age tick and at the end of a drain, and not on a
+    /// message.
+    fn publish_unwritten(&self) {
+        let buffers = self.tenants.values();
+        self.unwritten
+            .publish(buffers.map(|buf| buf.oldest_arrival_ns));
     }
 
     /// The flush-open stamp for this flush: `raw_ns` (the single flush-open
@@ -3411,6 +3467,7 @@ impl ShardActor {
             series,
             exemplars,
             est_bytes,
+            oldest_arrival_ns,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             waiters,
@@ -3504,10 +3561,14 @@ impl ShardActor {
         let metrics = Arc::clone(&self.metrics);
         let scope = Arc::clone(&self.scope);
         let shard = self.shard;
-        self.flushes.spawn(async move {
+        // Until the task counts its points, it is taken to hold buffered ones.
+        let rows = FlushRows::new(true);
+        let open = OpenFlush::new(oldest_arrival_ns.unwrap_or(raw_ns), &rows);
+        let task = self.flushes.spawn(async move {
             let _guard = guard;
             let slot = slot;
             let mut pinned = pinned;
+            rows.set_holds_buffered(buffered_total(&pinned.series) > 0);
             // Issue #1739 part 2: a flush whose flush-open deadline already
             // elapsed while it sat in the spawn queue must not take a permit
             // only to fail the deadline check inside `run_flush` and waste the
@@ -3626,6 +3687,7 @@ impl ShardActor {
             }
             ctx.run_flush(pinned, grant).await;
         });
+        self.unwritten.spawned(task.id(), open);
         self.record_queued_flushes();
     }
 }
@@ -5784,6 +5846,7 @@ mod tests {
                     min_ingest_ts_ns: Some(BASE_NS),
                     max_ingest_ts_ns: Some(BASE_NS),
                 },
+                unwritten: HandedArrival::untracked(),
             })
             .await
             .expect("send HandBack behind Shutdown");
@@ -11130,6 +11193,7 @@ mod tests {
                 exemplars: Vec::new(),
                 charges: Vec::new(),
                 arrival,
+                unwritten: HandedArrival::untracked(),
             })
             .await;
             peer.flush_now().await;

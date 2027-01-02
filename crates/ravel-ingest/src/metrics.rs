@@ -62,6 +62,7 @@ use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
 use crate::flush_log::SlowLineLimiter;
 use crate::flush_requests::{FlushPut, FlushStoreRequestCounters, FlushStoreRequestsSnapshot};
 use crate::generation::HandBackReason;
+use crate::unwritten_age::UnwrittenArrivals;
 
 /// Shard indices [`IngestMetrics::new`] preallocates per-shard skew
 /// accumulators for.
@@ -512,6 +513,9 @@ pub struct IngestMetrics {
     /// written (ADR-5479 decision 5). Counts points, where the `abandoned_*`
     /// counters count flushes of either mode.
     acked_rows: AckedRowCounters,
+    /// The arrivals behind the oldest unwritten age, which needs a clock to
+    /// read and so is the router's to answer (ADR-5567 task 7a).
+    unwritten_arrivals: UnwrittenArrivals,
     /// Data objects put and their body bytes, by flush trigger (ADR-5559
     /// decision 3). Data-PUT time, unlike `flushes_by_*`.
     data_puts: DataPutCounters,
@@ -1230,6 +1234,11 @@ impl IngestMetrics {
     /// a shutdown overrun.
     pub fn acked_rows(&self) -> &AckedRowCounters {
         &self.acked_rows
+    }
+
+    /// What each shard actor publishes as its oldest unwritten arrival.
+    pub(crate) fn unwritten_arrivals(&self) -> &UnwrittenArrivals {
+        &self.unwritten_arrivals
     }
 
     /// One data object of `object_bytes` put by a flush `trigger` opened.
