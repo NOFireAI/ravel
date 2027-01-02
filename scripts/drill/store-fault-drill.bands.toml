@@ -113,7 +113,7 @@ figure = "ravel_ingest_acknowledged_rows_lost_total"
 unit = "rows, rise over every signal and cause"
 max = 0
 servers = 3
-source = "definition of clean, 'does not rise under any cause'; 'a rise in any cell stops the run'; cell FF, 'exactly 0 on 3 of 3 servers in every step'"
+source = "definition of clean, 'does not rise under any cause'; a rise 'in any cell stops the run'; cell FF, 'exactly 0 on 3 of 3 servers in every step'"
 
 [[common]]
 figure = "client_answers_other_than_2xx"
@@ -1011,7 +1011,7 @@ unit = "s from the opening of the window, -1 for none"
 never = true
 follows = "ravel_ingest_buffer_shed_total"
 report = true
-source = "cell FF, 'reported, no band: which limit refused first (byte budget or hold)'"
+source = "cell FF, 'reported, no band ... which limit refused first (byte budget or hold)'"
 
 [[figure]]
 cell = "FF"
@@ -1022,7 +1022,7 @@ unit = "s from the opening of the window, -1 for none"
 never = true
 follows = 'ravel_ingest_head_hold_total{outcome="refused"}'
 report = true
-source = "cell FF, 'reported, no band: which limit refused first (byte budget or hold)'"
+source = "cell FF, 'reported, no band ... which limit refused first (byte budget or hold)'"
 
 [[figure]]
 cell = "FF"
