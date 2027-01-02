@@ -82,8 +82,11 @@
 //! that does not ask for them pays nothing (this endpoint is separate). A
 //! query that does pays, per matched segment, one whole-object `GET` plus a
 //! catalog decode and one `EXEMPLARS`-section decode; segments with no
-//! `EXEMPLARS` section return early, before any decode. The decodes run on the
-//! read CPU gate when the query engine has one. Every `GET`, its
+//! `EXEMPLARS` section return early, before any decode. Up to
+//! `EngineConfig::promql_fetch_fanout` segments are read at once and merged in
+//! snapshot order. A segment whose decode the process memory budget refuses is
+//! read a second time, which repeats its `GET` (see [`read_segments`]). The
+//! decodes run on the read CPU gate when the query engine has one. Every `GET`, its
 //! bytes, and the decoded section bytes are recorded into `QueryAccounting`
 //! like any other fetch, and the whole request runs under the same wall
 //! deadline, `max_segments` sealed-set budget, and `max_s3_requests` budget
@@ -95,7 +98,7 @@
 //! `max_series`/`max_samples`: a request that would materialize more is
 //! rejected with 422, never truncated to a partial 200.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,19 +108,20 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use futures::stream::{FuturesOrdered, StreamExt};
 use ravel_catalog::{Catalog, SegmentRef};
 use ravel_ingest::Clock;
 use ravel_maintain::QueryAuditSink;
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 use ravel_promql::{LabelMatcher, MatchOp, plan_selectors};
-use ravel_query::erasure::ErasurePredicate;
 use ravel_query::exemplar_read::{
-    ExemplarDedupKey, ExemplarReader, ExemplarSelection, exemplar_dedup_key,
+    ExemplarDedupKey, ExemplarReader, ExemplarSelection, SegmentExemplars, exemplar_dedup_key,
 };
 use ravel_query::http::TenantResolver;
 use ravel_query::{
-    EngineConfig, FetchError, QueryAdmissionController, QueryConcurrencyLimit, QueryEngine,
-    QueryError, admit, request_budget_exceeded, snapshot_erasure_predicates,
+    ByteLimit, EngineConfig, FetchError, QueryAdmissionController, QueryConcurrencyLimit,
+    QueryEngine, QueryError, RequestLimit, admit, request_budget_exceeded,
+    snapshot_erasure_predicates,
 };
 use ravel_segment::ExemplarRecord;
 use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
@@ -154,8 +158,9 @@ const NS_PER_MS: i64 = 1_000_000;
 ///
 /// 100_000 is chosen from both ends. From above: a retained entry here is a
 /// `SeriesId`, a cloned `LabelSet`, and an `ExemplarRecord` with its
-/// attributes, on the order of a few hundred bytes, so the cap bounds peak
-/// accumulation at tens of megabytes -- roughly the envelope `max_samples`
+/// attributes, on the order of a few hundred bytes, so the cap bounds the
+/// merged set at tens of megabytes (what the reads in flight add is on
+/// [`read_segments`]) -- roughly the envelope `max_samples`
 /// (10_000_000 samples at 16 bytes) allows the sample path, and four orders of
 /// magnitude below what one 1 GiB section alone could reach. From below: an
 /// exemplar is a sampled, illustrative signal by construction (ADR-0047
@@ -481,7 +486,7 @@ async fn collect_exemplars(
 
 /// One resolve-and-read attempt: resolve the snapshot, admit it through the
 /// shared `ravel_query::admit` seam, read every matched segment's exemplars
-/// (checking the S3 request budget incrementally as they're read), and build
+/// through [`read_segments`], and build
 /// this attempt's stats. Returns [`CollectError::SnapshotStale`] when a
 /// pinned object GET returns `NotFound` mid-flight, which
 /// [`collect_exemplars`] retries once; every other failure is a fatal
@@ -535,45 +540,22 @@ async fn collect_once(
     // (trace ids included) would still be served, while the sample, series, and
     // log surfaces exclude them: the same data-deletion leak already closed for
     // the log-family scan. A snapshot with no pending erasure yields an empty
-    // set and the loop below is a no-op, so the common path is unchanged.
+    // set, which excludes nothing.
     let preds = snapshot_erasure_predicates(&snapshot);
 
-    // Segments are read sequentially. The sample path fans this out under a
-    // concurrency bound; here correctness and staying inside `ravel-server`'s
-    // (non-`futures`) default dependency set win, and the wall deadline above
-    // still bounds the total. Reading them concurrently here is a possible
-    // future improvement.
-    //
-    // Dedup runs here rather than after the walk so `max_exemplars` counts
-    // distinct exemplars (an overlap-window duplicate must not consume budget)
-    // and so neither `collected` nor `seen` can grow past the cap.
-    let mut collected: Vec<(SeriesId, LabelSet, ExemplarRecord)> = Vec::new();
-    let mut seen: HashSet<ExemplarDedupKey> = HashSet::new();
-    for seg in &snapshot.segments {
-        read_segment_exemplars(
-            state,
-            tenant_hash,
-            seg,
-            matcher_sets,
-            &preds,
+    let reads = SegmentReads::new(
+        state,
+        tenant_hash,
+        ExemplarSelection {
+            matcher_sets: matcher_sets.to_vec(),
+            series_ids: None,
+            erasure: preds,
             start_ns,
             end_ns,
-            &accounting,
-            &mut seen,
-            &mut collected,
-        )
-        .await?;
-        // Per-tenant S3 request budget (ADR-0073 decision
-        // 4): checked once per completed segment, the same checkpoint the SQL
-        // metrics scan path and PromQL's engine use, so a trip here also
-        // means the remaining segments' GETs never happen.
-        if let Some(err) = request_budget_exceeded(
-            accounting.snapshot().total_s3_requests(),
-            state.engine_config.max_s3_requests,
-        ) {
-            return Err(CollectError::Api(ServiceError::from_query(err)));
-        }
-    }
+        },
+        &accounting,
+    );
+    let collected = read_segments(&reads, &snapshot.segments, &state.engine_config).await?;
 
     let spend = accounting.snapshot();
     let stats = QueryStatsJson {
@@ -600,70 +582,261 @@ impl From<ServiceError> for CollectError {
     }
 }
 
-/// Reads one segment's exemplars for the matched series through
-/// [`ExemplarReader`], appending the ones not already in `seen` to
-/// `collected`, and refuses to grow `collected` past `state.max_exemplars`.
-///
-/// `state.store` is the reader's store, so a caller that swapped in a store
-/// enforcing its own budget sees every GET this issues.
-#[allow(clippy::too_many_arguments)]
-async fn read_segment_exemplars(
-    state: &ExemplarsState,
-    tenant_hash: TenantHash,
-    seg: &SegmentRef,
-    matcher_sets: &[Vec<LabelMatcher>],
-    preds: &[ErasurePredicate],
-    start_ns: i64,
-    end_ns: i64,
-    accounting: &QueryAccounting,
-    seen: &mut HashSet<ExemplarDedupKey>,
-    collected: &mut Vec<(SeriesId, LabelSet, ExemplarRecord)>,
-) -> Result<(), CollectError> {
-    let reader = ExemplarReader::new(
-        Arc::clone(&state.store),
-        Arc::clone(&state.get_limiter),
-        Arc::clone(state.catalog.memory_budget()),
-    )
-    .with_read_gate(state.read_gate.clone());
-    let selection = Arc::new(ExemplarSelection {
-        matcher_sets: matcher_sets.to_vec(),
-        series_ids: None,
-        erasure: preds.to_vec(),
-        start_ns,
-        end_ns,
-    });
-    let read = match reader
-        .read_segment(tenant_hash, seg, &selection, accounting)
-        .await
-    {
-        Ok(read) => read,
-        // A pinned object vanished under a concurrent publish-and-sweep: the
-        // caller resolves once more, as the sample path does.
-        Err(FetchError::Store {
-            source: StoreError::NotFound,
-            ..
-        }) => return Err(CollectError::SnapshotStale),
-        Err(err) => {
-            return Err(CollectError::Api(ServiceError::from_query(
-                QueryError::Fetch(err),
-            )));
+impl From<FetchError> for CollectError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            // A pinned object vanished under a concurrent publish-and-sweep:
+            // the caller resolves once more, as the sample path does.
+            FetchError::Store {
+                source: StoreError::NotFound,
+                ..
+            } => CollectError::SnapshotStale,
+            err => CollectError::Api(ServiceError::from_query(QueryError::Fetch(err))),
         }
-    };
-    for (slot, rec) in read.records {
-        let Some((series_id, labels)) = read.series.get(slot) else {
+    }
+}
+
+/// One exemplar of the answer, with the series that owns it.
+type CollectedExemplar = (SeriesId, LabelSet, ExemplarRecord);
+
+/// What every segment read of one attempt shares.
+struct SegmentReads<'a> {
+    reader: ExemplarReader,
+    tenant_hash: TenantHash,
+    selection: Arc<ExemplarSelection>,
+    accounting: &'a QueryAccounting,
+    max_exemplars: usize,
+}
+
+impl<'a> SegmentReads<'a> {
+    /// `state.store` is the reader's store, so a caller that swapped in a store
+    /// enforcing its own budget sees every GET these reads issue.
+    fn new(
+        state: &ExemplarsState,
+        tenant_hash: TenantHash,
+        selection: ExemplarSelection,
+        accounting: &'a QueryAccounting,
+    ) -> Self {
+        SegmentReads {
+            reader: ExemplarReader::new(
+                Arc::clone(&state.store),
+                Arc::clone(&state.get_limiter),
+                Arc::clone(state.catalog.memory_budget()),
+            )
+            .with_read_gate(state.read_gate.clone()),
+            tenant_hash,
+            selection: Arc::new(selection),
+            accounting,
+            max_exemplars: state.max_exemplars,
+        }
+    }
+
+    /// The exemplars of `seg` the selection keeps, cut by [`bound_segment`].
+    async fn read(&self, seg: &SegmentRef) -> Result<SegmentExemplars, FetchError> {
+        let read = self
+            .reader
+            .read_segment(self.tenant_hash, seg, &self.selection, self.accounting)
+            .await?;
+        Ok(bound_segment(read, self.max_exemplars))
+    }
+}
+
+/// Cuts one segment's exemplars to at most `max + 1` records. A segment with
+/// more than `max` records loses its repeats of an identity first, then
+/// everything after its `max + 1`th distinct one, which alone is over the cap.
+fn bound_segment(read: SegmentExemplars, max: usize) -> SegmentExemplars {
+    if read.records.len() <= max {
+        return read;
+    }
+    let SegmentExemplars {
+        mut series,
+        records,
+    } = read;
+    let mut own: HashSet<ExemplarDedupKey> = HashSet::new();
+    let mut kept = Vec::new();
+    let mut series_used = 0;
+    for (slot, rec) in records {
+        let Some((series_id, _)) = series.get(slot) else {
             continue;
         };
-        // Keep the first occurrence of a full record identity (module doc,
-        // data fact 2). A duplicate costs no budget and no `LabelSet` clone.
-        if !seen.insert(exemplar_dedup_key(*series_id, &rec)) {
+        if !own.insert(exemplar_dedup_key(*series_id, &rec)) {
             continue;
         }
-        if collected.len() >= state.max_exemplars {
-            return Err(too_many_exemplars(state.max_exemplars).into());
+        series_used = series_used.max(slot + 1);
+        kept.push((slot, rec));
+        if kept.len() > max {
+            break;
         }
-        collected.push((*series_id, labels.clone(), rec));
     }
-    Ok(())
+    series.truncate(series_used);
+    SegmentExemplars {
+        series,
+        records: kept,
+    }
+}
+
+/// The exemplars of every segment merged so far, never more than `max`.
+struct MergedExemplars {
+    max: usize,
+    seen: HashSet<ExemplarDedupKey>,
+    collected: Vec<CollectedExemplar>,
+}
+
+impl MergedExemplars {
+    fn new(max: usize) -> Self {
+        MergedExemplars {
+            max,
+            seen: HashSet::new(),
+            collected: Vec::new(),
+        }
+    }
+
+    /// Adds the next segment in order. The first occurrence of a full record
+    /// identity is the one kept (module doc, data fact 2), and a duplicate is
+    /// dropped before the cap is checked, so it costs no budget.
+    fn merge(&mut self, read: SegmentExemplars) -> Result<(), ServiceError> {
+        for (slot, rec) in read.records {
+            let Some((series_id, labels)) = read.series.get(slot) else {
+                continue;
+            };
+            if !self.seen.insert(exemplar_dedup_key(*series_id, &rec)) {
+                continue;
+            }
+            if self.collected.len() >= self.max {
+                return Err(too_many_exemplars(self.max));
+            }
+            self.collected.push((*series_id, labels.clone(), rec));
+        }
+        Ok(())
+    }
+}
+
+/// What an attempt has spent and will spend once every started read is done,
+/// so a read is started ahead of its turn only when it fits the limits.
+struct ReadAheadBudget {
+    requests: u64,
+    bytes: u64,
+    max_requests: RequestLimit,
+    max_bytes: ByteLimit,
+}
+
+impl ReadAheadBudget {
+    fn new(spent: &QueryAccountingSnapshot, config: &EngineConfig) -> Self {
+        ReadAheadBudget {
+            requests: spent.total_s3_requests(),
+            bytes: spent.total_s3_bytes(),
+            max_requests: config.max_s3_requests,
+            max_bytes: config.max_bytes_scanned,
+        }
+    }
+
+    /// Counts one read of `seg`: one GET of the whole object.
+    fn start(&mut self, seg: &SegmentRef) {
+        self.requests = self.requests.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(seg.object_size);
+    }
+
+    /// Whether one more GET stays within the request limit and the started
+    /// ones leave a byte of the byte limit.
+    fn has_room(&self) -> bool {
+        !self
+            .max_requests
+            .is_exceeded_by(self.requests.saturating_add(1))
+            && !self.max_bytes.is_exceeded_by(self.bytes.saturating_add(1))
+    }
+}
+
+/// Reads `segments`, up to [`EngineConfig::promql_fetch_fanout`] of them at
+/// once, and merges them in the order of `segments`. So the exemplars, their
+/// order and the error returned (the first failing segment's) do not depend on
+/// which read finishes first. The reads are polled by this future, not spawned:
+/// returning or dropping it drops the ones in flight. A decode already running
+/// on the read CPU gate still runs to its end there.
+///
+/// # Limits
+///
+/// The request limit is checked after each merged segment. A read starts ahead
+/// of its turn only while [`ReadAheadBudget::has_room`], so the GET that passes
+/// the limit is issued with no other read in flight, and none follows it. The
+/// same holds for a store in front of the reads that refuses GETs by the same
+/// two limits: it refuses one GET, not one per read in flight.
+///
+/// # Memory
+///
+/// At a fan-out of 8, up to 8 segments are started and not merged. Each holds
+/// its whole object until its decode ends, then at most `max_exemplars + 1`
+/// records ([`bound_segment`]). A decode holds its segment's whole `EXEMPLARS`
+/// section. Decodes run one at a time without a read CPU gate and up to its
+/// permits at once with one. Beside them are the merged exemplars, at most
+/// `max_exemplars`, and their identities. The object bytes and the records are
+/// not charged to the memory budget; only the per-sample provenance of a
+/// catalog decode is, for as long as that decode runs.
+///
+/// # Second reads
+///
+/// The memory budget refuses a charge that does not fit and does not wait. At
+/// the turn of the first segment refused at a fan-out above 1 no further read
+/// is started, the ones in flight finish, and the segment is read again alone.
+/// From there on segments are read one at a time, and only the refused ones a
+/// second time. A second read repeats one GET. It is in the accounting, and the
+/// check after each merged segment leaves it out, so a memory refusal does not
+/// turn a query within the request limit into one over it.
+async fn read_segments(
+    reads: &SegmentReads<'_>,
+    segments: &[SegmentRef],
+    config: &EngineConfig,
+) -> Result<Vec<CollectedExemplar>, CollectError> {
+    let mut fan_out = config.promql_fetch_fanout().max(1);
+    let mut budget = ReadAheadBudget::new(&reads.accounting.snapshot(), config);
+    let mut merged = MergedExemplars::new(reads.max_exemplars);
+
+    let mut waiting = segments.iter().peekable();
+    let mut in_flight = FuturesOrdered::new();
+    // Outcomes that come before everything in `in_flight`.
+    let mut finished = VecDeque::new();
+    // How many of the first segments, not merged yet, started at a fan-out above 1.
+    let mut started_wide = 0usize;
+    let mut second_reads = 0u64;
+    loop {
+        // A finished read counts until it is merged, so a slow segment cannot
+        // let finished ones pile up behind it.
+        while finished.len() + in_flight.len() < fan_out
+            && let Some(seg) =
+                waiting.next_if(|_| finished.len() + in_flight.len() == 0 || budget.has_room())
+        {
+            budget.start(seg);
+            in_flight.push_back(async move { (seg, reads.read(seg).await) });
+            if fan_out > 1 {
+                started_wide += 1;
+            }
+        }
+        let next = match finished.pop_front() {
+            Some(outcome) => Some(outcome),
+            None => in_flight.next().await,
+        };
+        let Some((seg, mut outcome)) = next else {
+            break;
+        };
+        if started_wide > 0 && matches!(outcome, Err(FetchError::FetchMemoryExhausted { .. })) {
+            fan_out = 1;
+            while let Some(behind) = in_flight.next().await {
+                finished.push_back(behind);
+            }
+            budget.start(seg);
+            second_reads += 1;
+            outcome = reads.read(seg).await;
+        }
+        started_wide = started_wide.saturating_sub(1);
+        merged.merge(outcome?)?;
+
+        let spent = reads.accounting.snapshot().total_s3_requests();
+        if let Some(err) =
+            request_budget_exceeded(spent.saturating_sub(second_reads), config.max_s3_requests)
+        {
+            return Err(CollectError::Api(ServiceError::from_query(err)));
+        }
+    }
+    Ok(merged.collected)
 }
 
 /// Groups collected exemplars by series. Deduplication on the exemplar's full
@@ -1166,7 +1339,7 @@ mod tests {
         FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
     };
     use ravel_object_store::memory::MemoryStore;
-    use ravel_query::RequestLimit;
+    use ravel_query::erasure::ErasurePredicate;
     use ravel_query::http::StaticBearerTokenResolver;
     use ravel_segment::{
         ExemplarInput, IngestBounds, SegmentIdentity, SegmentWriter, SeriesInputV3, SeriesValues,
@@ -1611,6 +1784,32 @@ mod tests {
         state
     }
 
+    /// One segment read and merged into `merged`, as [`read_segments`] does for
+    /// a snapshot of one.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_segment_exemplars(
+        state: &ExemplarsState,
+        tenant_hash: TenantHash,
+        seg: &SegmentRef,
+        matcher_sets: &[Vec<LabelMatcher>],
+        preds: &[ErasurePredicate],
+        start_ns: i64,
+        end_ns: i64,
+        accounting: &QueryAccounting,
+        merged: &mut MergedExemplars,
+    ) -> Result<(), CollectError> {
+        let selection = ExemplarSelection {
+            matcher_sets: matcher_sets.to_vec(),
+            series_ids: None,
+            erasure: preds.to_vec(),
+            start_ns,
+            end_ns,
+        };
+        let reads = SegmentReads::new(state, tenant_hash, selection, accounting);
+        merged.merge(reads.read(seg).await?)?;
+        Ok(())
+    }
+
     /// Writes an L1 part with one series whose single run carries a per-sample
     /// provenance column (ADR-0092) and one exemplar, stored under `key`, and
     /// returns the `SegmentRef` that resolves to it. The EXEMPLARS section is
@@ -1744,8 +1943,7 @@ mod tests {
         let small = Arc::new(ravel_memory::MemoryBudget::new(8));
         let state = build_state_with_budget(Arc::clone(&backend), &small);
         let accounting = QueryAccounting::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut collected = Vec::new();
+        let mut merged = MergedExemplars::new(state.max_exemplars);
         let err = read_segment_exemplars(
             &state,
             tenant().hash(),
@@ -1755,8 +1953,7 @@ mod tests {
             window.0,
             window.1,
             &accounting,
-            &mut seen,
-            &mut collected,
+            &mut merged,
         )
         .await
         .expect_err("an over-budget provenance decode is refused");
@@ -1771,14 +1968,16 @@ mod tests {
             small.accounted_refusals() >= 1,
             "the budget counted the refused provenance admission"
         );
-        assert!(collected.is_empty(), "nothing is collected on a refusal");
+        assert!(
+            merged.collected.is_empty(),
+            "nothing is collected on a refusal"
+        );
 
         // In budget: the matched exemplar is served unchanged.
         let ample = Arc::new(ravel_memory::MemoryBudget::new(64 * 1024 * 1024));
         let state = build_state_with_budget(backend, &ample);
         let accounting = QueryAccounting::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut collected = Vec::new();
+        let mut merged = MergedExemplars::new(state.max_exemplars);
         if read_segment_exemplars(
             &state,
             tenant().hash(),
@@ -1788,17 +1987,20 @@ mod tests {
             window.0,
             window.1,
             &accounting,
-            &mut seen,
-            &mut collected,
+            &mut merged,
         )
         .await
         .is_err()
         {
             panic!("an in-budget read serves the exemplar");
         }
-        assert_eq!(collected.len(), 1, "the matched exemplar is collected");
         assert_eq!(
-            collected[0].1.get(METRIC_NAME_LABEL),
+            merged.collected.len(),
+            1,
+            "the matched exemplar is collected"
+        );
+        assert_eq!(
+            merged.collected[0].1.get(METRIC_NAME_LABEL),
             Some(METRIC),
             "the collected exemplar carries the matched series' name"
         );
@@ -2962,8 +3164,7 @@ mod tests {
                 .collect();
 
         let accounting = QueryAccounting::new();
-        let mut seen = HashSet::new();
-        let mut collected = Vec::new();
+        let mut merged = MergedExemplars::new(state.max_exemplars);
         let stale = read_segment_exemplars(
             &state,
             tenant_hash,
@@ -2973,8 +3174,7 @@ mod tests {
             NOW - NS_PER_HOUR,
             NOW,
             &accounting,
-            &mut seen,
-            &mut collected,
+            &mut merged,
         )
         .await;
         assert!(
@@ -3000,12 +3200,11 @@ mod tests {
             NOW - NS_PER_HOUR,
             NOW,
             &accounting,
-            &mut seen,
-            &mut collected,
+            &mut merged,
         )
         .await;
         assert!(read.is_ok(), "the second GET reads the object");
-        assert_eq!(collected.len(), 1);
+        assert_eq!(merged.collected.len(), 1);
         let total = accounting.snapshot();
         assert_eq!(total.s3_requests(AccountedOp::Get), 2);
         assert_eq!(total.s3_bytes(AccountedOp::Get), object_len);
