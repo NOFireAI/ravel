@@ -643,6 +643,8 @@ def metrics():
     for task in ("maintenance", "compaction", "fold"):
         for op in c.OPS:
             text += '%s{op="%s",task="%s"} %d\n' % (c.CALLS, op, task, calls.get((task, op), 0))
+    for metric in ("ravel_cpu_gate_jobs_total", "ravel_cpu_gate_inline_total"):
+        text += '%s{gate="read",site="scrub"} 16\n%s{gate="read",site="resolve"} %d\n' % (metric, metric, now)
     return text.encode()
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -732,10 +734,10 @@ fi
 expect "a wait that gives up says what is missing" 1 \
   "still missing: the fold of the hour, compaction records read 0 of 8" came_out gave-up
 waited=$(sed -nE 's/.*no sealed hour after ([0-9]+) s;.*/\1/p' "$TMP/gave-up/out")
-if [ -n "$waited" ] && [ "$waited" -le 8100 ]; then
-  ok "the 9,300 s of the wait count from the last flush, a query of 1,200 s included"
+if [ -n "$waited" ] && [ "$waited" -le 8500 ]; then
+  ok "the 9,700 s of the wait count from the last flush, a query of 1,200 s included"
 else
-  bad "the 9,300 s of the wait count from the last flush, a query of 1,200 s included: waited ${waited:-nothing}"
+  bad "the 9,700 s of the wait count from the last flush, a query of 1,200 s included: waited ${waited:-nothing}"
 fi
 if [ -s "$TMP/gave-up/run/last.prom" ] && [ ! -e "$TMP/gave-up/run/sealed.prom" ] && [ -s "$TMP/gave-up/run/ledger.json" ] \
   && [ ! -e "$TMP/gave-up/run/ledger-sealed.json" ] && [ -s "$TMP/gave-up/run/inventory.json" ] \
@@ -1266,7 +1268,8 @@ import cost_ledger_run as c
 how = sys.argv[2]
 HOUR_END = 1_800_000_000
 base = {"stamp": HOUR_END - 2900, "logs": 0, "metrics": 0, "commit": 50, "compaction": 0, "tenants": 1, "unscanned": 0,
-        "fold_logs": 9, "fold_metrics": 9, "fold_spans": 9, "fold": 500, "maintenance": 300, "compacting": 0, "unheld": 0}
+        "fold_logs": 9, "fold_metrics": 9, "fold_spans": 9, "fold": 500, "maintenance": 300, "compacting": 0, "unheld": 0,
+        "scrub_inline": 16, "scrub_job": 0}
 
 def scrape(now):
     text = "%s %d\n%s %d\n%s 0\n%s %d\n" % (
@@ -1282,6 +1285,8 @@ def scrape(now):
     for task, calls in (("fold", "fold"), ("maintenance", "maintenance"), ("compaction", "compacting")):
         for op in c.OPS:
             text += '%s{op="%s",task="%s"} %d\n' % (c.CALLS, op, task, now[calls] if op == "get" else 1)
+    for metric, n in (("ravel_cpu_gate_jobs_total", "scrub_job"), ("ravel_cpu_gate_inline_total", "scrub_inline")):
+        text += '%s{gate="read",site="scrub"} %d\n%s{gate="read",site="resolve"} %d\n' % (metric, now[n], metric, now["fold"])
     return text
 
 folds = {"fold_logs": 1, "fold_metrics": 1, "fold_spans": 1}
@@ -1301,6 +1306,7 @@ story = [
     (5400, dict(folds, fold=76)),
     (5590, {"stamp": ("at", 5589), "maintenance": 70}),              # one more pass
     (5700, dict(folds, fold=96)),
+    (5900, {"stamp": ("at", 5899), "maintenance": 70}),
 ]
 if how == "folded-first":
     story[1] = (4020, {"logs": 2, "metrics": 2, "commit": 1000, "compacting": 700})
@@ -1320,12 +1326,15 @@ if how == "unscanned":
     story[13][1]["unscanned"] = -4
 if how == "unheld":
     story[10][1]["unheld"] = 1
+if how.startswith("scrub"):                                          # scrub-inline-5200: one checked object at 5200
+    _, kind, at = how.split("-")
+    story = sorted(story + [(int(at), {"scrub_" + kind: 1})], key=lambda step: step[0])
 
 now = dict(base)
 first = scrape(now)
 watch = c.SealedHour(first, HOUR_END, 4)
 ends, names = {}, set()
-for t in range(-2400, 5801, 5):
+for t in range(-2400, 6001, 5):
     while story and story[0][0] <= t:
         for name, rise in story.pop(0)[1].items():
             now[name] = HOUR_END + rise[1] if isinstance(rise, tuple) else now[name] + rise
@@ -1333,7 +1342,7 @@ for t in range(-2400, 5801, 5):
     for name, text in watch.scrapes.items():
         if ends.get(name, ("", 0))[0] != text:
             ends[name] = (text, t)
-    if t in (4020, 4800, 5085, 5100, 5300):
+    if t in (4020, 4800, 5085, 5100, 5300, 5315):
         print("at %d %s" % (t, state))
     if done:
         print("done at %d" % t)
@@ -1353,7 +1362,8 @@ WAIT=(python3 "$TMP/wait.py" "$HERE")
 # stamp says (4969 + 300 = 5269, after 5105), so it did not.
 expect "the wait ends after the merge, the fold, and a pass and a fold more" 0 "done at 5405" "${WAIT[@]}" good
 for text in "at 4020 still missing: the fold of the hour" "at 5085 still missing: the fold of the hour, compaction records read 0 of 8" \
-  "at 5300 still missing: one more fold of each signal" "pass from 4969 to 5279" "fold window 1900 lookups, folded at 5105"; do
+  "at 5300 still missing: one more maintenance pass after the fold, with the scrubber at rest" \
+  "at 5315 still missing: one more fold of each signal" "pass from 4969 to 5279" "fold window 1900 lookups, folded at 5105"; do
   if grep -qF -- "$text" "$TMP/out"; then ok "the wait: $text"; else bad "the wait: $text, got: $(cat "$TMP/out")"; fi
 done
 expect "a merge with no fold does not end the wait" 1 "never done; still missing: the fold of the hour" "${WAIT[@]}" no-fold
@@ -1364,6 +1374,17 @@ expect "the wait is for the spans loop's fold of the hour too" 0 "folded at 5405
 expect "two maintained tenants end the run" 1 "the server maintains 2 tenants" "${WAIT[@]}" two-tenants
 expect "a pass that skipped units is not the pass" 0 "pass from 5279 to 5589" "${WAIT[@]}" unscanned
 expect "a pass that skipped a tenant is not the pass" 0 "pass from 5279 to 5589" "${WAIT[@]}" unheld
+# The pass is seen to start at 4970 and to end at 5280. The next one starts there.
+for at in inline-5200 job-5200 inline-4970 inline-4945; do
+  expect "a pass with the scrubber at ${at#*-} is not the pass ($at)" 0 "pass from 5279 to 5589" "${WAIT[@]}" "scrub-$at"
+done
+for at in 5255 5280 5310; do
+  expect "neither of two passes is the pass with the scrubber at $at, near where they meet" 0 "pass from 5589 to 5899" \
+    "${WAIT[@]}" "scrub-inline-$at"
+done
+for at in inline-4940 inline-5315; do
+  expect "a pass with the scrubber at ${at#*-} only is the pass" 0 "pass from 4969 to 5279" "${WAIT[@]}" "scrub-$at"
+done
 expect "the sealed wait needs its hour" 2 "needs --since, --hour-end, --out and --shards" \
   python3 "$CLIENT" wait --url http://127.0.0.1:1 --for sealed --timeout 1
 

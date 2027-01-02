@@ -101,6 +101,8 @@ CACHE_HITS = "ravel_catalog_record_cache_hits_total"
 CACHE_MISSES = "ravel_catalog_record_cache_misses_total"
 STORE_BYTES = "ravel_store_bytes_total"
 SEALED_MODE = "sealed-hour"
+# The objects the scrubber checked, on a worker of the CPU gate or inline.
+SCRUBBED = ("ravel_cpu_gate_jobs_total", "ravel_cpu_gate_inline_total")
 # The shipped interval of maintenance and fold, the least time between the end of
 # a pass and the start of the next full one.
 INTERVAL_S = 300
@@ -108,6 +110,11 @@ INTERVAL_S = 300
 # clock_skew_allowance 5 min and fold_safety_margin 15 min (sealed_watermark_hour
 # in crates/ravel-catalog/src/fold.rs).
 FOLD_SEALED_S = 4800
+# The scrubber lists before the first object of a tick and after the last one. No
+# object is checked then, so a pass counts as free of it only with this many
+# seconds without a checked object on both sides. That it is enough is predicted:
+# the 16 objects of a tick in run 53269771381 took 16 s together.
+SCRUB_REST_S = 30
 
 SCOPE = f_bytes(1, f_str(1, "ravel-cost-ledger-run"))
 WORDS = (
@@ -478,7 +485,12 @@ class SealedHour:
     The pass that is judged lies between two LAST_PASS stamps an interval or more
     apart. The pass that follows a compacting one at once looks at less than a
     full pass does, and its stamp comes sooner. The pass starts an interval after
-    the first stamp at the earliest, and that has to be after the fold."""
+    the first stamp at the earliest, and that has to be after the fold.
+
+    The scrubber ticks once an hour, by a clock of its own, and its store calls
+    are in the `maintenance` task too. So a pass is taken only when the scrubber
+    checked no object from SCRUB_REST_S before its window until SCRUB_REST_S after
+    it. Otherwise the wait goes on to the next pass."""
 
     def __init__(self, first, hour_end, shards):
         self.first = self.previous = first
@@ -489,7 +501,8 @@ class SealedHour:
         self.merged = self.folded = False
         self.folded_at = None
         self.since_sealed = self.since_folded = None
-        self.pass_start = None
+        self.pass_start = self.pass_seen = None
+        self.scrubbed, self.scrubbed_at = self.scrubs(first), float("-inf")
         self.scrapes = {}
 
     @staticmethod
@@ -499,6 +512,10 @@ class SealedHour:
     @staticmethod
     def folds(text):
         return {s: one(text, FOLDS, signal=s) for s in LOOPS}
+
+    @staticmethod
+    def scrubs(text):
+        return sum(one(text, metric, site="scrub") for metric in SCRUBBED)
 
     def lookups(self, text, cache):
         return sum(one(text, m, cache=cache) - one(self.first, m, cache=cache) for m in (CACHE_HITS, CACHE_MISSES))
@@ -510,18 +527,28 @@ class SealedHour:
         now = self.folds(text)
         return {s: int(now[s] - since[s]) if since else 0 for s in LOOPS}
 
-    def see_passes(self, text):
+    def see_scrub(self, text, now):
+        scrubbed = self.scrubs(text)
+        if scrubbed != self.scrubbed:
+            self.scrubbed, self.scrubbed_at = scrubbed, now
+        if self.pass_seen and now >= self.pass_seen[1] + SCRUB_REST_S:
+            began, _, scrapes = self.pass_seen
+            self.pass_seen = None
+            if self.scrubbed_at <= began - SCRUB_REST_S:
+                self.scrapes.update(scrapes)
+
+    def see_passes(self, text, now):
         stamp = one(text, LAST_PASS)
         if stamp == self.stamp:
             return
         failures = Background.passes_failed(text)
         whole = failures == self.failed_passes and not any(one(text, NOT_SCANNED, signal=s) for s in LOOPS)
         if self.folded and self.pass_start and "pass-end" not in self.scrapes:
-            first, scrape_then = self.pass_start
+            first, scrape_then, began = self.pass_start
             if whole and stamp - first >= INTERVAL_S and first + INTERVAL_S >= self.folded_at:
-                self.scrapes.update({"pass-start": scrape_then, "pass-end": text})
+                self.pass_seen = (began, now, {"pass-start": scrape_then, "pass-end": text})
         self.stamp, self.failed_passes = stamp, failures
-        self.pass_start = (stamp, text) if self.merged else None
+        self.pass_start = (stamp, text, now) if self.merged else None
 
     def see(self, text, now):
         """(done, state) after the next scrape, taken at the unix time `now`."""
@@ -543,7 +570,8 @@ class SealedHour:
         if not self.folded and self.merged and fold_rests and compactions >= records and min(since_sealed.values()) >= 1:
             self.folded, self.folded_at, self.since_folded = True, now, self.folds(text)
             self.scrapes["folded"] = text
-        self.see_passes(text)
+        self.see_scrub(text, now)
+        self.see_passes(text, now)
         since_folded = self.rises(text, self.since_folded)
         rests = self.at_rest(text, "fold", "maintenance", "compaction")
         self.previous = text
@@ -556,7 +584,7 @@ class SealedHour:
                 % (compactions, records, since_sealed)
             )
         if "pass-end" not in self.scrapes:
-            missing.append("one more maintenance pass after the fold")
+            missing.append("one more maintenance pass after the fold, with the scrubber at rest")
         if min(since_folded.values()) < 1:
             missing.append("one more fold of each signal, so far %s" % since_folded)
         if not missing and not rests:

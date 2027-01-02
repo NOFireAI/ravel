@@ -83,8 +83,8 @@
 #   - The second scrape follows the last flush and the queries at once. The third,
 #     sealed.prom, follows the merge of the hour for every shard of both signals,
 #     its fold for both, and one more maintenance pass and one more fold of each
-#     signal. An hour can be merged 66 minutes after it ends and is folded from 80
-#     minutes on, so a run takes 1 h 40 min to 2 h 50 min, predicted.
+#     signal. A pass during which the scrubber ran is not that one. An hour can be
+#     merged 66 minutes after it ends and is folded from 80 minutes on, so a run takes 1 h 40 min to 2 h 50 min, predicted.
 #   - ledger.json and ledger.md price the first scrape to the second, and
 #     ledger-sealed.json and ledger-sealed.md the second to the third.
 #   - It also leaves fold-before.prom, folded.prom, pass-start.prom and
@@ -263,11 +263,13 @@ if [ "$MODE" = sealed-hour ]; then
   # From the last flush, which is 600 s or more into the hour. The wait starts
   # after the queries, and the time they took is taken off. The hour is
   # sealed for the fold 80 minutes after its end. An interval is 330 s at most,
-  # its jitter included, and the wait takes up to three: for the fold, for another
-  # one when a fold was running at the 80 minutes, and for one more pass and fold.
-  # 3,600 + 4,800 + 3 x 330 - 600 = 8,790 s, and the rest is for the work itself.
-  SEALED_TIMEOUT_S=9300
-  # 60 s to be ready + 610 + 120 + 9,300 = 10,090 s of 10,800, the queries
+  # its jitter included, and the wait takes up to five: for the fold, for another
+  # one when a fold was running at the 80 minutes, for one more pass and fold, and
+  # for two more passes when the hourly scrubber ran where two passes meet. A pass
+  # is taken 30 s after it ended. 3,600 + 4,800 + 5 x 330 + 30 - 600 = 9,480 s, and
+  # the rest is for the work itself.
+  SEALED_TIMEOUT_S=9700
+  # 60 s to be ready + 610 + 120 + 9,700 = 10,490 s of 10,800, the queries
   # included.
   # shellcheck disable=SC2034  # read by spawn in drill-lib.sh
   LIFE=180m
