@@ -58,6 +58,8 @@ use crate::tenant_config::DeclaredTypedColumn;
 
 mod count_index_refs;
 use count_index_refs::CountIndexRefs;
+mod postings_build;
+use postings_build::{CarriedNames, PreviousObjects};
 mod rollup_builder;
 pub use rollup_builder::{
     RequestTally, RollupDaySkip, RollupPassCost, RollupPassError, RollupPassFailure,
@@ -5298,75 +5300,51 @@ impl Catalog {
             // field 12 (ADR-5255 decision 5).
             let mut previous_parts_attempted = 0usize;
             let mut count_index_refs = CountIndexRefs::default();
-            let (mut entries, buckets, rebuilt, previous_entries_len, _previous_charge) =
-                match &head_state {
-                    HeadState::Valid { head, .. } => match self
-                        .load_previous_entries(
-                            tenant,
-                            head,
-                            &mut held_open_probe_cache,
-                            &mut previous_parts_attempted,
-                            &mut counters,
-                            &mut count_index_refs,
-                        )
-                        .await
-                    {
-                        Ok((entries, previous_charge)) => {
-                            let buckets = incremental_buckets(
-                                &generations,
-                                head.watermark_hour,
-                                watermark_hour,
-                            );
-                            let previous_entries_len = entries.len();
-                            (
-                                entries,
-                                buckets,
-                                false,
-                                previous_entries_len,
-                                previous_charge,
-                            )
-                        }
-                        // A refused decode reservation fails this fold tick; the
-                        // next tick retries. Rebuilding instead would re-list
-                        // and re-read every hour the HEAD covers, far more than
-                        // the one part that was just refused.
-                        Err(CatalogError::MemoryExhausted(exhausted)) => {
-                            return Err(CatalogError::MemoryExhausted(exhausted));
-                        }
-                        // A part naming another tenant is an isolation breach
-                        // (ADR-0050 §2), which a rebuild would leave unreported,
-                        // the same answer `load_previous_postings` gives.
-                        Err(err) if is_foreign_part(&err) => return Err(err),
-                        // A part a newer build wrote (ADR-4233 H1): a rebuild
-                        // from the commit layout would CAS a HEAD that drops
-                        // what the newer format carries.
-                        Err(err) if is_newer_part(&err) => return Err(err),
-                        // A GET that failed with anything but `NotFound`
-                        // left the part unread and its version unchecked; the
-                        // rebuild's HEAD would drop it (ADR-4233 H1).
-                        Err(CatalogError::Store(err)) if !matches!(err, StoreError::NotFound) => {
-                            return Err(CatalogError::Store(err));
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                tenant = %tenant.to_hex(),
-                                "previous snapshot part unreadable, rebuilding from commit layout"
-                            );
-                            count_index_refs = CountIndexRefs::default();
-                            let buckets = self
-                                .discover_buckets(
-                                    tenant,
-                                    signal,
-                                    &generations,
-                                    watermark_hour,
-                                    &mut counters,
-                                )
-                                .await?;
-                            (Vec::new(), buckets, true, 0, Vec::new())
-                        }
-                    },
-                    HeadState::Absent | HeadState::Corrupt { .. } => {
+            let (mut entries, buckets, rebuilt, _previous_charge) = match &head_state {
+                HeadState::Valid { head, .. } => match self
+                    .load_previous_entries(
+                        tenant,
+                        head,
+                        &mut held_open_probe_cache,
+                        &mut previous_parts_attempted,
+                        &mut counters,
+                        &mut count_index_refs,
+                    )
+                    .await
+                {
+                    Ok((entries, previous_charge)) => {
+                        let buckets =
+                            incremental_buckets(&generations, head.watermark_hour, watermark_hour);
+                        (entries, buckets, false, previous_charge)
+                    }
+                    // A refused decode reservation fails this fold tick; the
+                    // next tick retries. Rebuilding instead would re-list
+                    // and re-read every hour the HEAD covers, far more than
+                    // the one part that was just refused.
+                    Err(CatalogError::MemoryExhausted(exhausted)) => {
+                        return Err(CatalogError::MemoryExhausted(exhausted));
+                    }
+                    // A part naming another tenant is an isolation breach
+                    // (ADR-0050 §2), which a rebuild would leave unreported,
+                    // the same answer `load_previous_postings` gives.
+                    Err(err) if is_foreign_part(&err) => return Err(err),
+                    // A part a newer build wrote (ADR-4233 H1): a rebuild
+                    // from the commit layout would CAS a HEAD that drops
+                    // what the newer format carries.
+                    Err(err) if is_newer_part(&err) => return Err(err),
+                    // A GET that failed with anything but `NotFound`
+                    // left the part unread and its version unchecked; the
+                    // rebuild's HEAD would drop it (ADR-4233 H1).
+                    Err(CatalogError::Store(err)) if !matches!(err, StoreError::NotFound) => {
+                        return Err(CatalogError::Store(err));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            tenant = %tenant.to_hex(),
+                            "previous snapshot part unreadable, rebuilding from commit layout"
+                        );
+                        count_index_refs = CountIndexRefs::default();
                         let buckets = self
                             .discover_buckets(
                                 tenant,
@@ -5376,19 +5354,42 @@ impl Catalog {
                                 &mut counters,
                             )
                             .await?;
-                        (Vec::new(), buckets, true, 0, Vec::new())
+                        (Vec::new(), buckets, true, Vec::new())
                     }
-                    // A newer-format HEAD is not rebuildable (ADR-0066 decision
-                    // 2): rebuilding a single-part HEAD here would CAS-overwrite
-                    // whatever the newer format carries. Fail loudly so the
-                    // operator sees this process is too old for this HEAD, rather
-                    // than falling into the `Corrupt`/`Absent` rebuild path.
-                    HeadState::UnsupportedVersion { format_version, .. } => {
-                        return Err(CatalogError::UnsupportedHeadVersion {
-                            format_version: *format_version,
-                        });
-                    }
-                };
+                },
+                HeadState::Absent | HeadState::Corrupt { .. } => {
+                    let buckets = self
+                        .discover_buckets(
+                            tenant,
+                            signal,
+                            &generations,
+                            watermark_hour,
+                            &mut counters,
+                        )
+                        .await?;
+                    (Vec::new(), buckets, true, Vec::new())
+                }
+                // A newer-format HEAD is not rebuildable (ADR-0066 decision
+                // 2): rebuilding a single-part HEAD here would CAS-overwrite
+                // whatever the newer format carries. Fail loudly so the
+                // operator sees this process is too old for this HEAD, rather
+                // than falling into the `Corrupt`/`Absent` rebuild path.
+                HeadState::UnsupportedVersion { format_version, .. } => {
+                    return Err(CatalogError::UnsupportedHeadVersion {
+                        format_version: *format_version,
+                    });
+                }
+            };
+
+            // What the previous postings' ordinals count, taken here because
+            // `entries` is the previous HEAD's own list only until the first
+            // commit or reconcile change below.
+            let previous_objects = match &head_state {
+                HeadState::Valid { head, .. } if !rebuilt && head.postings.is_some() => {
+                    Some(PreviousObjects::of(&entries))
+                }
+                _ => None,
+            };
 
             // The candidate carry sources of this attempt's incremental leaf
             // build, every previous part with leaves, taken before `entries`
@@ -5975,12 +5976,6 @@ impl Catalog {
                     |entry| stranded.contains(&entry.ingest_hour_bucket),
                 );
             };
-            // A reconcile that changed any hour invalidates the append-only,
-            // stable-ordinal assumption the forward postings merge relies on
-            // (a superseded or removed entry shifts every later ordinal), so
-            // postings must be rebuilt from scratch this fold, exactly as on
-            // the rebuild path.
-            let reconciled = !dirty_hours.is_empty();
             let reused_old_part_hashes: HashSet<[u8; 32]> = span_encodings
                 .iter()
                 .filter_map(|encoding| encoding.as_ref().ok())
@@ -6005,7 +6000,6 @@ impl Catalog {
                     &reused_old_part_hashes,
                     rebuilt,
                     previous_parts_attempted,
-                    rebuilt || reconciled,
                     typed_attr_columns.is_empty(),
                     &dirty_hours,
                     &mut counters,
@@ -6122,8 +6116,7 @@ impl Catalog {
                 .previous_postings_baseline(
                     tenant,
                     &head_state,
-                    rebuilt || reconciled,
-                    previous_entries_len,
+                    previous_objects,
                     &mut counters,
                     &accounting,
                 )
@@ -6134,7 +6127,6 @@ impl Catalog {
                         tenant,
                         signal,
                         previous_postings.take(),
-                        previous_entries_len,
                         &entries,
                         Some(&mut held_label_dicts),
                         &mut counters,
@@ -6644,32 +6636,18 @@ impl Catalog {
                 });
             }
 
-            // Postings are merged forward from the previous fold's postings
-            // object rather than re-decoded from every historical segment:
-            // entries only ever gain a strictly greater ingest_hour_bucket
-            // than the entries a valid HEAD already covers
-            // (`incremental_buckets` only lists hours past the old
-            // watermark), so the sort above always keeps previously-covered
-            // entries at their same ordinal prefix and `decode_start` below
-            // never needs to re-fetch them. On the rebuilt path (corrupt
-            // HEAD, unreadable previous part), or when no usable previous
-            // postings baseline exists (no postings ref on HEAD, or it fails
-            // to load), decoding starts at 0 and every current entry is
-            // fetched once -- a one-time full build, not a partial merge. A
-            // build failure at any entry from `decode_start` onward aborts
-            // the whole index, never publishes a partial one.
+            // The names of an entry the previous HEAD's postings cover are
+            // kept, at the entry's new ordinal, whatever this fold added,
+            // dropped or moved around it. Only the objects of the other
+            // entries are read: the newly sealed hours' and those a reconcile
+            // put in place of what it superseded. Without usable previous
+            // postings (none on HEAD, a rebuild, or a baseline that does not
+            // load) every entry's object is read. A failure at any of them
+            // aborts the whole index, never publishes a partial one.
             //
-            // Level is not gated here: `fetch_segment_names` derives an L1
-            // entry's key and identity the same way `build_segment_ref_from_entry`
-            // does for a query read, so a compacted bucket's `__name__` set
-            // is decoded exactly like an L0 one. The forward-merge ordinal
-            // assumption a compaction rewrite breaks is guarded by
-            // `reconciled` above, not by level: a bucket whose content
-            // changed under an already-recorded ordinal (an L0 run superseded
-            // by its L1 compaction) always lands in `dirty_hours` and forces
-            // `decode_start = 0` here, while a bucket that arrives
-            // already-compacted on its first fold is a plain hour-major
-            // append and never disturbs a previously-recorded ordinal.
+            // Level is not gated: `segment_object_identity` derives a merged
+            // entry's key and footer identity from the entry as it does a
+            // level-0 one's.
             let postings_names = match early_postings {
                 Some(names) => names,
                 None => {
@@ -6677,7 +6655,6 @@ impl Catalog {
                         tenant,
                         signal,
                         previous_postings,
-                        previous_entries_len,
                         &entries,
                         None,
                         &mut counters,
@@ -7177,10 +7154,10 @@ impl Catalog {
     /// the fold drops or replaces that no read path is certain to have read
     /// first:
     ///
-    /// - the HEAD-level `.npost` when postings are rebuilt from scratch
-    ///   (`rebuilt || reconciled`, where `previous_postings_baseline` reads
-    ///   nothing), by its envelope prefix, which holds its only version; the
-    ///   merge path reads and refuses it;
+    /// - the HEAD-level `.npost` on a `rebuilt` fold, where
+    ///   `previous_postings_baseline` reads nothing, by its envelope prefix,
+    ///   which holds its only version; on every other fold that read refuses
+    ///   it;
     /// - a dropped part's `.cstat` when no statistics baseline reads it (a
     ///   rebuild, an untyped tenant (`typed_columns_empty`), or a part
     ///   covering a dirty hour), read whole and decoded, since a column's
@@ -7212,12 +7189,11 @@ impl Catalog {
         reused_old_part_hashes: &HashSet<[u8; 32]>,
         rebuilt: bool,
         previous_parts_attempted: usize,
-        postings_from_scratch: bool,
         typed_columns_empty: bool,
         dirty_hours: &HashSet<u32>,
         counters: &mut RequestCounters,
     ) -> Result<(), CatalogError> {
-        if postings_from_scratch && let Some(postings) = &head.postings {
+        if rebuilt && let Some(postings) = &head.postings {
             self.peek_postings_not_newer(&postings.key, postings.size, counters)
                 .await?;
         }
@@ -7425,8 +7401,8 @@ impl Catalog {
     /// it as a merge baseline: same
     /// hash/tenant/part-binding/decode checks `snapshot_resolve`'s
     /// `load_snapshot_postings` applies at query time, plus an
-    /// `entry_count` check against `previous_entry_count` -- the ordinal
-    /// boundary this fold's merge carries forward, not the post-fold total.
+    /// `entry_count` check against `previous_entry_count`, the length of the
+    /// previous HEAD's entry list, not the post-fold total.
     /// Most failures (no postings ref, a cached entry_count mismatch, a
     /// `NotFound` GET, hash mismatch, decode error, entry_count mismatch)
     /// return `Ok(None)`, so the caller decodes every current entry from
@@ -7631,132 +7607,46 @@ impl Catalog {
         }
     }
 
-    /// The previous HEAD's postings to merge this fold's postings forward
-    /// from: `None` when `from_scratch`, when there is no valid previous HEAD,
-    /// or when [`Catalog::load_previous_postings`] finds no usable baseline.
-    /// Read before the attempt PUTs anything, so a refusal of a postings
-    /// object a newer build wrote leaves the store untouched.
+    /// The previous HEAD's postings, with the data objects their ordinals
+    /// count, for this fold to keep names from: `None` without
+    /// `previous_objects` (a rebuild, or no postings on HEAD), or when
+    /// [`Catalog::load_previous_postings`] finds no usable baseline. Read
+    /// before the attempt PUTs anything, so a refusal of a postings object a
+    /// newer build wrote leaves the store untouched.
     async fn previous_postings_baseline(
         &self,
         tenant: &TenantHash,
         head_state: &HeadState,
-        from_scratch: bool,
-        previous_entries_len: usize,
+        previous_objects: Option<PreviousObjects>,
         counters: &mut RequestCounters,
         accounting: &QueryAccounting,
-    ) -> Result<Option<Vec<NamePostings>>, CatalogError> {
-        match head_state {
-            HeadState::Valid { head, .. } if !from_scratch => {
-                self.load_previous_postings(
-                    tenant,
-                    head,
-                    previous_entries_len as u64,
-                    counters,
-                    accounting,
-                )
-                .await
-            }
-            _ => Ok(None),
-        }
+    ) -> Result<Option<(PreviousObjects, Vec<NamePostings>)>, CatalogError> {
+        let (HeadState::Valid { head, .. }, Some(objects)) = (head_state, previous_objects) else {
+            return Ok(None);
+        };
+        let names = self
+            .load_previous_postings(tenant, head, objects.len() as u64, counters, accounting)
+            .await?;
+        Ok(names.map(|names| (objects, names)))
     }
 
-    /// The fold's name postings for `entries`: merged forward from
-    /// `baseline`, the first `previous_entries_len` entries' postings, when
-    /// there is one, then built by [`Catalog::build_postings`].
-    #[allow(clippy::too_many_arguments)]
+    /// The fold's name postings for `entries`: the names `previous` holds for
+    /// them, and the rest read by [`Catalog::build_postings`].
     async fn fold_postings_names(
         &self,
         tenant: &TenantHash,
         signal: Signal,
-        baseline: Option<Vec<NamePostings>>,
-        previous_entries_len: usize,
+        previous: Option<(PreviousObjects, Vec<NamePostings>)>,
         entries: &[SnapshotEntry],
         held_label_dicts: Option<&mut HeldLabelDicts>,
         counters: &mut RequestCounters,
     ) -> Option<Vec<NamePostings>> {
-        let (baseline, decode_start) = match baseline {
-            Some(names) => (names, previous_entries_len),
-            None => (Vec::new(), 0),
+        let carried = match previous {
+            Some((objects, names)) => CarriedNames::from_previous(&objects, names, entries),
+            None => CarriedNames::none(entries),
         };
-        self.build_postings(
-            tenant,
-            signal,
-            entries,
-            decode_start,
-            baseline,
-            held_label_dicts,
-            counters,
-        )
-        .await
-    }
-
-    /// Build the name-postings index for `entries`, merging forward from `baseline` rather than re-decoding every
-    /// historical segment on every fold: entries before `decode_start` keep
-    /// exactly the ordinals `baseline` already recorded for them, and only
-    /// entries at or past `decode_start` are fetched and decoded. Returns
-    /// `None` on any failure (a segment fetch, identity check, or decode
-    /// error, or a series missing `__name__`), logging the cause: a
-    /// postings build is all-or-nothing over the entries it decodes, never
-    /// partial.
-    ///
-    /// With `held_label_dicts`, each fetched object's metrics `label_value`
-    /// field is offered to it from the bytes in hand, under the entry's
-    /// ordinal; an entry it holds is read by the leaf build with no GET.
-    #[allow(clippy::too_many_arguments)]
-    async fn build_postings(
-        &self,
-        tenant: &TenantHash,
-        signal: Signal,
-        entries: &[SnapshotEntry],
-        decode_start: usize,
-        baseline: Vec<NamePostings>,
-        mut held_label_dicts: Option<&mut HeldLabelDicts>,
-        counters: &mut RequestCounters,
-    ) -> Option<Vec<NamePostings>> {
-        let mut by_name: BTreeMap<String, Vec<u64>> = baseline
-            .into_iter()
-            .map(|np| (np.name, np.ordinals))
-            .collect();
-        for (ordinal, entry) in entries.iter().enumerate().skip(decode_start) {
-            let fetched = fetch_segment_object(self.store(), tenant, signal, entry).await;
-            let mut charge = crate::BudgetCatalogCharge::new(self.memory_budget());
-            let names = match fetched.and_then(|(_, data, location)| {
-                let series = segment_series_from_object(&location, &data, &mut charge)?;
-                let names = segment_names_of_series(&series)?;
-                if let Some(held) = held_label_dicts.as_deref_mut() {
-                    held.offer(ordinal, || {
-                        metrics_label_value_from_object(tenant, &data, &location)
-                    });
-                    held.offer_series(ordinal, || series_index::entry_series_of_catalog(&series));
-                }
-                Ok(names)
-            }) {
-                Ok(names) => {
-                    counters.get_requests += 1;
-                    names
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        tenant = %tenant.to_hex(),
-                        shard = entry.shard,
-                        ingest_hour_bucket = entry.ingest_hour_bucket,
-                        "postings build aborted: segment fetch/decode failed"
-                    );
-                    return None;
-                }
-            };
-            let ordinal = ordinal as u64;
-            for name in names {
-                by_name.entry(name).or_default().push(ordinal);
-            }
-        }
-        Some(
-            by_name
-                .into_iter()
-                .map(|(name, ordinals)| NamePostings { name, ordinals })
-                .collect(),
-        )
+        self.build_postings(tenant, signal, entries, carried, held_label_dicts, counters)
+            .await
     }
 
     // The per-entry `__name__` derivation the postings build consumes is the
@@ -18098,14 +17988,16 @@ pub(crate) mod tests {
         );
         // HEAD and the tenant config, each of the previous HEAD's parts once
         // (`covering` of them in the pre-check, the rest in the main load),
-        // then both commit records in the reconciled bucket H - 1, besides
-        // the folded-HEAD property's re-read where it is evaluated.
+        // then both commit records in the reconciled bucket H - 1 and the
+        // one object the postings build reads before it stops at its fake
+        // bytes, besides the folded-HEAD property's re-read where it is
+        // evaluated.
         let parts = part_keys.len() as u64;
         assert_eq!(parts, 4);
         assert_eq!(covering, 2);
         assert_eq!(
             next.get_requests - head_rereads(folder_id, &next),
-            2 + parts + 2,
+            2 + parts + 2 + 1,
             "{next:?}"
         );
     }
@@ -25286,11 +25178,9 @@ pub(crate) mod tests {
     /// A reconciled fold over a tenant whose parts are mostly reused holds
     /// LABEL_DICT pairs only for the part it builds a leaf for. One object
     /// per hour, one part per hour; a tombstone on the fourth hour makes the
-    /// next fold reconcile, so its postings build fetches every entry whole,
-    /// yet the parts for the first, second, third and fifth hours are reused
-    /// by reference and only the new tail (ordinal 4, nine pairs) is held,
-    /// and released once its leaf is built. Holding by fetch rather than by
-    /// need held all five entries, 45 pairs.
+    /// next fold reconcile. Its postings keep the names of the four entries
+    /// left, whose parts are reused by reference, and it reads the new tail's
+    /// object alone (ordinal 4, nine pairs), held until its leaf is built.
     #[tokio::test]
     async fn a_reconciled_metrics_fold_holds_no_pairs_for_reused_parts() {
         let store = recording_store();
@@ -25344,8 +25234,8 @@ pub(crate) mod tests {
             .filter(|(key, range, _)| key.ends_with(".rseg") && matches!(range, GetRange::Full))
             .count();
         assert_eq!(
-            whole, 5,
-            "the reconciled postings build fetches every entry"
+            whole, 1,
+            "the reconciled postings build reads the new entry"
         );
         assert_eq!(
             take_held_label_dict_log_for_test(),
@@ -25702,8 +25592,7 @@ pub(crate) mod tests {
                 &tenant(),
                 Signal::Metrics,
                 std::slice::from_ref(&entry),
-                0,
-                Vec::new(),
+                CarriedNames::none(std::slice::from_ref(&entry)),
                 None,
                 &mut counters,
             )
@@ -25728,8 +25617,7 @@ pub(crate) mod tests {
                 &tenant(),
                 Signal::Metrics,
                 std::slice::from_ref(&entry),
-                0,
-                Vec::new(),
+                CarriedNames::none(std::slice::from_ref(&entry)),
                 None,
                 &mut counters,
             )
@@ -26005,6 +25893,7 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod merged_postings;
+    mod postings_carry;
     mod refold_without_advance;
     mod rollup_builder;
     mod rollup_carry;
