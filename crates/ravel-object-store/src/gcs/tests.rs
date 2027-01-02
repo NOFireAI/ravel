@@ -89,8 +89,8 @@ async fn create_if_absent_sends_generation_zero() {
 }
 
 /// Under the production retry settings one `put` against a store that answers
-/// 503 at once is one request and ten retries. The error is one ingest retries,
-/// so the next eleven requests are another `put`'s. The backoff is real time.
+/// 503 at once is one request and ten retries, and it returns a retryable
+/// error. The backoff between the requests is real time.
 #[tokio::test]
 async fn one_put_call_under_constant_503_sends_eleven_requests() {
     let fake = fake().await;
