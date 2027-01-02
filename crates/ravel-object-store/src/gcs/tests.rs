@@ -6,7 +6,7 @@ use object_store::client::{HttpConnector, HttpRequestBody};
 use object_store::gcp::GcpCredential;
 use object_store::{ClientOptions, StaticCredentialProvider};
 
-use super::fake::{FakeGcs, RecordedRequest, hex as fake_hex, md5 as fake_md5};
+use super::fake::{FakeGcs, RecordedRequest, ScriptedAnswer, hex as fake_hex, md5 as fake_md5};
 use super::{GcsConfig, GcsStore, is_generation, list_client, store_authority};
 use crate::attempt_latency::assert_agrees_with_billed_counts;
 use crate::conformance::{Property, run_conformance_suite_with_seeder};
@@ -86,6 +86,29 @@ async fn create_if_absent_sends_generation_zero() {
         first.version.0,
         fake.generation_of("c/k").expect("stored").to_string()
     );
+}
+
+/// Under the production retry settings one `put` against a store that answers
+/// 503 at once is one request and ten retries. The error is one ingest retries,
+/// so the next eleven requests are another `put`'s. The backoff is real time.
+#[tokio::test]
+async fn one_put_call_under_constant_503_sends_eleven_requests() {
+    let fake = fake().await;
+    fake.script_next_matching("PUT", "", usize::MAX, ScriptedAnswer::Fail(503));
+    let config = fake.config_with_production_retries();
+    assert!(config.retry.is_none(), "object_store's defaults");
+    let store = GcsStore::new(config).expect("store for the fake");
+
+    let data = Bytes::from_static(b"object");
+    let answer = store
+        .put("l0/k", data, PutOptions::create_if_absent())
+        .await;
+
+    let error = answer.expect_err("every request fails");
+    assert!(error.is_retryable(), "{error:?}");
+    assert_eq!(puts_of(&fake, "l0/k").len(), 11);
+    assert_eq!(fake.requests().len(), 11, "no request but those PUTs");
+    assert_eq!(fake.data_of("l0/k"), None);
 }
 
 #[tokio::test]
