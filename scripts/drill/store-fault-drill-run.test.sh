@@ -68,7 +68,7 @@ class World:
         self.fails = lambda t, s: False
         self.slow = {}  # second of the cell: ms that its scrape takes
         self.gone = ()  # families that /metrics does not have
-        self.answers = {}  # code: (before the arming, after)
+        self.answers = {"200": (900, 4000)}  # code: (before the arming, after)
         self.retries = 0
         self.upstream_errors = 0
         self.late = (0, 0)  # proxy log lines that are written late, and by how many s
@@ -337,7 +337,7 @@ same "  the scrapes do not drift from whole seconds after time zero" \
 also "  stamp.json has the startup line of the performance settings" 'performance default resolved setting=\"cache_max_bytes\"' "$D/raw/stamp.json"
 also "  and the one of the permits" 'logs_refund_rule=request' "$D/raw/stamp.json"
 also "  and the images" '"server_image": "r/server@sha256:0000' "$D/raw/stamp.json"
-absent "  a load generator that counts no answers gives no writer-answers.json" "$D/raw/writer-answers.json"
+same "  a load generator that got no other answer than 2xx counts 0" "$(cat "$D/raw/writer-answers.json")" '{"other_than_2xx": 0}'
 
 new
 check 0 "recorded $D/raw" "a cell with no fault is recorded" record '[]' pass --length-s=60
@@ -372,6 +372,9 @@ not_armed "the startup line says that logs_permits is 16 and not 8" "a startup l
   'w.resolved = w.resolved.replace("\x1b[0m8 ", "\x1b[0m16 ")'
 not_armed 'no startup line "ingest flush permits and head hold (ADR-3718) resolved"' "no startup line" 'w.resolved = None'
 also "  and the server's log is kept" "ravel-server listening" "$D/raw/server.log"
+not_armed 'metrics have no logbench_answers_total with system="drill-1" and a code' "a load generator that counts no answers" 'w.answers = {}'
+not_armed 'metrics have no logbench_answers_total with system="drill-1" and a code' "one that counts those of another system alone" \
+  'page = w.writer; w.writer = lambda: page().replace("logbench_answers_total{system=\"drill-1\"", "logbench_answers_total{system=\"drill-9\"")'
 new
 check 0 "recorded" "a wait admitted in the warm-up is no refusal" record '[]' \
   'w.rises = [("ravel_ingest_head_hold_total{mode=\"all\",outcome=\"admitted\"}", 30000, 1)]' --length-s=30
@@ -582,6 +585,7 @@ same "  each step is run once" "$(started)" 2
 cleaned
 same "  the load generators go first" "$(sed -n 's/^delete \([a-z]*\) store-fault-drill-[0-9a-f]*-1-\([a-z]*\).*/\1 \2/p' "$FAKE/calls" | tr '\n' ' ')" \
   "pod writer pod server configmap config "
+same "  each delete has a time limit" "$(grep '^delete ' "$FAKE/calls" | grep -vc -- ' --timeout=300s$' || true)" 0
 same "  the load generator's address reaches the recorder" \
   "$(grep -c 'exec .*-1-server-2 recorder .*--writer=http://10.0.1.2:9100/metrics --system=drill-2 ' "$FAKE/calls")" 1
 same "  the rule and the permits of each arm do too" \
