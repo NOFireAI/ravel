@@ -1829,6 +1829,7 @@ impl QueryEngine {
                 erasure: &erasure,
                 max_samples: self.config.max_samples,
                 max_series: self.config.max_series,
+                fan_out: self.config.promql_fetch_fanout(),
                 max_bytes_scanned: self.config.max_bytes_scanned,
                 max_s3_requests: self.config.max_s3_requests,
                 deadline: None,
@@ -2191,6 +2192,7 @@ impl QueryEngine {
                 erasure: &erasure,
                 max_samples: samples_remaining,
                 max_series: series_remaining,
+                fan_out: self.config.promql_fetch_fanout(),
                 max_bytes_scanned: bytes_remaining,
                 max_s3_requests: requests_remaining,
                 // The query's own deadline, not a fresh `Instant::now()` plus
@@ -2306,7 +2308,7 @@ impl QueryEngine {
         log_counts.record_dependency_chain(log_depth);
         log_counts.record_service_batches(crate::io_shape::service_batches(
             log_snapshot.segments.len() as u64,
-            self.config.fetch_concurrency.max(1) as u64,
+            self.config.promql_fetch_fanout().max(1) as u64,
         ));
         log_counts.service_batches = stats
             .io_shape
