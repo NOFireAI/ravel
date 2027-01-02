@@ -203,6 +203,9 @@ impl RefusalWatch {
         buffer: BufferReading,
         signals: impl FnOnce() -> SignalReadings,
     ) -> TickLines {
+        // A tick wakes a little after it is due and never before. Whole seconds
+        // give the tick itself, so that ten ticks are always `QUIET`.
+        let at = Duration::from_secs(at.as_secs());
         // A count that went back is no new refusal, and the next tick counts
         // from it.
         let refused = buffer.shed_total.saturating_sub(self.shed_total);
@@ -327,11 +330,6 @@ impl WatchTask {
     pub async fn stop(self) {
         self.0.abort();
         let _ = self.0.await;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
-        self.0.abort_handle()
     }
 }
 
@@ -551,6 +549,26 @@ mod tests {
         rig.refuse(3);
         assert_eq!(rig.ticks(1..=1), [(1, warn(3, 0, 0))]);
         assert_eq!(rig.ticks(75..=90), [(75, info(3, 0))]);
+    }
+
+    /// The tick that sees the refusal wakes 2 ms late and the tenth after it
+    /// 1 ms late, which is 9.999 s apart.
+    #[test]
+    fn ten_ticks_end_the_period_when_their_wake_ups_are_uneven() {
+        let mut watch = RefusalWatch::default();
+        let mut tick = |at_ms, shed_total| {
+            let buffer = BufferReading {
+                shed_total,
+                bytes: 0,
+                peak_bytes: 0,
+                limit_bytes: LIMIT,
+            };
+            let lines = watch.tick(Duration::from_millis(at_ms), buffer, readings);
+            lines.ended.map(|period| period.refused)
+        };
+        assert_eq!(tick(3_002, 1), None);
+        assert_eq!(tick(12_900, 1), None, "nine ticks");
+        assert_eq!(tick(13_001, 1), Some(1), "ten ticks");
     }
 
     #[test]

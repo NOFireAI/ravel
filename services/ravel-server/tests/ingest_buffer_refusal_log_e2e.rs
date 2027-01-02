@@ -159,16 +159,44 @@ fn field<'a>(line: &'a str, name: &str) -> &'a str {
     value
 }
 
-#[tokio::test]
-async fn a_refused_http_write_writes_the_pair_of_lines() {
-    let log = CapturedLog::default();
-    let _guard = tracing::subscriber::set_default(
+/// Sends the log lines of this thread to `log` until the guard is dropped.
+fn capture(log: &CapturedLog) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_writer(log.clone())
             .with_max_level(tracing::Level::INFO)
             .with_ansi(false)
             .finish(),
-    );
+    )
+}
+
+/// The watch ends with the server: a period that is open at a graceful shutdown
+/// gets no closing line. The test below shows that the line comes within the
+/// same 12 ticks while the server runs.
+#[tokio::test]
+async fn shutdown_ends_the_watch() {
+    let log = CapturedLog::default();
+    let _guard = capture(&log);
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let config = ServerConfig {
+        ingest_buffer_budget_limit: IngestByteBudgetLimit::Bounded(LIMIT),
+        ..support::config(Mode::Gateway)
+    };
+    let running = support::start(&store, config).await;
+    let base = format!("http://{}", running.http_addr);
+
+    assert_eq!(post(&base, "logs", logs_body(1, 20_000)).await, 429);
+    tick(1).await;
+    assert_eq!(log.lines(REFUSING).len(), 1, "a period is open");
+    support::stop(running).await;
+    tick(12).await;
+    assert_eq!(log.lines(ENDED), [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn a_refused_http_write_writes_the_pair_of_lines() {
+    let log = CapturedLog::default();
+    let _guard = capture(&log);
     let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
     let commits = faults.hold(Op::Put, Some("/c/".to_string()), Occurrence::Always);
     let store: Arc<dyn ObjectStoreBackend> = faults.clone();

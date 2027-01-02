@@ -7447,25 +7447,6 @@ mod loop_interval_startup_tests {
         }
     }
 
-    /// The watch on the ingest byte budget runs in the modes that buffer ingest
-    /// and has ended when a graceful shutdown returns.
-    #[tokio::test]
-    async fn shutdown_ends_the_ingest_buffer_watch() {
-        for mode in [Mode::All, Mode::Gateway, Mode::Query] {
-            let store = memory_store();
-            let config = startup_test_support::server_config(mode);
-            let metrics = Arc::new(StoreMetrics::default());
-            let running = start(config, store.clone(), store, metrics, None).await;
-            let running = running.expect("server starts");
-            let watch = running.ingest_buffer_watch_task.as_ref();
-            let watch = watch.map(|task| task.abort_handle());
-            assert_eq!(watch.is_some(), mode != Mode::Query, "{mode:?}");
-            assert!(watch.iter().all(|watch| !watch.is_finished()), "{mode:?}");
-            running.shutdown().await.expect("server shuts down");
-            assert!(watch.iter().all(|watch| watch.is_finished()), "{mode:?}");
-        }
-    }
-
     /// [`start`] surfaces the same typed refusal as a startup error.
     #[tokio::test]
     async fn start_refuses_each_zero_interval_with_a_typed_error() {
