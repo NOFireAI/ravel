@@ -956,6 +956,9 @@ jobs:
         run: bash scripts/tests/fleet-result-merge-squash.test.sh
       - name: Fresh-box launcher cases
         run: bash scripts/bench/fresh-box.test.sh
+      # Canned runs typed in the suite: no store, no proxy, no toolchain.
+      - name: Store-fault-drill checker cases (issue #6006)
+        run: bash scripts/drill/check-store-fault-drill.test.sh
       # fetch-pinned-tool/action.yml's download retry logic (issue #4093): a
       # stubbed curl, no network and no cache action needed.
       - name: Fetch-pinned-tool download retry cases (issue #4093)
