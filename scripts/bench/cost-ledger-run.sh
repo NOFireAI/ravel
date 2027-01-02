@@ -256,17 +256,19 @@ if [ "$MODE" = sealed-hour ]; then
   # The queries leave every commit record in the record cache. A sweep drops a
   # tenant that had no query for this long. It comes once in this long plus a
   # tenth, so 63 minutes after the last query at the latest. The fold comes 80
-  # minutes after the hour or later, and the last query before the hour ends or
-  # some minutes after. At the shipped hour the drop could come after the fold.
+  # minutes after the hour or later, so the last query may be up to 17 minutes
+  # after the hour. After a later one fold_gets_per_commit_record can miss its
+  # band. At the shipped hour the drop could come after the fold.
   IDLE_STATE=(--idle-tenant-state-ttl 30m)
-  # From the second scrape, which is 600 s or more into the hour. The hour is
+  # From the last flush, which is 600 s or more into the hour. The wait starts
+  # after the queries, and the time they took is taken off. The hour is
   # sealed for the fold 80 minutes after its end. An interval is 330 s at most,
   # its jitter included, and the wait takes up to three: for the fold, for another
   # one when a fold was running at the 80 minutes, and for one more pass and fold.
   # 3,600 + 4,800 + 3 x 330 - 600 = 8,790 s, and the rest is for the work itself.
   SEALED_TIMEOUT_S=9300
-  # 60 s to be ready + 610 + 120 + 9,300 = 10,090 s, and 4 queries of at most 30 s
-  # each: 10,210 s of 10,800.
+  # 60 s to be ready + 610 + 120 + 9,300 = 10,090 s of 10,800, the queries
+  # included.
   # shellcheck disable=SC2034  # read by spawn in drill-lib.sh
   LIFE=180m
 fi
@@ -633,6 +635,7 @@ fi
 # The background wait counts from here, so the passes and folds it waits for
 # also come after the last flush, and it overlaps the queries.
 python3 "$CLIENT" scrape --url "$URL" --out "$PRIVATE/flushed.prom"
+FLUSHED_AT=$(date -u +%s)
 say "sending $((QUERY_ROUNDS * QUERIES_PER_ROUND)) queries"
 python3 "$CLIENT" query --url "$URL" --token-file "$PRIVATE/token" --rounds "$QUERY_ROUNDS" --timeout "$QUERY_TIMEOUT_S" \
   --rows "$((REQUESTS * LOG_RECORDS))" --series "$METRIC_SERIES" --out "$OUT/client.tsv"
@@ -647,7 +650,7 @@ if [ "$MODE" = sealed-hour ]; then
   say "waiting until the hour that ends at $HOUR_END is merged and folded, and one more pass and fold of each signal ended"
   # A wait that gives up fails the run at its end: the first part is priced first.
   if python3 "$CLIENT" wait --url "$URL" --for sealed --since "$OUT/after.prom" --hour-end "$HOUR_END" \
-    --shards "$SHARDS" --out "$OUT" --timeout "$SEALED_TIMEOUT_S"; then
+    --shards "$SHARDS" --out "$OUT" --timeout "$((SEALED_TIMEOUT_S - ($(date -u +%s) - FLUSHED_AT)))"; then
     echo "third scrape: $(utc)" | tee -a "$OUT/run.txt"
   else
     code=1

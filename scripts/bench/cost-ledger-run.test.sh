@@ -289,6 +289,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         mode = open(tmp + "/mode").read()
         if mode == "slow" and self.path != "/metrics":
             time.sleep(2)
+        if mode == "gone" and self.path != "/metrics":
+            self.close_connection = True
+            return
         if self.path == "/metrics":
             scrapes += 1
             self.answer(metrics(mode).encode())
@@ -345,6 +348,8 @@ expect "a query that misses a row fails" 1 "logs: got 9.0, want 10" ask
 printf slow > "$TMP/mode"
 expect "a query without an answer in time fails" 1 "no answer to the query metrics instant within 1 s" ask 1
 expect "a slow answer in time is counted" 0 $'queries_answered\t8' ask
+printf gone > "$TMP/mode"
+expect "a query whose connection closes fails" 1 "no answer to the query metrics instant: RemoteDisconnected" ask
 printf stuck > "$TMP/mode"
 expect "a flush that does not come fails the run" 1 "no flushed after 1 s" \
   python3 "$CLIENT" wait --url "$URL" --for flushed --timeout 1
@@ -595,7 +600,8 @@ echo '{"total": {"objects": 1, "bytes": 30}, "key_classes": [{"key_class": "data
 EOF
 # The server: a pass every 320 s and a fold of each signal every 310 s, by its
 # clock. The first pass 66 minutes after the hour merges it, and the first fold 80
-# minutes after it folds it, unless the file no-fold is there.
+# minutes after it folds it, unless the file no-fold is there. That one also takes
+# 20 minutes over a query.
 cat > "$TMP/long.py" << 'EOF'
 import http.server, json, os, sys, time
 
@@ -649,6 +655,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
         if self.path == "/metrics":
             body = metrics()
         elif self.path.startswith("/api/v1/series"):
+            if os.path.exists(folder + "/no-fold"):
+                time.sleep(1200)
             body = json.dumps({"data": [0] * 8000}).encode()
         elif self.path.startswith("/api/v1/query_range"):
             body = json.dumps({"data": {"result": [0] * 5}}).encode()
@@ -722,7 +730,13 @@ else
   bad "a sealed-hour run names its mode and has a third scrape, in order: $(cat "$TMP/hour/run/run.txt")"
 fi
 expect "a wait that gives up says what is missing" 1 \
-  "no sealed hour after 9300 s; still missing: the fold of the hour, compaction records read 0 of 8" came_out gave-up
+  "still missing: the fold of the hour, compaction records read 0 of 8" came_out gave-up
+waited=$(sed -nE 's/.*no sealed hour after ([0-9]+) s;.*/\1/p' "$TMP/gave-up/out")
+if [ -n "$waited" ] && [ "$waited" -le 8100 ]; then
+  ok "the 9,300 s of the wait count from the last flush, a query of 1,200 s included"
+else
+  bad "the 9,300 s of the wait count from the last flush, a query of 1,200 s included: waited ${waited:-nothing}"
+fi
 if [ -s "$TMP/gave-up/run/last.prom" ] && [ ! -e "$TMP/gave-up/run/sealed.prom" ] && [ -s "$TMP/gave-up/run/ledger.json" ] \
   && [ ! -e "$TMP/gave-up/run/ledger-sealed.json" ] && [ -s "$TMP/gave-up/run/inventory.json" ] \
   && grep -qF "| fold_compaction_records_read | 8 | none | FAIL: missing |" "$TMP/gave-up/run/judged.md" \
