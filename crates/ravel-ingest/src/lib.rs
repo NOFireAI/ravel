@@ -22,6 +22,7 @@ mod data_puts;
 mod deferral;
 mod delta;
 mod error;
+mod flush_log;
 mod flush_requests;
 mod flush_share;
 mod format_floor;
