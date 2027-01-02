@@ -1,10 +1,14 @@
 //! Which objects a fold reads for its name postings, and that what it
 //! publishes is what a build over the same entries from nothing publishes.
 
+use std::ops::Range;
+
 use proptest::prelude::*;
 use ravel_segment::{CompactionMetaV4, RunInputV7, SeriesInputV7, SeriesValues, ValueKind};
 
+use super::merged_postings::drop_postings;
 use super::*;
+use crate::fold::postings_build::POSTINGS_WHOLE_OBJECT_MAX_BYTES;
 
 #[derive(Default)]
 struct Trace {
@@ -412,6 +416,31 @@ async fn two_changed_hours_in_one_fold_read_only_their_new_objects() {
     folded.refold_reads(vec![merged, output], 36).await;
 }
 
+/// The label index wants the objects of the parts it builds a leaf for. Of
+/// those the postings read only the new one, whole, and the kept entries'
+/// leaves are carried.
+#[tokio::test]
+async fn a_reconcile_with_the_label_index_on_reads_the_new_object_whole() {
+    let inner = Arc::new(MemoryStore::new());
+    let big = (POSTINGS_WHOLE_OBJECT_MAX_BYTES / 8) as usize + 4096;
+    l0(&inner, 0, 1, KIDX_HOUR, &["cpu"]).await;
+    let first = l0(&inner, 0, 2, KIDX_HOUR, &["disk"]).await;
+    let store = TraceStore::over(&inner);
+    let cfg = CatalogConfig {
+        metrics_label_index_max_ratio_ppm: 1_000_000,
+        ..metrics_kidx_config()
+    };
+    let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+    fold_through(&catalog, Signal::Metrics, KIDX_HOUR).await;
+    store.take();
+
+    let merged = compact_sized(&inner, &[&first], &["disk"], big).await;
+    let report = fold_through(&catalog, Signal::Metrics, KIDX_HOUR + 1).await;
+    assert!(report.postings_built && !report.rebuilt, "{report:?}");
+    assert_eq!(report.key_index_entries_carried, 1, "{report:?}");
+    assert_eq!(whole_gets(&store.take()), vec![merged]);
+}
+
 /// Hour 5 held one entry between two others, and the rewrite's output takes
 /// its ordinal.
 #[tokio::test]
@@ -466,6 +495,126 @@ async fn an_entry_moved_by_several_ordinals_keeps_its_names() {
     assert_eq!(names_of(&store).await, BTreeMap::from(expected));
 }
 
+/// The range from the first byte of LABEL_DICT to the last of SERIES_META.
+async fn catalog_range(store: &MemoryStore, key: &str) -> Range<u64> {
+    let object = store.get(key, GetRange::Full).await.expect("object").data;
+    let location = ravel_segment::open_from_full(&object, ReaderLimits::default()).expect("footer");
+    let bounds = location
+        .footer
+        .sections
+        .iter()
+        .filter(|section| [1, 5, 6].contains(&section.kind))
+        .map(|section| (section.offset, section.offset + section.len));
+    let (starts, ends): (Vec<u64>, Vec<u64>) = bounds.unzip();
+    assert_eq!(starts.len(), 3, "a whole-section catalog");
+    *starts.iter().min().expect("start")..*ends.iter().max().expect("end")
+}
+
+/// What the first fold after an upgrade does on a tenant whose merged objects
+/// kept it without postings: each object is read once, the large ones a footer
+/// and the catalog sections, and the next fold reads none of them.
+#[tokio::test]
+async fn missing_postings_are_read_back_once_by_ranges_above_the_threshold() {
+    let inner = Arc::new(MemoryStore::new());
+    let big = (POSTINGS_WHOLE_OBJECT_MAX_BYTES / 8) as usize + 4096;
+    let (mut large, mut small) = (Vec::new(), Vec::new());
+    for hour in 1..=3u32 {
+        let a = l0(&inner, 0, u64::from(hour) * 2, hour, &["a"]).await;
+        let b = l0(&inner, 0, u64::from(hour) * 2 + 1, hour, &["b"]).await;
+        let name = format!("big_{hour}");
+        large.push(compact_sized(&inner, &[&a], &[&name, "up"], big).await);
+        small.push(l0_key(&b));
+    }
+    let cfg = config(1);
+    let catalog = Catalog::new(inner.clone(), cfg).expect("catalog");
+    fold_through(&catalog, Signal::Metrics, 10).await;
+    drop_postings(&inner).await;
+
+    let store = TraceStore::over(&inner);
+    let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+    let report = fold_through(&catalog, Signal::Metrics, 11).await;
+    assert!(report.postings_built && !report.rebuilt, "{report:?}");
+    let mut expected = Vec::new();
+    for key in &large {
+        let size = inner.head(key).await.expect("head").size;
+        assert!(size > POSTINGS_WHOLE_OBJECT_MAX_BYTES, "{size}");
+        let range = catalog_range(&inner, key).await;
+        let len = range.end - range.start;
+        let suffix = KEY_INDEX_FOOTER_SUFFIX_LEN;
+        assert!(suffix + len < size / 50, "{len} of {size}");
+        expected.push((key.clone(), GetRange::Suffix(suffix), suffix));
+        expected.push((key.clone(), GetRange::Range(range.start, range.end), len));
+    }
+    for key in &small {
+        let size = inner.head(key).await.expect("head").size;
+        expected.push((key.clone(), GetRange::Full, size));
+    }
+    let by_key = |gets: &mut Vec<(String, GetRange, u64)>| gets.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut gets = store.take().gets;
+    by_key(&mut gets);
+    by_key(&mut expected);
+    assert_eq!(gets, expected);
+    assert_eq!(
+        npost(&inner).await,
+        npost_from_nothing(&inner, &cfg, 11).await
+    );
+
+    let report = fold_through(&catalog, Signal::Metrics, 12).await;
+    assert!(report.postings_built && !report.no_op, "{report:?}");
+    assert_eq!(store.take().gets, vec![]);
+}
+
+/// A sparse object, whose series sit in SERIES_IDX and SERIES_META_CHUNKS,
+/// gives the same names by range as whole.
+#[tokio::test]
+async fn a_sparse_object_gives_its_names_by_range() {
+    let inner = Arc::new(MemoryStore::new());
+    let names: Vec<String> = (0..ravel_segment::V5_SPARSE_THRESHOLD)
+        .map(|i| format!("metric_{i:05}"))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let record = l0(&inner, 0, 1, 5, &["a"]).await;
+    let key = compact_sized(&inner, &[&record], &refs, 1).await;
+    let size = inner.head(&key).await.expect("head").size;
+    let store = TraceStore::over(&inner);
+    let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+    let mut entries = {
+        fold_through(&catalog, Signal::Metrics, 10).await;
+        collect_head_entries(inner.as_ref(), &read_head(inner.as_ref()).await).await
+    };
+    assert_eq!(names_of(&inner).await.len(), names.len());
+    store.take();
+    // Small on disk, so the entry claims a size that is read by range.
+    assert!(size < POSTINGS_WHOLE_OBJECT_MAX_BYTES, "{size}");
+    entries[0].object_size = POSTINGS_WHOLE_OBJECT_MAX_BYTES + 1;
+    let built = build(&catalog, &entries, None).await.expect("postings");
+    let got: Vec<String> = built.into_iter().map(|posting| posting.name).collect();
+    assert_eq!(got, names);
+    let ranges = store.take().gets;
+    assert!(ranges.iter().all(|(_, range, _)| *range != GetRange::Full));
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+}
+
+/// [`Catalog::build_postings`] over all of `entries`.
+async fn build(
+    catalog: &Catalog,
+    entries: &[SnapshotEntry],
+    held: Option<&mut HeldLabelDicts>,
+) -> Option<Vec<NamePostings>> {
+    let mut counters = RequestCounters::default();
+    let carried = CarriedNames::none(entries);
+    catalog
+        .build_postings(
+            &tenant(),
+            Signal::Metrics,
+            entries,
+            carried,
+            held,
+            &mut counters,
+        )
+        .await
+}
+
 /// HEAD's postings are bound to other parts, so their ordinals count another
 /// list: nothing in them is kept, and every entry is read.
 #[tokio::test]
@@ -504,6 +653,44 @@ async fn newer_postings_fail_a_reconciled_fold() {
     assert!(refused.to_string().contains(&key), "{refused}");
     let after = list_all(store.as_ref(), "t/").await.expect("list").len();
     assert_eq!(before, after);
+}
+
+/// An object above the threshold that another writer's flush wrote is refused
+/// at its footer, before its sections are asked for.
+#[tokio::test]
+async fn a_ranged_read_refuses_an_object_of_another_identity() {
+    let inner = Arc::new(MemoryStore::new());
+    let written = l0(&inner, 0, 1, 5, &["cpu"]).await;
+    let object = inner.get(&l0_key(&written), GetRange::Full).await;
+    let mut claimed = written.clone();
+    claimed.writer_seq = 99;
+    claimed.object_size = POSTINGS_WHOLE_OBJECT_MAX_BYTES + 1;
+    claimed.object_key = keys::data_key(
+        &tenant(),
+        Signal::Metrics,
+        0,
+        Uuid::from_u128(2),
+        1,
+        99,
+        &blake3::hash(&object.as_ref().expect("object").data).into(),
+    )
+    .expect("key");
+    inner
+        .put(
+            &claimed.object_key,
+            object.expect("object").data,
+            PutOptions::default(),
+        )
+        .await
+        .expect("put");
+    let mut coverage = declared_stats::StampCoverage::default();
+    let entry = build_snapshot_entry("record", &claimed, &mut coverage).expect("entry");
+    let store = TraceStore::over(&inner);
+    let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+    assert_eq!(build(&catalog, &[entry], None).await, None);
+    let gets = store.take().gets;
+    assert_eq!(gets.len(), 1, "{gets:?}");
+    assert_eq!(gets[0].1, GetRange::Suffix(KEY_INDEX_FOOTER_SUFFIX_LEN));
 }
 
 /// A commit record listed under a newly sealed hour can name an older hour of
