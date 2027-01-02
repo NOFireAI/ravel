@@ -109,8 +109,10 @@ pub struct ProbeCreateArgs {
     #[arg(long, value_name = "COUNT",
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub pairs: Option<usize>,
-    /// Pairs the natural arm goes on to when the second request was over 1 s
-    /// in 6 to 9 of the first 100. They are read over 300.
+    /// Pairs the natural arm goes on to when the first 100 leave it open: the
+    /// second request was over 1 s in fewer than 10 of them, and it was over 1 s
+    /// in 6 or more, or ended within 0.3 s of the first create in at least 6
+    /// more than the control did. They are read over 300.
     #[arg(long, value_name = "COUNT", default_value_t = 300)]
     pub max_pairs: usize,
     /// PUTs after which no more are sent, whatever the run has found.

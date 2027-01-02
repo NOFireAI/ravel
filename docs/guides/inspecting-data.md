@@ -1541,8 +1541,10 @@ ravel-cli --store gcs --gcs-bucket my-empty-bucket store probe-create --arm late
 
 - **natural** starts 50 uploads a second. When the request of one has been open
   for 1 s, it creates the same name again with the same bytes, and at the same
-  moment a fresh name, the control. It stops at 100 pairs. When the second request
-  took over 1 s in 6 to 9 of those, it goes on to 300.
+  moment a fresh name, the control. It stops at 100 pairs, unless they leave the
+  question open. They do when the second request took over 1 s in fewer than 10 of
+  them, and either took over 1 s in 6 or more or has an excess of 6 or more
+  ([the report](#the-report) says what the excess is). Then it goes on to 300.
 - **forced** makes 20 pairs, one after another. The first create is sent without
   its last 64 KiB, the second create and the control follow when its request has
   been open for 1 s, and the first gets its last bytes when the second has ended,
@@ -1557,13 +1559,14 @@ request timeout run from the moment the request is handed to the HTTP client. An
 upload that gets no token makes no pair and no drop.
 
 Three creates are a pair when all of them have ended, and the requests of the
-second and of the control were both sent before the first ended. A first create
-that got no connection was never open at the store and makes no pair. Creates that
-are no pair are in no count over the pairs, the report lists them as
-`not overlapping`, and the command makes another pair in their place. Their PUTs
-count toward `--max-puts`. The forced arm also sends no more than the three PUTs
-for each pair that it announced, so it can end with fewer pairs than you asked
-for.
+second and of the control were both sent before the first ended. The time a first
+create spends getting a connection counts as open, so one that connects after the
+second request was answered still makes a pair, and one that never connects does
+not. Creates that are no pair are in no count over the pairs, the report lists
+them as `not overlapping`, and the command makes another pair in their place.
+Their PUTs count toward `--max-puts`. The forced arm also sends no more than the
+three PUTs for each pair that it announced, so it can end with fewer pairs than
+you asked for.
 
 After every 409 and every 412 the command reads the name and keeps the answer:
 `absent`, `same`, `other` bytes, or `failed`.
@@ -1582,51 +1585,70 @@ deletes, and the listing at the start, are not in those figures.
 
 If one upload in 7,000 is open for 1 s, a natural run finds its 100 pairs in
 about 700,000 uploads. With no `--max-puts` it stops at 1,000,000 PUTs whatever
-it has found. At 50 a second that is 3 h 53 min and 5 h 33 min. With the list
-prices of S3 Standard and of GCS Standard in one region, $5.00 for a million PUTs
-and $0.40 for a million GETs:
+it has found.
 
-| | 700,000 PUTs | 1,000,000 PUTs |
-|---|---|---|
-| PUTs | 0.7 x $5.00 = $3.50 | 1 x $5.00 = $5.00 |
-| GETs, about 100 after the 412s of 100 pairs | 0.0001 x $0.40 = $0.00004 | $0.00004 |
-| Deletes | free | free |
-| Bytes sent | 700,000 x 780,000 = 546 GB | 780 GB |
-| If soft delete is left on for 7 days, at $0.020 per GiB-month | 508.5 GiB x 7/30 x $0.020 = $2.37 | 726.4 GiB x 7/30 x $0.020 = $3.39 |
+A run that goes on to 300 pairs needs about three times the uploads, 2,100,000 at
+that rate of pairs, and so more than those 1,000,000 PUTs. It then stops sending
+at the limit with about 140 pairs, says that it ended with less than was asked
+for, selects `not-decided` and exits 1. To let it reach 300 pairs, raise
+`--max-puts` above 2,100,000, to 3,000,000 for example.
+
+At 50 a second, 700,000 uploads take 3 h 53 min, 1,000,000 take 5 h 33 min and
+2,100,000 take 11 h 40 min. With the list prices of S3 Standard and of GCS
+Standard in one region, $5.00 for a million PUTs and $0.40 for a million GETs:
+
+| | 700,000 PUTs (100 pairs) | 1,000,000 PUTs (the limit) | 2,100,000 PUTs (300 pairs) |
+|---|---|---|---|
+| PUTs | 0.7 x $5.00 = $3.50 | 1 x $5.00 = $5.00 | 2.1 x $5.00 = $10.50 |
+| GETs, about one after the 412 of each pair | 0.0001 x $0.40 = $0.00004 | about $0.00006 | 0.0003 x $0.40 = $0.00012 |
+| Deletes | free | free | free |
+| Bytes sent | 700,000 x 780,000 = 546 GB | 780 GB | 1,638 GB |
+| If soft delete is left on for 7 days, at $0.020 per GiB-month | 508.5 GiB x 7/30 x $0.020 = $2.37 | 726.4 GiB x 7/30 x $0.020 = $3.39 | 1,525.5 GiB x 7/30 x $0.020 = $7.12 |
 
 Sending the bytes is free from a host in the bucket's region. The 200 objects
-that 100 pairs leave are 156 MB, less than one cent a month. Check your own
-region's prices.
+that 100 pairs leave are 156 MB and the 600 of 300 pairs are 468 MB, less than one
+cent a month each. Check your own region's prices.
 
 ### The report
 
 The report has the counts over the first 100 pairs, in order of the second
 request's send, and over the first 300 when the run went on. Then it names the
-rows of the table below that the counts select, or says `no row applies`. Two
-rows can apply, and then both are named.
+rows of the table below that the counts select, or says `no row applies`.
+
+More than one row can apply, and then each is named. At most one of the first
+three does. `both-slow` always comes with `held-by-the-first`, and
+`conflict-on-gcs` and the two rows of a broken contract can come with any row.
 
 | Row | The counts |
 |---|---|
-| `like-another-key` | The second request took over 1 s in at most 5 pairs of 100, and was answered with a 2xx, a 409 or a 412 before the first ended in 90 or more. |
-| `held-by-the-first` | It took over 1 s in 10 pairs of 100 or more, or ended within 0.3 s of the first in 10 or more. |
-| `not-decided` | It took over 1 s in 6 to 9 of the first 100 pairs, and there are not 300. |
+| `like-another-key` | The second request took over 1 s in at most 5 pairs of 100, was answered with a 2xx, a 409 or a 412 before the first ended in 90 or more, and has an excess of at most 5. |
+| `held-by-the-first` | It took over 1 s in 10 pairs of 100 or more, or has an excess of 10 percent or more over 300 pairs. 100 pairs never select this row on the excess alone. |
+| `not-decided` | There are not 300 pairs, it took over 1 s in fewer than 10 of the first 100, and it either took over 1 s in 6 or more or has an excess of 6 or more. |
 | `both-slow` | The second request and the control both took over 1 s in 10 pairs of 100 or more. |
 | `conflict-on-gcs` | GCS answered a create with a 409, in a pair or not. In the natural arm this row decides nothing that the shares of the pairs leave open. |
 | `refused-without-object` | A create got a 412, and the name held no object. |
 | `created-twice` | Two creates of one name both got a 2xx. |
 | `late-landing` | A dropped create landed more than 60 s after it was dropped. |
 
-Over 300 pairs the same shares decide: 5 percent, 10 percent and 90 percent. The
-first four rows need 100 pairs and come from the natural arm only. In the forced
-arm the first request ends because the second did, so its times say nothing about
-chance.
+Over 300 pairs the same shares decide: 5 percent, 10 percent and 90 percent. A
+share of slow second requests or an excess that is over 5 and under 10 percent
+there selects no row, so a run with no other share row ends undecided. The first
+four rows need 100 pairs and come from the natural arm only. In the forced arm the
+first request ends because the second did, so its times say nothing about chance.
 
-Compare `second ended within 0.3 s of the first` with the same line for the
-control, which is how often that happens by chance. `second failed` counts second
-requests that got no answer, or one other than a 2xx, a 409 or a 412. One that
-failed before the first ended is in `second ended before the first` and not in
-`second answered before the first ended`, which `like-another-key` is read from.
-One that hung until the request timeout is in `second over 1 s`.
+The excess is `second ended within 0.3 s of the first` less the same line for the
+control. The report prints it below the two, as `excess of the second over the
+control`. The second request and the control are sent when the first create has
+been open for 1 s. A first create that ends soon after that ends within 0.3 s of
+any fast request sent then, on any name, and the control's line is how often that
+happens. An excess below zero means that the control ended with the first more
+often than the second request did, and counts as at most 5 percent.
+
+`second failed` counts second requests that got no answer, or one other than a
+2xx, a 409 or a 412. One that failed before the first ended is in `second ended
+before the first` and not in `second answered before the first ended`, which
+`like-another-key` is read from. One that hung until the request timeout is in
+`second over 1 s`.
 
 After the rows come a record for each pair, with its names, times in nanoseconds
 from the start of the run, statuses and reads, the same for the creates that did
@@ -1641,7 +1663,7 @@ removes or renames a field, or changes what one means, raises it.
 | Exit code | Meaning |
 |---|---|
 | 0 | The counts decide. In the late arm: as many dropped creates as you asked for were followed for the whole 70 minutes, and no failed read leaves open whether one landed more than 60 s after the drop. |
-| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, a natural run that selects none of the first four rows, even when `conflict-on-gcs` applies, `not-decided`, both `like-another-key` and `held-by-the-first`, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
+| 1 | They do not. That includes fewer pairs than you asked for, fewer than 100 pairs, a natural run that selects none of the first four rows, even when `conflict-on-gcs` applies, `not-decided`, which a run that went on and ran out of PUTs selects, a 412 whose name could not be read, Ctrl-C, and every run of the forced arm. An error also exits 1, with `Error:` on stderr and no report. |
 | 2 | A usage error. |
 | 3 | The store broke the contract: `refused-without-object` or `created-twice`. The run stops at once. |
 
