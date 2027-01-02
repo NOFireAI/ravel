@@ -324,6 +324,15 @@
                           }
                         ]
                       },
+                      "ingestBudgetRefund": {
+                        "description": "When an ingest request's bytes leave the budget that `maxIngestBufferBytes`\ncaps (`--ingest-budget-refund`, ADR-5567). A request's rows can go to\nseveral shards, and each shard writes its rows to object storage in a flush\nof its own. `request` gives back the bytes of the whole request when the\nlast of those flushes ends, so one slow flush keeps all of them counted.\n`piece` gives back each shard's part when that shard's flush ends;\n`ravel-server` does not call it a supported setting yet. The value applies\nto metrics, logs and spans alike. Rendered on the gateway tier only. Omit\nto render no flag and keep `ravel-server`'s own rule, `request`. The\noperator does not check the image's version: set this, `request` included,\nonly with a `ravel-server` image that has `--ingest-budget-refund`, which\nis the release after v0.42.0 or newer, since an older image refuses to\nstart with the unknown flag and its gateway pods restart-loop.",
+                        "enum": [
+                          "request",
+                          "piece"
+                        ],
+                        "nullable": true,
+                        "type": "string"
+                      },
                       "maxInflightFlushes": {
                         "description": "Per-shard cross-tenant flush isolation bound (`--max-inflight-flushes`).\nIt caps how many flushes a shard actor runs at once, so one tenant's\nstalled flush cannot block co-resident tenants beyond this many permits.\nIngest runs only in the gateway tier (the query and maintain modes never\nenter the ingest path), so this is a gateway-only field.\nOmit to keep `ravel-server`'s own default of 8 (ADR-2708 D3). The CRD\nschema enforces a minimum of 1 at admission: `ravel-server` rejects 0\nas a flush deadlock.",
                         "format": "uint32",

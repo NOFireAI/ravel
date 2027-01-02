@@ -1991,6 +1991,12 @@ pub fn desired_gateway_deployment(
         args.push("--max-ingest-buffer-bytes".to_string());
         args.push(ceiling.to_string());
     }
+    // Unset must render nothing, not `request`: a ravel-server image older than
+    // the flag refuses to start when it is given one.
+    if let Some(refund) = spec.gateway.ingest_budget_refund {
+        args.push("--ingest-budget-refund".to_string());
+        args.push(refund.flag_value().to_string());
+    }
     // Only `--mode gateway` binds the OTLP and OTAP listeners, so the default
     // acknowledgement goes here alone. Unset renders nothing, so the server's
     // own default applies and the argv stays as before the field existed.
@@ -5040,8 +5046,8 @@ mod tests {
         AdminListenerSpec, AffinityBackend, AffinityKeySpec, DEFAULT_AFFINITY_SUBSET_SIZE,
         DefaultIngestMode, DistributedQuerySpec, FoldSpec, GatewayApiExposureSpec,
         GatewayExposureSpec, GatewayReference, GatewaySpec, GcSpec, IngestAffinitySpec,
-        LocalSecretRef, MaintainSpec, ProbesSpec, QuerySpec, RequiredIngestMode, RetentionSpec,
-        S3Spec, StorageSpec,
+        IngestBudgetRefund, LocalSecretRef, MaintainSpec, ProbesSpec, QuerySpec,
+        RequiredIngestMode, RetentionSpec, S3Spec, StorageSpec,
     };
     use std::collections::BTreeMap;
 
@@ -5085,6 +5091,7 @@ mod tests {
                 max_inflight_flushes: None,
                 max_inflight_flushes_per_tenant: None,
                 max_ingest_buffer_bytes: None,
+                ingest_budget_refund: None,
                 default_ingest_mode: None,
                 required_ingest_mode: None,
                 autoscaling: None,
@@ -5368,6 +5375,57 @@ mod tests {
         );
         assert_eq!(with_field(serde_json::json!(1)).expect("1 parses"), Some(1));
         assert_eq!(parse(None).expect("no gateway block parses"), None);
+    }
+
+    /// `spec.gateway.ingestBudgetRefund` renders `--ingest-budget-refund` once,
+    /// with the value as `ravel-server` spells it, on the gateway Deployment
+    /// and on no other workload; unset, no workload carries the flag and the
+    /// gateway argv is as it was before the field existed.
+    #[test]
+    fn gateway_renders_ingest_budget_refund_when_set() {
+        const FLAG: &str = "--ingest-budget-refund";
+        let rendered = |refund: Option<IngestBudgetRefund>| {
+            // `ravelNative`, so the ingest-router Deployment is rendered too.
+            let mut spec = ravel_native_spec(3, AffinityKeySource::AuthorizationHeader);
+            spec.gateway.ingest_budget_refund = refund;
+            workload_pod_templates(&spec)
+        };
+        for (refund, want) in [
+            (None, None),
+            (Some(IngestBudgetRefund::Request), Some("request")),
+            (Some(IngestBudgetRefund::Piece), Some("piece")),
+        ] {
+            let workloads = rendered(refund);
+            assert_eq!(
+                workloads.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                ["gateway", "query", "maintain", "router", "qualify"]
+            );
+            for (workload, template) in &workloads {
+                let args = pod_template_args(template);
+                let want = want.filter(|_| *workload == "gateway");
+                assert_eq!(
+                    args.iter()
+                        .filter(|a| a.contains("ingest-budget-refund"))
+                        .count(),
+                    usize::from(want.is_some()),
+                    "{refund:?}: {workload}: {args:?}"
+                );
+                assert_eq!(
+                    arg_value(&args, FLAG).as_deref(),
+                    want,
+                    "{refund:?}: {workload}: {args:?}"
+                );
+            }
+        }
+
+        let unset = base_spec();
+        assert_eq!(unset.gateway.ingest_budget_refund, None);
+        let [expected_gateway, _, _] = base_spec_expected_args();
+        assert_eq!(
+            args_of(&desired_gateway_deployment(&unset, "prod", &ctx())),
+            expected_gateway,
+            "unset: gateway argv unchanged"
+        );
     }
 
     #[test]

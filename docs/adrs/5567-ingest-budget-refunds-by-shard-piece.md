@@ -369,9 +369,9 @@ or its task is dropped.
   writes one WARN at startup when `request` was asked; the operator stops
   rendering the flag and keeps the field in the schema as accepted and
   ignored; a test starts that server with the flag present. Step two, a
-  server that no longer parses the flag, names the oldest operator release
-  that renders it. Task 8 writes this rule in `docs/guides/kubernetes.md`
-  beside the field.
+  server that no longer parses the flag, names the first operator release
+  that does not render it, which is the oldest one that can run that server.
+  Task 8 writes this rule in `docs/guides/kubernetes.md`.
 - Under `--max-ingest-buffer-bytes 0` nothing is refused and the gauge still
   tracks, part by part.
 
@@ -1573,7 +1573,8 @@ the table only names.
 Tasks 1a, 2, 8b, 9a and 13 have landed (#5692, #5967, #5693, #5694, #5695).
 Test A2t of task 2 passed. Task 3 has landed (#5977 and #5982), and no default
 has moved: the new rule applies only when the hidden flag
-`--ingest-budget-refund piece` is given. Task 1b has landed: the counter
+`--ingest-budget-refund piece` is given. Task 4 has landed (#6022), with 8
+permits still the default for logs. Task 8 has landed (#6033). Task 1b has landed: the counter
 `ravel_ingest_flush_store_requests_total` (#5998) and the two log lines,
 `flush upload slow` and `flush committed` (#6005). Tasks 5 and 6 have landed
 (#6026), with every figure inside its band. Task 7a has landed (#6009).
