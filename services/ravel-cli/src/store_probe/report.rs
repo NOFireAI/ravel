@@ -2,7 +2,7 @@
 //! of ADR-5567's table they select, and the report in text and JSON.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 
 use ravel_object_store::create_probe::{CreateAnswer, CreateResult, FailureKind, ReadAnswer};
 use serde::Serialize;
@@ -144,6 +144,9 @@ pub(super) struct Counts {
     pub second_ended_within_300ms_of_first: usize,
     /// The chance level of the line above.
     pub control_ended_within_300ms_of_first: usize,
+    /// The first of the two lines above less the second. Negative when the
+    /// control ended with the first more often.
+    pub excess_ended_within_300ms_of_first: i64,
     /// Any of the three creates of a pair.
     pub answers_409: usize,
     pub answers_412_name_absent: usize,
@@ -178,6 +181,13 @@ impl Counts {
             }),
             second_ended_within_300ms_of_first: pairs_where(&|p| p.second.ended_with(&p.first)),
             control_ended_within_300ms_of_first: pairs_where(&|p| p.control.ended_with(&p.first)),
+            excess_ended_within_300ms_of_first: pairs
+                .iter()
+                .map(|p| {
+                    i64::from(p.second.ended_with(&p.first))
+                        - i64::from(p.control.ended_with(&p.first))
+                })
+                .sum(),
             answers_409: answers(&|a| a.status == Some(409)),
             answers_412_name_absent: answers(&|a| a.is_412_with("absent")),
             answers_412_other_bytes: answers(&|a| a.is_412_with("other")),
@@ -201,17 +211,26 @@ impl Counts {
         if self.pairs < FIRST_WINDOW {
             return Vec::new();
         }
+        // A negative excess is no sign that the first create holds the second.
+        let excess = usize::try_from(self.excess_ended_within_300ms_of_first).unwrap_or(0);
+        let all_read = self.pairs >= SECOND_WINDOW;
         let slow_is_rare = self.at_most(self.second_over_1s, 5);
         let slow_is_common = self.at_least(self.second_over_1s, 10);
+        let excess_is_low = self.at_most(excess, 5);
+        // 100 pairs show an excess of 10 percent by chance too often.
+        let excess_is_high = all_read && self.at_least(excess, 10);
         let mut rows = Vec::new();
-        if slow_is_rare && self.at_least(self.second_answered_before_first, 90) {
+        // At most one of the first three rows applies: the first needs both
+        // shares at 5 percent or less, the second needs one of them at 10 or
+        // more, and the third rules both of those out.
+        if slow_is_rare && excess_is_low && self.at_least(self.second_answered_before_first, 90) {
             rows.push(Row::LikeAnotherKey);
         }
-        if slow_is_common || self.at_least(self.second_ended_within_300ms_of_first, 10) {
+        if slow_is_common || excess_is_high {
             rows.push(Row::HeldByTheFirst);
         }
         // The row sends the run on to 300 pairs, so it is not a reading there.
-        if !slow_is_rare && !slow_is_common && self.pairs < SECOND_WINDOW {
+        if !all_read && !slow_is_common && !(slow_is_rare && excess_is_low) {
             rows.push(Row::NotDecided);
         }
         if self.at_least(self.both_over_1s, 10) {
@@ -235,28 +254,29 @@ pub(super) enum Row {
 }
 
 impl Row {
-    /// The name, the result, and what it changes. `LikeAnotherKey` is stricter
-    /// than the ADR's table, which does not ask for an answer: a second request
-    /// that fails fast shows nothing about the name.
+    /// The name, the result, and what it changes.
     fn texts(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Row::LikeAnotherKey => (
                 "like-another-key",
-                "the second request is over 1 s in at most 5 percent of the pairs, and is \
-                 answered with a 2xx, a 409 or a 412 before the first ends in 90 percent or \
-                 more: it behaves like a request on another key",
+                "the second request is over 1 s in at most 5 percent of the pairs, is answered \
+                 with a 2xx, a 409 or a 412 before the first ends in 90 percent or more, and ends \
+                 within 0.3 s of the first more often than the control by at most 5 percent of \
+                 the pairs: it behaves like a request on another key",
                 "a follow-up decision may add a second request",
             ),
             Row::HeldByTheFirst => (
                 "held-by-the-first",
-                "the second request is over 1 s in 10 percent of the pairs or more, or ends \
-                 within 0.3 s of the first in 10 percent or more: the name, or the first request \
-                 in progress, holds it",
+                "the second request is over 1 s in 10 percent of the pairs or more, or, over 300 \
+                 pairs, ends within 0.3 s of the first more often than the control by 10 percent \
+                 of the pairs or more: the name, or the first request in progress, holds it",
                 "no second request; the next lever is the ceiling",
             ),
             Row::NotDecided => (
                 "not-decided",
-                "the second request is over 1 s in 6 to 9 of 100 pairs: not decided",
+                "over fewer than 300 pairs, the second request is over 1 s in under 10 percent of \
+                 them, and it is over 1 s in more than 5 percent, or ends within 0.3 s of the \
+                 first more often than the control by more than 5 percent: not decided",
                 "the same shares are read over 300 pairs",
             ),
             Row::BothSlow => (
@@ -535,8 +555,7 @@ impl Report {
         };
         // Judged on the shares alone: no row added below answers what they
         // leave open.
-        let contradict = rows.contains(&Row::LikeAnotherKey) && rows.contains(&Row::HeldByTheFirst);
-        let shares_decide = !rows.is_empty() && !rows.contains(&Row::NotDecided) && !contradict;
+        let shares_decide = !rows.is_empty() && !rows.contains(&Row::NotDecided);
         if settings.on_gcs && answers_409 > 0 {
             rows.push(Row::ConflictOnGcs);
         }
@@ -747,36 +766,41 @@ impl Report {
 
 fn write_counts(out: &mut String, most: usize, counts: &Counts) -> std::fmt::Result {
     writeln!(out, "first {} pairs (at most {most}):", counts.pairs)?;
-    for (what, count) in [
-        ("second over 1 s", counts.second_over_1s),
-        ("control over 1 s", counts.control_over_1s),
-        ("both over 1 s", counts.both_over_1s),
+    let counts: [(&str, &dyn Display); 14] = [
+        ("second over 1 s", &counts.second_over_1s),
+        ("control over 1 s", &counts.control_over_1s),
+        ("both over 1 s", &counts.both_over_1s),
         (
             "second ended before the first",
-            counts.second_ended_before_first,
+            &counts.second_ended_before_first,
         ),
         (
             "second answered before the first ended",
-            counts.second_answered_before_first,
+            &counts.second_answered_before_first,
         ),
         (
             "second ended within 0.3 s of the first",
-            counts.second_ended_within_300ms_of_first,
+            &counts.second_ended_within_300ms_of_first,
         ),
         (
             "control ended within 0.3 s of the first",
-            counts.control_ended_within_300ms_of_first,
+            &counts.control_ended_within_300ms_of_first,
         ),
-        ("409s", counts.answers_409),
-        ("412s with the name absent", counts.answers_412_name_absent),
-        ("412s with other bytes", counts.answers_412_other_bytes),
+        (
+            "excess of the second over the control",
+            &counts.excess_ended_within_300ms_of_first,
+        ),
+        ("409s", &counts.answers_409),
+        ("412s with the name absent", &counts.answers_412_name_absent),
+        ("412s with other bytes", &counts.answers_412_other_bytes),
         (
             "412s whose name was not read",
-            counts.answers_412_read_failed,
+            &counts.answers_412_read_failed,
         ),
-        ("pairs with two 2xx", counts.pairs_with_two_2xx),
-        ("second failed", counts.second_failed),
-    ] {
+        ("pairs with two 2xx", &counts.pairs_with_two_2xx),
+        ("second failed", &counts.second_failed),
+    ];
+    for (what, count) in counts {
         writeln!(out, "  {what:<42}{count:>4}")?;
     }
     Ok(())
