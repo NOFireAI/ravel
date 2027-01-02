@@ -36,6 +36,8 @@ const DAY: u32 = 20_000;
 const DAY_NS: i64 = DAY as i64 * 24 * HOUR_NS;
 const TENANT: TenantHash = TenantHash([0x5a; 16]);
 const WRITER: Uuid = Uuid::from_bytes([7; 16]);
+/// The process that merged every compacted object.
+const COMPACTOR: Uuid = Uuid::from_bytes([9; 16]);
 const STALE: u64 = 0x7ff0_0000_0000_0002;
 const LIMITS: RollupBuildLimits = RollupBuildLimits {
     max_part_bytes: 1 << 20,
@@ -225,7 +227,7 @@ fn l1(inputs: u8, series: Vec<(u8, Vec<Run>)>) -> Object {
     let identity = SegmentIdentity {
         tenant_hash: TENANT.0,
         shard: 0,
-        writer_id: Uuid::nil().to_string(),
+        writer_id: COMPACTOR.to_string(),
         writer_epoch: 0,
         writer_seq: 0,
     };
