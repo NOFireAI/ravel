@@ -1708,9 +1708,13 @@ mod tests {
             .expect_err("absent");
         put("t/l0/1").await.expect("the third request is served");
         put("t/l0/2").await.expect("the rule is used up");
+        fake.script_next_matching("GET", "/l0/", 1, ScriptedAnswer::Fail(403));
+        store.list("t/l0/", None).await.expect("a listing");
+        let read = store.get("t/l0/2", GetRange::Full).await;
+        assert!(matches!(read, Err(StoreError::AccessDenied(_))), "{read:?}");
         assert_eq!(methods_for(&fake, "t/c/1"), ["PUT"]);
         assert_eq!(methods_for(&fake, "t/l0/1"), ["GET", "PUT", "PUT", "PUT"]);
-        assert_eq!(methods_for(&fake, "t/l0/2"), ["PUT"]);
+        assert_eq!(methods_for(&fake, "t/l0/2"), ["PUT", "GET"]);
 
         // The write lands, its answer does not, and the store client's own
         // retry finds the object there.
