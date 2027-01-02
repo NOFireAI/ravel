@@ -324,6 +324,36 @@ connection, a pushed-but-broken main).
   export. It
   first runs the cases, `scripts/bench/cost-ledger-run.test.sh`, on canned
   scrapes and ledgers and a fake server.
+- `scripts/drill/check-store-fault-drill.py --bands FILE --bands-sha256 HEX
+  --run DIR --cells LIST --arms LIST`: judges a run of the store fault drill
+  (issue #6006, task 9d of ADR-5567) against
+  `scripts/drill/store-fault-drill.bands.toml`, the cell table of that ADR's
+  "Measured first" as a file. All five flags are required, and the lists are
+  comma-separated names of the band file.
+  The SHA-256 of the band file is posted on the tracking issue before the first
+  cell runs, and that value is the one to pass: a file with another hash is
+  refused before it is parsed. The head of the band file says what an entry
+  means, and a comment that starts with `Choice:` marks each place where the
+  ADR's text left a figure open.
+  The run directory holds `figures.tsv` (cell, arm, step, server, figure, value)
+  and, for each cell with a fault, the report and the log of `store_fault_proxy`
+  for each server; the head of the script has the layout. Every figure has to be
+  there once for each of the 3 servers, the reported ones too. Whether a server
+  was clean, refused, or is void is worked out from the counters and the proxy's
+  files and is refused as an input. A void server neither passes nor misses a
+  band, and a lost acknowledged row prints `STOP` in any cell, void or not
+  selected. The summary names the cells and arms that were not selected.
+  Cells M and K are not in the band file: their figures are fixed with the
+  runner.
+  Exit 0 every selected cell passed; 1 a figure is outside its band, missing,
+  repeated, unknown or not a number, a row was lost, or a proxy file is missing
+  or contradicts the block schedule; 3 nothing failed and a cell is void; 64 bad
+  usage, another hash, or a cell that the band file does not have. It needs
+  Python 3.11 and nothing outside the standard library.
+  The drill's runner is not built yet, so no script calls the checker: a person
+  runs it, and the runner will. Cases in
+  `scripts/drill/check-store-fault-drill.test.sh`, on canned runs, run by CI's
+  `doc-scripts-rest`.
 - `scripts/fleet-result-inspect.sh <task-id>`: fetches a dispatched
   task's result branch and prints its commits and diff scope vs `main`,
   for review before merging. Never trust an executor's own "gates green"
