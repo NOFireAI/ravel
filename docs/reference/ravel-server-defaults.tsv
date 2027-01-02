@@ -139,7 +139,7 @@ server:--maintain-unit-concurrency	4	count	clap
 server:--max-flush-delay	2000000000	ns	ravel_ingest::IngestConfig::default().max_flush_delay
 server:--max-flush-delay-idle	40000000000	ns	ravel_ingest::IngestConfig::default().max_flush_delay_idle
 server:--max-inflight-federated-resolves	8	count	clap
-server:--max-inflight-flushes	8	count	clap
+server:--max-inflight-flushes	8	count	ravel_server::config::DEFAULT_MAX_INFLIGHT_FLUSHES
 server:--max-inflight-fragments	32	count	clap
 server:--max-inflight-ingest-requests	1024	count	clap
 server:--max-ingest-buffer-bytes	536870912	bytes	clap

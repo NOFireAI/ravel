@@ -125,7 +125,8 @@ async fn serve_cli(cli: Cli, cores: usize, fixture_dir: &Path) -> anyhow::Result
     )
     .map_err(|e| anyhow::anyhow!("retention: {e}"))?;
     let flush_cadence = cli.resolve_flush_cadence()?;
-    let flush_concurrency = cli.resolve_flush_concurrency();
+    // `resolve_ingest_hold` below carries the logs pair.
+    let flush_concurrency = cli.resolve_flush_concurrency().metrics_and_spans;
 
     let mut config = run::server_config(
         TENANTS,

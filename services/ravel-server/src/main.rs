@@ -139,11 +139,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
 
     // ADR-3718: the flush-backlog head hold. A zero max wait turns it off.
     let ingest_hold = cli.resolve_ingest_hold();
-    tracing::info!(
-        queued_flushes_override = ?ingest_hold.queued_flushes,
-        max_wait_ms = ingest_hold.max_wait.as_millis() as u64,
-        "ingest head hold (ADR-3718) resolved"
-    );
+    ravel_server::ingest_settings::log_ingest_settings(&cli)?;
 
     // OTAP (ADR-0011) is opt-in even in a build with the `otap` feature: the
     // feature links the arrow decode stack, `--otap` decides whether this
@@ -644,7 +640,8 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
     let flush_cadence = cli
         .resolve_flush_cadence()
         .context("failed to resolve flush-cadence flags")?;
-    let flush_concurrency = cli.resolve_flush_concurrency();
+    // The logs pair travels on `ingest_hold`.
+    let flush_concurrency = cli.resolve_flush_concurrency().metrics_and_spans;
 
     // The per-query S3 request budget (ADR-1306 decisions 3 and 5), resolved
     // with the seal margin of the catalog this process folds and resolves
