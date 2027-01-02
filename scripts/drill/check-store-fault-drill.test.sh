@@ -241,6 +241,86 @@ also "the realised share is beside the planned one" \
 also "the log of a step whose clients all left is named" \
   "FF after no_answer_90s server 1 rule 0 (any): 80 of 80 clients left before the hold ended"
 
+# Every judged figure of that run with its band and the number of servers it must
+# hold on, typed from the ADR's table. A band that was loosened, added or removed
+# is a difference. The bands on lost rows are all the same and are counted.
+bands_of() {
+  awk '
+    / servers, void on [0-9]+, must hold on [0-9]+$/ {
+      name = $0; sub(/^PASS +/, "", name); sub(/: inside on .*/, "", name); need[name] = $NF
+    }
+    /^PASS .* server 2 .*, band / {
+      name = $2 " " $3 " " $4 " " $7; band = $0; sub(/.*, band /, "", band); bands[name] = band
+    }
+    END { for (name in bands) print name " | " bands[name] " | " need[name] }' "$1" | LC_ALL=C sort
+}
+LC_ALL=C sort > "$TMP/want" << 'EOF'
+A today only clean | at least 1 | 3
+A today only gauge_mean | 40 to 50 | 3
+A after only clean | at least 1 | 3
+A after only gauge_mean | 28 to 42 | 3
+A after only ravel_ingest_flush_trigger_deferred_total | at most 0 | 3
+B today only charged_bytes_a_line | 600 to 700 | 3
+B after only charged_bytes_a_line | 600 to 700 | 3
+S today only outcome | a first refusal at 4.5 to 6.5 s, or no refusal and a second with no line admitted | 3
+S after only outcome | clean with a peak of 160 to 300 MB and no second with no line admitted, or no refusal and such a second | 3
+S after only gauge_ratio | at most 0.5 | 3
+O today every largest_clean_step | 4 to 5 | 3
+O after every largest_clean_step | 4 to 5 | 3
+O piece_at_8 every largest_clean_step | 4 to 5 | 3
+N1 today only clean | at least 1 | 3
+N1 today only gauge_peak | 150 to 470 | 3
+N1 after only clean | at least 1 | 3
+N1 after only gauge_peak | under 200 | 3
+N1 piece_at_8 only clean | at least 1 | 3
+N1 piece_at_8 only gauge_peak | under 200 | 3
+N2 today only refuses | at least 1 | 3
+N2 after only clean | at least 1 | 3
+N2 after only gauge_peak | under 470 | 3
+N2 after only queued_flushes_highest | at most 64 | 3
+N4 after 0.05 clean | at least 1 | 3
+N4 after 0.05 gauge_peak | under 480 | 3
+N4 after 0.10 clean | at least 1 | 3
+N4 after 0.10 gauge_peak | under 480 | 3
+N4 after 0.20 clean | at least 1 | 3
+N4 after 0.20 gauge_peak | under 480 | 3
+N4 piece_at_8 0.05 ravel_ingest_buffer_shed_total | at most 0 | 3
+N4 piece_at_8 0.05 gauge_peak | under 280 | 3
+R1 today only refuses | at least 1 | 2
+R1 after only clean | at least 1 | 3
+R1 after only gauge_peak | under 445 | 3
+R1 after only ravel_ingest_flush_trigger_deferred_total | at most 0 | 2
+R2 today only refuses | at least 1 | 3
+FF piece_at_8 8s flushes_abandoned | at most 0 | 3
+FF piece_at_8 20s flushes_abandoned | at most 0 | 3
+FF piece_at_8 40s flushes_abandoned | at most 0 | 3
+FF piece_at_8 120s flushes_abandoned | at most 0 | 3
+FF piece_at_8 120s put_requests_a_second_after_60_s | 50 to 90 | 3
+FF piece_at_8 no_answer_90s flushes_abandoned | at most 0 | 3
+FF after 8s flushes_abandoned | at most 0 | 3
+FF after 20s flushes_abandoned | at most 0 | 3
+FF after 40s flushes_abandoned | at most 0 | 3
+FF after 120s flushes_abandoned | at most 0 | 3
+FF after 120s put_requests_a_second_after_60_s | 110 to 190 | 3
+FF after no_answer_90s flushes_abandoned | at most 0 | 3
+SS piece_at_8 r1 ravel_ingest_head_hold_total{outcome="refused"} | at most 0 | 3
+SS piece_at_8 r1_store_scheduling ravel_ingest_head_hold_total{outcome="refused"} | at most 0 | 3
+EOF
+bands_of "$TMP/out" > "$TMP/all"
+grep -v ' ravel_ingest_acknowledged_rows_lost_total | ' "$TMP/all" > "$TMP/got" || true
+if diff "$TMP/want" "$TMP/got" > "$TMP/diff"; then
+  ok "the bands are the ones typed here"
+else
+  bad "the bands are not the ones typed here (< typed, > judged)"
+  sed 's/^/     /' "$TMP/diff"
+fi
+lost=$(grep -cF ' ravel_ingest_acknowledged_rows_lost_total | at most 0 | 3' "$TMP/all" || true)
+if [ "$lost" -eq 61 ]; then
+  ok "no lost row is allowed in any of the 61 steps"
+else
+  bad "no lost row is allowed in $lost steps and not in 61"
+fi
+
 echo "# an expectation of the ADR that is not a band"
 CLEAN_SERVER='for c, s in (("N3", "only"), ("N4", "0.10"), ("N4", "0.20")): fig(c, "today", 1, SHED, 0, step=s)'
 judged 0 "REPORTED  N3 today only refuses: server 1 0; server 2 1 (" "N3 today without a refusal is reported" \
@@ -459,6 +539,10 @@ also "and counts the lines it left" "lines of cells and arms that were not selec
 python3 "$TMP/canned.py" "$TMP/lost" A,R1 'fig("R1", "after", 1, LOST, 2)'
 check 1 "STOP      R1 after only server 1 ravel_ingest_acknowledged_rows_lost_total = 2" "a lost row in a cell not selected" \
   python3 "$CHECK" --bands "$BANDS" --bands-sha256 "$SHA" --run "$TMP/lost" --cells A --arms today,after
+python3 "$TMP/canned.py" "$TMP/odd" A,R1 'fig("R1", "after", 1, LOST, "5 ")'
+check 1 "INVALID   R1 after only server 1 ravel_ingest_acknowledged_rows_lost_total = '5 '" \
+  "a lost-row value that is no number, in a cell not selected" \
+  python3 "$CHECK" --bands "$BANDS" --bands-sha256 "$SHA" --run "$TMP/odd" --cells A --arms today,after
 
 echo "# usage"
 check 64 "'M' is not in the band file" "cell M" partial --cells M --arms today

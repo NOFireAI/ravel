@@ -308,6 +308,9 @@ class Check:
                           % (number, " ".join(place), server, figure))
             elif place not in self.places:
                 self.unselected_lines += 1
+                if figure == self.bands.stop and not NUMBER.fullmatch(value):
+                    self.fail("INVALID", "%s server %s %s = %r is not a finite number"
+                              % (" ".join(place), server, figure, value))
             else:
                 found.setdefault(place + (server,), {}).setdefault(figure, []).append(value)
         for place in self.places:
