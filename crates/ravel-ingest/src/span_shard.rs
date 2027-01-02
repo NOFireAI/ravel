@@ -1821,8 +1821,9 @@ impl SpanShardActor {
     }
 
     /// Publishes this shard's oldest unwritten arrival. It reads every buffer,
-    /// so it runs at the age tick and at the end of a drain, and not on a
-    /// message.
+    /// so it does not run on a message: it runs at the age tick, after each
+    /// flush that a drain reaps, and at the end of a drain that leaves the
+    /// actor running.
     fn publish_unwritten(&self) {
         let buffers = self.tenants.values();
         self.unwritten

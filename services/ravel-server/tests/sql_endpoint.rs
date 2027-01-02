@@ -1524,6 +1524,7 @@ fn ddl_metrics_router(
         metrics_tenant_labels: false,
         query_accounting,
         metrics_tenant_allowlist: Arc::new(std::collections::HashSet::new()),
+        ingest_buffer_peaks: Default::default(),
         ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
             ravel_ingest::IngestByteBudgetLimit::Unlimited,
         ),

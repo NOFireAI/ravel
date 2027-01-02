@@ -4,6 +4,7 @@ Status: Accepted (2026-09-16). Issue #1692. Amends ADR-0044 rejected
 alternative 6 and the permitted-label list in ADR-0044 section 4.
 
 Amends: ADR-0044 (rejected alternative 6, the permitted-label list in section 4)
+Amended-by: ADR-5567
 
 ## Context
 
@@ -76,6 +77,7 @@ number the operator chooses: `shard_count` defaults to 4
    `ravel_ingest_shard_off_actor_seconds_total` (counters, nanoseconds
    rendered as seconds). `flush_permit_wait` keeps the meaning ADR-1642 gave
    it: a sum over concurrently waiting tasks that can exceed wall time.
+   (See the open-flushes amendment below: the family has a seventh series.)
 
 4. **Every configured shard renders, including idle ones.** The renderer
    emits a sample for each index below the router's current active shard
@@ -91,13 +93,14 @@ number the operator chooses: `shard_count` defaults to 4
    gains the on-actor and off-actor recording the other two actors already
    have, so all three pipelines render the same six samples.
    (See the shard-count amendment below: the span router also lacked the
-   enqueue count.)
+   enqueue count. See the open-flushes amendment below: they are seven.)
 
 6. **No cap on the rendered shard count.** The exposition grows linearly
    with `--shards`, and the ADR-0075 request budget already scales with the
    same number. A truncated family would hide exactly the shard an operator
    is looking for, so none is offered; the observability guide states the
    per-scrape size as `6 * signals * shards` series.
+   (See the open-flushes amendment below: it is now seven times.)
 
 ```mermaid
 flowchart LR
@@ -143,8 +146,8 @@ flowchart LR
   is narrower and exact: a per-shard family carries no tenant and no
   operation dimension.
 - Each gateway or `all` process adds `6 * signals * shards` series to its
-  scrape, 72 at the defaults. The count is stated in the observability
-  guide next to the flag that sets it.
+  scrape, 72 at the defaults (84 by the open-flushes amendment below). The
+  count is stated in the observability guide next to the flag that sets it.
 - The operator diagnosis changes from raising `--shards` to fixing the
   collector: the per-shard series shows the pinned shard, and the
   precondition paragraph T7f adds to docs/guides/ingest.md names the
@@ -178,7 +181,8 @@ locking on the render path. So the family zero-fills shards 0 to
 `shard_count - 1` of the configured default. A tenant resharded above the
 default renders its extra shard indices only once they have recorded
 activity, and one shard index sums every generation's actor at that index.
-Decision 6's per-scrape size of `6 * signals * shards` series therefore holds
+Decision 6's per-scrape size of `6 * signals * shards` series (seven times by
+the open-flushes amendment below, whose series is not summed) therefore holds
 only while no tenant's shard count differs from the configured one.
 
 Decision 5 said the span pipeline lacked only the on-actor and off-actor
@@ -187,3 +191,21 @@ spans. It also lacked the enqueue count, so for spans
 always read 0. `span_router.rs` now records an enqueue after each successful
 send into a shard channel, at the same point the metrics and log routers do,
 and all three pipelines render the same six samples.
+
+## Amendment (2027-01-02, ADR-5567): open flushes by shard, a seventh series
+
+<!-- amendment-applies: sections="Decision|Consequences|Amendment (2026-09-26): the rendered shard count is the configured default" pointer="open-flushes amendment" -->
+<!-- amendment-supersedes: phrase="`6 * signals * shards`" pointer="open-flushes amendment" -->
+<!-- amendment-supersedes: phrase="72 at the defaults" pointer="open-flushes amendment" -->
+
+1. The per-shard family has a seventh series,
+   `ravel_ingest_shard_open_flushes` (gauge): the flushes that a shard has
+   spawned and that have not ended, waiting for a permit or running. ADR-5567
+   decision 4 added it (#6009). It carries `mode`, `signal` and `shard` as the
+   other six do, and all three pipelines render it, idle shards included.
+2. The family is therefore `7 * signals * shards` series: 84 for three signals
+   and the default of 4 shards.
+3. For this gauge, two shard generations at one index are not summed. Each
+   actor writes its own count over the same cell, so the sample is the count
+   of the one that wrote last. The other six are still sums over the
+   generations. Issue #6013 tracks it.

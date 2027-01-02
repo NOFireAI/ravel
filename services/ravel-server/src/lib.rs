@@ -70,6 +70,7 @@ pub mod health_listener;
 pub mod idle_tenant_state;
 pub mod ingest;
 pub mod ingest_admission;
+pub mod ingest_buffer_watch;
 pub mod ingest_byte_metrics;
 pub mod ingest_concurrency;
 pub mod ingest_decode;
@@ -1309,6 +1310,10 @@ pub struct Running {
     /// handles rather than router clones, but left running it is a task with
     /// no owner left to join it.
     ingest_hold_detector_task: Option<ingest_hold::DetectorTask>,
+    /// The watch on the ingest byte budget, `Some` in the modes that buffer
+    /// ingest. Stopped in [`Running::shutdown`] before the routers are drained,
+    /// because a tick can hold a router for as long as it reads it.
+    ingest_buffer_watch_task: Option<ingest_buffer_watch::WatchTask>,
     /// Whether every router [`drain_router`] was given during this shutdown
     /// actually reached sole ownership and joined its shard actors, read
     /// through [`Running::shard_actors_joined_handle`] once `shutdown` has
@@ -1909,6 +1914,7 @@ impl Running {
             runtime_heartbeat_task: _runtime_heartbeat_task,
             compat_refresh_task: _compat_refresh_task,
             ingest_hold_detector_task,
+            ingest_buffer_watch_task,
             shard_actors_joined,
             #[cfg(feature = "sql")]
                 sql_spill_owner: _sql_spill_owner,
@@ -2125,6 +2131,9 @@ impl Running {
             // unstopped here it leaks past this shutdown with no owner left
             // to join it.
             if let Some(task) = ingest_hold_detector_task {
+                task.stop().await;
+            }
+            if let Some(task) = ingest_buffer_watch_task {
                 task.stop().await;
             }
 
@@ -3302,6 +3311,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // `/metrics` exporter reads its gauge and shed counter regardless of mode).
     let ingest_buffer_budget =
         ravel_ingest::IngestByteBudget::shared(config.ingest_buffer_budget_limit);
+    let ingest_buffer_peaks = Arc::new(ingest_buffer_watch::BufferPeaks::default());
 
     // The process-wide pending strict-ack ceiling (ADR-2793 decision 4), the
     // same sharing shape: one budget across the three routers, so a single
@@ -4227,6 +4237,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         metrics_tenant_allowlist: metrics_tenant_allowlist.clone(),
         ingest_concurrency: ingest_concurrency.clone(),
         ingest_buffer_budget: ingest_buffer_budget.clone(),
+        ingest_buffer_peaks: ingest_buffer_peaks.clone(),
         distrib: distrib_metrics.clone(),
         // Filled in below, once the query-serving block has decided whether
         // the Flight service is built.
@@ -5871,6 +5882,20 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // (every metadata failure is counted and logged inside the sink).
     let metadata_sink_task = metadata_sink_task::spawn(metadata_sink.clone());
 
+    // The watch on the ingest byte budget (ADR-5567 decision 4), where
+    // something charges it.
+    let ingest_buffer_watch_task = config.mode.holds_ingest_buffer().then(|| {
+        ingest_buffer_watch::WatchTask::spawn(
+            ingest_buffer_budget.clone(),
+            ingest_buffer_peaks,
+            ingest_buffer_watch::Routers::new(
+                ingest_router.as_ref(),
+                log_ingest_router.as_ref(),
+                span_ingest_router.as_ref(),
+            ),
+        )
+    });
+
     // Idle-tenant state eviction sweep (ADR-0069 decision 2): one
     // task per process that evicts re-derivable per-tenant state idle past
     // `--idle-tenant-state-ttl`. The evictor set is built from whatever
@@ -5973,6 +5998,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         compat_refresh_task,
         compat_view,
         ingest_hold_detector_task,
+        ingest_buffer_watch_task,
         shard_actors_joined: Arc::new(AtomicBool::new(false)),
         process_memory_budget,
         #[cfg(feature = "sql")]
@@ -7418,6 +7444,25 @@ mod loop_interval_startup_tests {
                 alive_before,
                 "{which:?}: a refused start must leave no task running"
             );
+        }
+    }
+
+    /// The watch on the ingest byte budget runs in the modes that buffer ingest
+    /// and has ended when a graceful shutdown returns.
+    #[tokio::test]
+    async fn shutdown_ends_the_ingest_buffer_watch() {
+        for mode in [Mode::All, Mode::Gateway, Mode::Query] {
+            let store = memory_store();
+            let config = startup_test_support::server_config(mode);
+            let metrics = Arc::new(StoreMetrics::default());
+            let running = start(config, store.clone(), store, metrics, None).await;
+            let running = running.expect("server starts");
+            let watch = running.ingest_buffer_watch_task.as_ref();
+            let watch = watch.map(|task| task.abort_handle());
+            assert_eq!(watch.is_some(), mode != Mode::Query, "{mode:?}");
+            assert!(watch.iter().all(|watch| !watch.is_finished()), "{mode:?}");
+            running.shutdown().await.expect("server shuts down");
+            assert!(watch.iter().all(|watch| watch.is_finished()), "{mode:?}");
         }
     }
 

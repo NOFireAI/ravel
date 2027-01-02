@@ -56,6 +56,7 @@
 //! admitted once nothing else is held, so a waiter can always make progress;
 //! [`IngestByteBudget::peak_bytes`] records the highest gauge reading, which
 //! exceeds the ceiling only in that case and by the flush charges below.
+//! [`IngestByteBudget::take_recent_peak`] is the same mark since the last take.
 //!
 //! # Flush charges (ADR-5699)
 //!
@@ -116,6 +117,9 @@ pub struct IngestByteBudget {
     shed_total: AtomicU64,
     /// Highest `in_flight` reading any charge or resize produced.
     peak: AtomicU64,
+    /// Highest `in_flight` value any charge or resize produced since
+    /// [`Self::take_recent_peak`] last reset it.
+    recent_peak: AtomicU64,
     /// Threads blocked in [`Self::wait_for_room`].
     waiters: AtomicUsize,
     /// Cumulative count of charges and resizes that had to block.
@@ -136,6 +140,7 @@ impl IngestByteBudget {
             in_flight: AtomicU64::new(0),
             shed_total: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            recent_peak: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
             waits_total: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
@@ -157,10 +162,11 @@ impl IngestByteBudget {
     /// updated. A `bytes == 0` charge always succeeds (an empty request), and
     /// its guard's refund is a no-op.
     pub fn try_charge(self: &Arc<Self>, bytes: u64) -> Result<IngestByteCharge, IngestByteShed> {
-        match self.limit {
-            None => {
-                self.in_flight.fetch_add(bytes, Ordering::AcqRel);
-            }
+        let charged_to = match self.limit {
+            None => self
+                .in_flight
+                .fetch_add(bytes, Ordering::AcqRel)
+                .saturating_add(bytes),
             Some(limit) => {
                 let mut current = self.in_flight.load(Ordering::Acquire);
                 loop {
@@ -177,13 +183,13 @@ impl IngestByteBudget {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => break,
+                        Ok(_) => break next,
                         Err(observed) => current = observed,
                     }
                 }
             }
-        }
-        self.note_peak();
+        };
+        self.note_peak(charged_to);
         Ok(IngestByteCharge {
             budget: Arc::clone(self),
             bytes,
@@ -208,8 +214,8 @@ impl IngestByteBudget {
     /// charges. The gauge can pass the ceiling by it, and [`Self::try_charge`]
     /// sheds new writes until it is back under.
     pub(crate) fn charge_for_flush(self: &Arc<Self>, bytes: u64) -> IngestByteCharge {
-        self.in_flight.fetch_add(bytes, Ordering::AcqRel);
-        self.note_peak();
+        let held_before = self.in_flight.fetch_add(bytes, Ordering::AcqRel);
+        self.note_peak(held_before.saturating_add(bytes));
         IngestByteCharge {
             budget: Arc::clone(self),
             bytes,
@@ -222,22 +228,23 @@ impl IngestByteBudget {
     /// itself).
     fn wait_for_room(&self, bytes: u64, own: u64) {
         let Some(limit) = self.limit else {
-            self.in_flight.fetch_add(bytes, Ordering::AcqRel);
-            self.note_peak();
+            let held_before = self.in_flight.fetch_add(bytes, Ordering::AcqRel);
+            self.note_peak(held_before.saturating_add(bytes));
             return;
         };
         let admit = |current: u64| current.saturating_add(bytes) <= limit || current <= own;
         let mut guard = None;
         let mut current = self.in_flight.load(Ordering::Acquire);
-        loop {
+        let charged_to = loop {
             if admit(current) {
+                let next = current.saturating_add(bytes);
                 match self.in_flight.compare_exchange_weak(
                     current,
-                    current.saturating_add(bytes),
+                    next,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => break next,
                     Err(observed) => {
                         current = observed;
                         continue;
@@ -263,17 +270,54 @@ impl IngestByteBudget {
                 }
             }
             current = self.in_flight.load(Ordering::SeqCst);
-        }
+        };
         if guard.is_some() {
             self.waiters.fetch_sub(1, Ordering::SeqCst);
         }
         drop(guard);
-        self.note_peak();
+        self.note_peak(charged_to);
     }
 
-    fn note_peak(&self) {
+    /// Raises both high-water marks for a charge that took the gauge to
+    /// `charged_to`. Called after the gauge has moved, which
+    /// [`Self::take_recent_peak`] relies on. The recent mark is raised to
+    /// `charged_to` and not to a new reading, which the refund of another
+    /// charge can already have lowered.
+    fn note_peak(&self, charged_to: u64) {
         self.peak
             .fetch_max(self.in_flight.load(Ordering::Acquire), Ordering::AcqRel);
+        self.recent_peak.fetch_max(charged_to, Ordering::AcqRel);
+    }
+
+    /// Takes the highest gauge value since the last take and starts the next
+    /// one from what is held now.
+    ///
+    /// No charge is lost to a take that runs beside it. A charge moves the
+    /// gauge and then raises the mark; a take empties the mark and then raises
+    /// it to the gauge. The mark is one atomic, so the charge's raise comes
+    /// before the take's swap or after it:
+    ///
+    /// - before: the value returned has the charge. The swap also saw the
+    ///   gauge move, so the raise below carries the charge into the next value
+    ///   while it is still held.
+    /// - after: the next value has it.
+    ///
+    /// Reading the gauge before the swap would break the first case: a charge
+    /// that lands between the two would be held all through the next interval
+    /// and be missing from its value. In this order a charge refunded right
+    /// after the gauge is read can be counted twice, never zero times.
+    pub fn take_recent_peak(&self) -> u64 {
+        let taken = self.recent_peak.swap(0, Ordering::AcqRel);
+        self.recent_peak
+            .fetch_max(self.in_flight.load(Ordering::Acquire), Ordering::AcqRel);
+        taken
+    }
+
+    /// What [`Self::take_recent_peak`] would return now, left in place. Too low
+    /// while a take on another thread is between its two steps, so a caller
+    /// that shows this value keeps the two apart with a lock of its own.
+    pub fn recent_peak_bytes(&self) -> u64 {
+        self.recent_peak.load(Ordering::Acquire)
     }
 
     /// The highest gauge reading since construction. Under a bounded ceiling
@@ -761,5 +805,83 @@ mod tests {
         assert_eq!(budget.waits_total(), 0, "no charge here had to wait");
         drop(b);
         assert_eq!(budget.peak_bytes(), 900, "a refund never lowers the peak");
+    }
+
+    /// E6. Each take returns the highest gauge value since the one before it,
+    /// and the next one starts from what is still held.
+    #[test]
+    fn buffer_high_water_mark_is_taken_and_reset() {
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(1_000));
+        assert_eq!(budget.take_recent_peak(), 0);
+
+        let held = budget.try_charge(300).expect("under ceiling");
+        let gone = budget.try_charge(600).expect("under ceiling");
+        drop(gone);
+        assert_eq!(budget.recent_peak_bytes(), 900, "a look takes nothing");
+        assert_eq!(budget.take_recent_peak(), 900);
+        assert_eq!(budget.take_recent_peak(), 300, "300 is still held");
+        assert!(budget.try_charge(701).is_err());
+        assert_eq!(budget.take_recent_peak(), 300, "a refusal raises nothing");
+
+        drop(budget.charge_waiting(150));
+        assert_eq!(budget.take_recent_peak(), 450);
+        drop(budget.charge_for_flush(900));
+        assert_eq!(budget.take_recent_peak(), 1_200);
+        let mut resized = budget.charge_waiting(100);
+        resized.resize_waiting(250);
+        resized.resize_waiting(50);
+        assert_eq!(budget.take_recent_peak(), 550);
+        assert_eq!(budget.take_recent_peak(), 350);
+
+        drop((held, resized));
+        assert_eq!(budget.take_recent_peak(), 350, "held since the last take");
+        assert_eq!(budget.take_recent_peak(), 0);
+        assert_eq!(budget.peak_bytes(), 1_200, "the peak since start stays");
+
+        let unlimited = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+        drop(unlimited.try_charge(70).expect("no ceiling"));
+        assert_eq!(unlimited.take_recent_peak(), 70);
+        drop(unlimited.charge_waiting(80));
+        assert_eq!(unlimited.take_recent_peak(), 80);
+    }
+
+    /// Takes that run beside a charge that stays: every value taken while it is
+    /// held has it, also the one after a take that overlapped the charge.
+    #[test]
+    fn a_held_charge_is_in_every_value_taken_after_it() {
+        const ROUNDS: u64 = 5_000;
+        const DONE: u64 = u64::MAX;
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+        let (held, takes) = (AtomicU64::new(0), AtomicU64::new(0));
+        let (mut checked, mut missed) = (0, 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for bytes in 1..=ROUNDS {
+                    let charge = budget.try_charge(bytes).expect("no ceiling");
+                    held.store(bytes, Ordering::SeqCst);
+                    let seen = takes.load(Ordering::SeqCst);
+                    while takes.load(Ordering::SeqCst) < seen + 2 {
+                        std::thread::yield_now();
+                    }
+                    held.store(0, Ordering::SeqCst);
+                    drop(charge);
+                }
+                held.store(DONE, Ordering::SeqCst);
+            });
+            loop {
+                let before = held.load(Ordering::SeqCst);
+                if before == DONE {
+                    break;
+                }
+                let taken = budget.take_recent_peak();
+                if before != 0 && held.load(Ordering::SeqCst) == before {
+                    checked += 1;
+                    missed += u64::from(taken < before);
+                }
+                takes.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(checked >= ROUNDS, "{checked} takes inside a held charge");
+        assert_eq!(missed, 0, "of {checked}");
     }
 }
