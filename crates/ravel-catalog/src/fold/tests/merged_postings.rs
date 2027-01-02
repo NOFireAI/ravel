@@ -101,7 +101,7 @@ async fn a_merged_entry_with_a_random_writer_id_gets_postings() {
 }
 
 /// The third merged object lands in an hour the first fold already covered,
-/// so the second fold reconciles it and decodes every entry again.
+/// so the second fold reconciles it and keeps the names of the first two.
 #[tokio::test]
 async fn level_0_and_merged_entries_of_two_compactors_all_get_postings() {
     let store = Arc::new(MemoryStore::new());
