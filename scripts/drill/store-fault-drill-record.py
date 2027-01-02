@@ -28,7 +28,7 @@ What it does, in order:
      request. The times of the requests are set from the first one and not from
      the one before, so they do not drift. A request that would start more than
      400 ms late is left out, and so is a scrape that fails: nothing is written
-     in its place, and the converter refuses a cell with such a gap.
+     in its place, and the converter refuses a gap inside the cell.
   3. It checks that the cell may start: the mean of ravel_ingest_buffer_bytes
      over the last 30 scrapes is inside --quiet-mb, no counter of the band
      file's [refuses] list has risen since the first scrape, and the startup

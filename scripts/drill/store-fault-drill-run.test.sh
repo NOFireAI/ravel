@@ -307,6 +307,8 @@ new() {
   runs=$((runs + 1))
   D="$W/record$runs"
 }
+# The time the proxy was armed, 0 when it was not.
+zero() { sed 's/None/0/' "$D/armed"; }
 # converted CODE TEXT NAME CELL: the real converter reads the directory as that of
 # each of the three servers of CELL today.
 converted() {
@@ -325,7 +327,7 @@ echo "# the recorder: a cell with a fault and one with none"
 new
 # The last scrape of the warm-up is outside the quiet band, and their mean is not.
 check 0 "recorded $D/raw" "a cell with a fault is recorded" record "$N1" 'w.quiet = lambda t: (90 if 123000 <= t < 125000 else 45) * MB'
-ZERO=$(cat "$D/armed")
+ZERO=$(zero)
 same "  cell.json has the proxy's time zero, the window and the drain" "$(cat "$D/raw/cell.json")" \
   "{\"start_unix_ms\": $ZERO, \"end_unix_ms\": $((ZERO + 78000)), \"system\": \"drill-1\"}"
 converted 0 "figures of cells N1, arms today" "  the real converter takes it" N1
@@ -383,7 +385,7 @@ check 1 "FAILED no load came after 20 s: ravel_ingest_buffered_items_total of lo
 echo "# the recorder: what is missing stays missing"
 new
 check 0 "/metrics answered 500" "a scrape that fails is left out" record "$N1" 'w.fails = lambda t, s: s == 40'
-ZERO=$(cat "$D/armed")
+ZERO=$(zero)
 same "  there is no sample for its second" \
   "$(sed -n 's/^# SCRAPE //p' "$D/raw/metrics.prom" | awk -v z="$ZERO" '$1 > z + 38500 && $1 < z + 41500 {print int(($1 - z) / 1000)}' | tr '\n' ' ')" "39 41 "
 converted 1 "second 40 has no scrape within 400 ms" "  and the real converter refuses the gap" N1
@@ -586,7 +588,7 @@ same "  the rule and the permits of each arm do too" \
   "$(sed -n 's/^exec .*-server-1 recorder .*\(--expect-refund=[a-z]* --expect-logs-permits=[0-9]*\).*/\1/p' "$FAKE/calls" | tr '\n' ' ')" \
   "--expect-refund=request --expect-logs-permits=8 --expect-refund=piece --expect-logs-permits=16 "
 if grep -rqF not-to-be-shown "$OUT" "$W/out"; then bad "  the load generator's manifest is not kept"; else ok "  the load generator's manifest is not kept"; fi
-same "  an interrupted or finished run leaves no archive" "$(find "$OUT" -name '*.tar.gz' | wc -l | tr -d ' ')" 0
+same "  no archive is left in the output directory" "$(find "$OUT" -name '*.tar.gz' | wc -l | tr -d ' ')" 0
 check 64 "$OUT exists, and --resume was not given" "an --out that exists" drive N1 today,after
 check 0 "SKIP N1 after only, it is complete" "--resume runs no complete step" drive N1 today,after --resume
 same "  none at all here" "$(started)" 2
