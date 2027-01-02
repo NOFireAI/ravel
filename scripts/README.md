@@ -367,6 +367,29 @@ connection, a pushed-but-broken main).
   runs it, and the runner will. Cases in
   `scripts/drill/check-store-fault-drill.test.sh`, on canned runs, run by CI's
   `doc-scripts-rest`.
+- `scripts/drill/store-fault-drill-figures.py --bands FILE --raw DIR --out FILE
+  --cells LIST --arms LIST`: writes the `figures.tsv` that
+  `check-store-fault-drill.py` reads, from the raw record of a run of the store
+  fault drill (issue #6029, task 9d of ADR-5567). All five flags are required.
+  It covers cells A, B, S, O, N1 and N4.
+  The raw directory has one directory for each server of each cell, arm and step:
+  the scrapes of `/metrics`, the load generator's own metrics, the server's log
+  and the proxy's report. The head of the script has the layout and, for each
+  figure, the metric, log line or file it comes from.
+  The band file says which figures a cell needs, and a figure that the script has
+  no rule for is refused. So is a missing second, a counter that falls, an absent
+  series, and a server that started again. Each refusal is a line with the cell,
+  arm, step, server and figure.
+  When the load generator sent a request again or gave one up, its metrics do not
+  say how many answers other than 2xx it got. That number is then read from
+  `writer-answers.json` in the server's directory, and without the file the
+  figure `client_answers_other_than_2xx` is refused.
+  Exit 0 the file was written whole; 1 the input was refused and there is no
+  output file; 64 bad usage, an output file that exists, or a cell that it does
+  not cover. It needs Python 3.11 and nothing outside the standard library.
+  The runner that writes the raw directory is not built yet, so no script calls
+  this one. Cases in `scripts/drill/store-fault-drill-figures.test.sh`, on raw
+  directories typed there, run by CI's `doc-scripts-rest`.
 - `scripts/fleet-result-inspect.sh <task-id>`: fetches a dispatched
   task's result branch and prints its commits and diff scope vs `main`,
   for review before merging. Never trust an executor's own "gates green"
