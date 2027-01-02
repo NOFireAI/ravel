@@ -1489,6 +1489,108 @@ mod tests {
         );
     }
 
+    // --- SegmentReader ---
+
+    /// One segment of 30 records, each its own series, stops by itself one
+    /// record past whichever limit it passes.
+    #[tokio::test]
+    async fn one_segment_stops_at_its_first_record_past_a_limit() {
+        use ravel_object_store::{ObjectStoreBackend, PutOptions, memory::MemoryStore};
+
+        let resource = [("service.name".to_string(), s("api"))];
+        let mut writer = ravel_logseg::RlogWriter::new(
+            ravel_logseg::RlogConfig {
+                block_target_records: 3,
+                ..Default::default()
+            },
+            ravel_logseg::writer::ObjectIdentity {
+                tenant_hash: [7; 16],
+                shard: 0,
+                writer_id: [2; 16],
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        );
+        for ts in 0..30 {
+            writer
+                .push(ravel_logseg::LogRecord {
+                    stream_id: ravel_types::logstream::log_stream_id(&resource, "", "", &[]),
+                    stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "", "", &[]),
+                    ts_ns: ts,
+                    observed_ts_ns: ts,
+                    severity_num: 9,
+                    severity_text: format!("S{ts}"),
+                    body: "ok".into(),
+                    trace_id: None,
+                    span_id: None,
+                    flags: 0,
+                    attrs: Vec::new(),
+                })
+                .unwrap();
+        }
+        let object = bytes::Bytes::from(writer.finish().unwrap());
+        let seg_ref = SegmentRef {
+            data_object_key: "logs/one.rlog".to_string(),
+            object_size: object.len() as u64,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 29,
+            ingest_hour_bucket: 0,
+            sample_count: 30,
+            series_count: 1,
+            shard: 0,
+            content_hash: [0; 32],
+            writer_id: uuid::Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: ravel_catalog::SegmentLevel::L0,
+            segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+            declared_column_stats: Default::default(),
+        };
+        let store = std::sync::Arc::new(MemoryStore::new());
+        store
+            .put(&seg_ref.data_object_key, object, PutOptions::default())
+            .await
+            .unwrap();
+        let fetcher = LogSegmentFetcher::new(store);
+
+        let matchers = [LabelMatcher::equal(METRIC_NAME_LABEL, LOG_LINES_METRIC)];
+        for (max_samples, max_series, records, series) in
+            [(100, 100, 30, 30), (4, 100, 5, 5), (100, 4, 4, 5)]
+        {
+            let req = LogSeriesRequest {
+                metric: LogMetric::Lines,
+                matchers: &matchers,
+                window: TimeRange {
+                    start_ns: 0,
+                    end_ns: 100,
+                },
+                erasure: &[],
+                max_samples,
+                max_series,
+                fan_out: 1,
+                max_bytes_scanned: ByteLimit::Unlimited,
+                max_s3_requests: RequestLimit::Unlimited,
+                deadline: None,
+            };
+            let accounting = PhaseAccounting::new();
+            let reader = SegmentReader::new(&fetcher, TenantHash([7; 16]), &req, &accounting);
+            let out = reader.read(0, &seg_ref).await;
+            assert_eq!(out.matches.records, records);
+            assert_eq!(out.matches.series.len(), series);
+            match out.failure {
+                None => assert_eq!(records, 30),
+                Some(LogSeriesError::SamplesExceeded { count: 5, max: 4 }) => {
+                    assert_eq!(max_samples, 4);
+                }
+                Some(LogSeriesError::SeriesExceeded { count: 5, max: 4 }) => {
+                    assert_eq!(max_series, 4);
+                }
+                Some(other) => panic!("unexpected failure {other:?}"),
+            }
+        }
+    }
+
     // --- matches_str ---
 
     #[test]
