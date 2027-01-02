@@ -795,7 +795,8 @@ pub struct CatalogConfig {
     /// flight at once, and of one bucket's L0 commit-record GETs (ADR-0063
     /// section 3); the records merge in listing order. Bounds the fold's
     /// concurrent discovery and record I/O, mirroring the resolve path's
-    /// in-flight semaphore.
+    /// in-flight semaphore. Also the most metrics objects the fold reads at
+    /// once for its name postings.
     /// Default [`DEFAULT_FOLD_BUCKET_CONCURRENCY`].
     pub fold_bucket_concurrency: usize,
     /// Whether the fold builds per-part key-index leaves (`.kidx`, ADR-2707
