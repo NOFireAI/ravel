@@ -46,7 +46,9 @@ settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
 about 2 s plus the flush for a buffer with at least 256 KiB of
 estimated object bytes, and about 40 s plus the flush for a smaller one. With
 `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
-before its flush opens (buffered mode below has the exact window).
+before its flush opens (buffered mode below has the exact window). While flushes
+stall, a crash can lose more
+([What a crash loses in buffered mode](#what-a-crash-loses-in-buffered-mode)).
 Acknowledged rows can also be lost without a crash, when a flush cannot
 complete within its time budget (buffered mode below lists the cases).
 `--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict`
@@ -111,7 +113,8 @@ request without a mode header or an idempotency key, and per request with the
   flush is triggered, not when it completes: the flush task then waits for a
   `max_inflight_flushes` permit on its shard (ADR-1642) and runs its PUTs, so
   a shard whose permits are held by a stalled flush widens the window until
-  the stall clears.
+  the stall clears, or until the ingest buffer is full
+  ([What a crash loses in buffered mode](#what-a-crash-loses-in-buffered-mode)).
 - Which delay triggers the flush depends on the buffer, and one of the three
   tiers is opt-in. A buffer with a strict-mode waiter or at least
   `min_flush_bytes` of estimated object bytes triggers on `max_flush_delay`
@@ -173,7 +176,10 @@ request without a mode header or an idempotency key, and per request with the
   writes with a retryable error (HTTP 429, gRPC `RESOURCE_EXHAUSTED`). A client
   that does not retry a refused write loses what it sent. A fault that outlasts
   the deadline drops the acknowledged rows of that flush and counts them under
-  `retry_exhausted` (case one below); a fault that also fails reads of the
+  `retry_exhausted` (case one below). The bytes of the dropped rows then make
+  room for new rows, which can reach their own deadline in turn. So the ceiling
+  limits what is held at one moment, and not what a fault of several hours
+  loses. A fault that also fails reads of the
   store can end a flush as case eight or nine instead. A flush that must first
   raise the compat fence on its bucket's provisioning record does not ride out
   a fault on that step: one retryable error of the record's read or its
@@ -481,6 +487,53 @@ first, and is lost all the same when the sender drops it. ADR-0716 decision 5
 accepts this loss. A buffered write is acknowledged before this check, so its
 refused rows are lost after the acknowledgement and counted under the
 `merge_refused` cause above.
+
+### What a crash loses in buffered mode
+
+A crash loses the acknowledged rows that are in no published commit record.
+`ravel_ingest_acknowledged_rows_unwritten{signal}` is their number. It can read
+higher than the loss: it rises just before the enqueue that acknowledges the
+rows, and it keeps the rows of a shard actor that died, which are lost already.
+
+**The limit.** The charged bytes of those rows are at most
+`--max-ingest-buffer-bytes`, by default 512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->.
+The server charges a write to the ingest buffer before it acknowledges it, and
+refuses a write that does not fit. The charge stays until every flush that holds
+a part of the write has ended. The limit has these exceptions:
+
+- **It is an estimate.** The charge estimates what the rows take in the buffer.
+  It is not their size on the wire, in the store or in resident memory.
+- **It can be off.** With `--max-ingest-buffer-bytes 0` nothing limits the loss
+  but the length of the stall and the memory of the host.
+- **It is for one process.** Each replica has a ceiling of its own, so a crash of
+  N replicas can lose N times as much.
+
+A logs load with `ravel-cli load` charges a budget of its own,
+`--load-memory-bytes`. It writes in strict mode, so its crash loses no
+acknowledged row.
+
+The ceiling is a number of bytes and not a time.
+[The crash window in seconds](ingest.md#the-crash-window-in-seconds) turns it
+into seconds of input.
+
+**The loss is less than the buffer gauge.** `ravel_ingest_buffer_bytes` also
+holds bytes that a crash does not lose:
+
+- rows that are stored, while another shard still flushes a part of the same
+  write;
+- rows of strict writes, which are not acknowledged yet;
+- HTTP request bodies while they are decompressed, and the declared body-path
+  columns that a log flush builds. Those columns can take the gauge past the
+  ceiling;
+- the [projected label bytes](ingest.md#projected-resolved-label-bytes-adr-2708-d2)
+  of an OTLP or OTAP request while it is normalized;
+- rows that were handed to another shard set and are stored there, while another
+  shard of that set still holds a part of the same buffer.
+
+In a partial store fault the difference can be large. On 2026-12-27 one
+server that took 140,000 log lines/s reached its ceiling of 512 MiB (537 MB)
+while 204 to 241 MB of that was not stored, 2.2 to 2.6 s of its input. The
+figures come from one fault and were rebuilt from the server's log.
 
 ## Visibility semantics
 

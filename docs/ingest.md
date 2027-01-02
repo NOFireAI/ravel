@@ -2315,6 +2315,45 @@ bounded by `--otap-max-decoded-batch-bytes` (default 64 MiB<!-- pin: const:otap.
 16 MiB zstd payload buffer per in-flight batch; "Worst-case resident memory"
 below gives the full term.
 
+### The crash window in seconds
+
+This expression gives the ceiling in seconds of input:
+
+```promql
+ravel_ingest_buffer_bytes_limit / sum without (signal) (rate(ravel_ingest_buffered_bytes_total[1m]))
+```
+
+It gives one figure for each process: how many seconds of input, at the present
+rate, fit under the ceiling. A crash loses at most that much, except where the
+limit does not hold: the charge is an estimate, `0` turns the ceiling off, and
+each replica has its own.
+[What a crash loses in buffered mode](consistency-model.md#what-a-crash-loses-in-buffered-mode)
+has the whole rule.
+
+- **Keep the sum.** One budget serves metrics, logs and spans, so the limit has
+  the label `mode` and no `signal`. The counter has both. Without the sum no
+  label sets match and the division gives no sample.
+- **Read it at normal input.** A refused write is not in the counter, so the
+  figure is too high while the server refuses writes.
+- **Ignore it when the ceiling is off.** With `--max-ingest-buffer-bytes 0` the
+  limit reads 0, and so does the expression.
+- **It is not an age.** `ravel_ingest_unwritten_oldest_seconds` gives the age of
+  the oldest row that is not stored.
+
+How close the counter is to the charge depends on the signal:
+
+| Signal | The counter against the charge |
+|---|---|
+| Logs | Equal. Both add the same estimate for each record or columnar piece. |
+| Spans | Equal. Both add the same estimate for each span. |
+| Metrics | Lower when a series repeats in a shard buffer, else equal. The charge counts the label bytes on every point. The counter counts them once for each series in the buffer. |
+
+So on a server that ingests metrics the expression can read a longer time than
+the ceiling holds. On every signal the ceiling also holds two short-lived
+charges that the counter leaves out: HTTP request bodies while they are
+decompressed, and the projected label bytes of the next section while a request
+is normalized.
+
 ### Projected resolved-label bytes (ADR-2708 D2)
 
 Normalization copies labels: every classic histogram bucket, every summary
@@ -2596,7 +2635,8 @@ and about 40 s plus the flush for a smaller one. With
 `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
 before its flush opens. Acknowledged rows can also be lost without a crash,
 when a flush cannot complete within its time budget (the abandonment cases in
-docs/consistency-model.md, buffered mode).
+docs/consistency-model.md, buffered mode). While flushes stall, a crash can lose
+more: [What a crash loses in buffered mode](consistency-model.md#what-a-crash-loses-in-buffered-mode).
 
 `resolve_write_mode` (services/ravel-server/src/ingest_mode.rs) is the one
 place an OTLP or OTAP request's mode is decided (ADR-5361). The handlers and
@@ -2956,6 +2996,67 @@ decode stage's next batch; `write_wait` is the time it spent blocked resolving
 an in-flight write. No wall-time effect is claimed here: the build runs on W
 workers, and the ClickBench load benchmark measures what that buys on a real
 corpus.
+
+## Recognising a storage fault from ingest
+
+A buffered write is acknowledged before it is stored, so its sender sees a
+storage fault only when the server starts to refuse writes. Read these five on
+the server, in this order:
+
+| Look at | Healthy | In a storage fault |
+|---|---|---|
+| 1. `ravel_ingest_unwritten_oldest_seconds`, by `signal` | At most the delay that opens the flush, plus one flush: about 2 s for a busy tenant, about 40 s for a small buffer, and up to about an hour with `--idle-flush-byte-floor` set | Rises by 1 s each second, past that delay |
+| 2. `ravel_ingest_shard_open_flushes`, by `signal` and `shard`, beside `ravel_ingest_flush_permits` | Goes up and down as flushes end. A busy shard can reach the permits | Stays near the permits or above them: on every shard when the whole store is slow, on one shard when only its flushes hang |
+| 3. `rate(ravel_ingest_flush_trigger_deferred_total[1m])`, together with the store's latency, `ravel_store_latency_seconds{op="put"}` | The latency is as usual. The rate is 0 or steady: a busy server defers some triggers | Both rise. When only the rate rises and flushes still end, the PUTs are not the cause: compare the input with the permits |
+| 4. `ravel_store_attempt_seconds{op="put"}`, by `sent` | Nearly all of it under `sent="first"`, in the buckets that are usual for this store | `first` moves to the high buckets, and the count under `retry` rises |
+| 5. `ravel_ingest_buffer_bytes_peak_1m` against `ravel_ingest_buffer_bytes_limit` | Well below the limit | Climbs to the limit. Then the server refuses writes, and `ravel_ingest_buffer_shed_total` rises |
+
+Four limits of these readings:
+
+- The server can refuse writes before the buffer is full. The hold at the
+  request head refuses a request when the backlog of flushes outlasts
+  `--ingest-hold-max-wait`, and counts it on
+  `ravel_ingest_head_hold_total{outcome="refused"}`.
+- A request or a call is in a store histogram only after it ends. While every
+  PUT hangs, the first two rows show it, and the histograms of the third and
+  the fourth do not yet.
+- Both store histograms cover every PUT of the process and not only ingest. In
+  `--mode all` those of compaction are in them too.
+- The peak includes rows that are stored already
+  ([What a crash loses in buffered mode](consistency-model.md#what-a-crash-loses-in-buffered-mode)).
+
+To find the one shard of the second row, see
+[Find a stalled shard](guides/observability.md#find-a-stalled-shard).
+
+### The store calls of a flush
+
+The two PUTs of a flush, the data object and the commit record, have the most
+detail. `ravel_ingest_flush_store_requests_total` counts their requests by `put`,
+`data` or `commit`. The log line `flush upload slow` names the flush and the PUT
+of each call that was open for 1 s or more
+([fields](guides/observability.md#flush-log-lines)). A flush can make two more
+kinds of store call, and neither of those two shows them:
+
+- **The read of the tenant's config, on logs only.** When the cached indexed
+  fields are missing or too old, the flush reads the tenant's config with one GET
+  before the encode. The time is in the `resolve` phase of
+  `ravel_ingest_flush_phase_seconds`.
+- **The bucket fence, on every signal.** It runs only when the flush writes a
+  format version above the baseline of its family, and the cached provisioning
+  record does not carry the compat epoch yet. The flush then reads that record,
+  and replaces it when the stored one does not carry the epoch either. This comes
+  after the encode and before the data PUT. On logs the time is in the `total`
+  phase and in no other.
+
+So a long `total` with every named phase as usual points at the fence. One more
+wait reads the same and is not a store call: a flush that gets its permit while
+the view of `sys/compat` is stale waits until a read of that record succeeds or
+its deadline is near.
+
+`ravel_ingest_flush_phase_seconds` exists for logs only. For both calls on all
+three signals, read `ravel_store_attempt_seconds` by `op`. It times every
+request: the two reads are under `get`, and the replacement of the provisioning
+record is under `put`. It does not say which call sent a request.
 
 ## Metrics (self-observability)
 

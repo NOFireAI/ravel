@@ -21,7 +21,7 @@ and [the generated CLI flag reference](../../reference/ravel-cli-flags.md).
 | Choose the tenant hash scheme (permanent) | [Tenant hash scheme](#tenant-hash-scheme) |
 | Fix a tenant's shard count (permanent) | [Durable shard count](#durable-shard-count) |
 | Set retention and audit retention | [Retention and garbage-collection configuration](#retention-and-garbage-collection-configuration), [Age-based retention](#age-based-retention), [audit guide](../audit.md) |
-| Choose what an acknowledged write survives | [Acknowledgement mode](#acknowledgement-mode) |
+| Choose what an acknowledged write survives | [Acknowledgement mode](#acknowledgement-mode), [Limit what a crash loses](#limit-what-a-crash-loses) |
 | Cap a tenant's ingest | [Admission limits](#admission-limits) |
 | Size memory, caches and spill | [Read cache tiers](#read-cache-tiers), [SQL spill](#sql-spill), [Compaction scratch](#compaction-scratch), [Process memory budget](#process-memory-budget) |
 | Tune log reads and query limits | [Logs fetch policy and store cost profile](#logs-fetch-policy-and-store-cost-profile), [Indexed fields and typed attribute columns](#indexed-fields-and-typed-attribute-columns), [Per-query budgets](#per-query-budgets) |
@@ -917,6 +917,60 @@ concurrent senders, check that ceiling before you set the requirement: a
 request over it is refused with HTTP 429 or gRPC `RESOURCE_EXHAUSTED`, and
 nothing of it is buffered. See
 [Transient decompression memory](#transient-decompression-memory).
+
+### Limit what a crash loses
+
+`--max-ingest-buffer-bytes` is the ceiling on the acknowledged rows that a crash
+of one process loses in buffered mode. It counts estimated bytes, each replica
+has its own, and `0` removes it. The
+[consistency model](../../consistency-model.md#what-a-crash-loses-in-buffered-mode)
+has the whole rule.
+
+**Who can set it.** Only the operator who starts the server, with the flag and a
+restart. It has no environment variable. It is one figure for all tenants and
+signals of the process, and no request header changes it. On a cluster managed
+by the Ravel operator, set `spec.gateway.maxIngestBufferBytes`
+([Kubernetes guide](../kubernetes.md)). Left unset, both give the default of
+512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->.
+
+**From seconds to a value.** To hold a given number of seconds of input at the
+highest rate of the day:
+
+1. Read the highest input rate of one process, in bytes a second, over a normal
+   day:
+
+   ```promql
+   max_over_time(sum without (signal) (rate(ravel_ingest_buffered_bytes_total[1m]))[1d:1m])
+   ```
+
+2. Multiply it by the seconds. For example, 10 s at 90,000,000 bytes/s is
+   `--max-ingest-buffer-bytes 900000000`.
+3. Restart with that value, and check it with
+   [the crash window in seconds](../../ingest.md#the-crash-window-in-seconds).
+
+The value limits bytes, so at a lower rate it holds more seconds. The ceiling of
+this example is 10 s at the highest rate and 100 s at a tenth of it, and a crash
+then can lose up to 100 s of input. For a limit in seconds that holds at a lower
+rate too, use that rate in step 2. The server then refuses writes sooner at the
+highest rate.
+
+A server that ingests metrics can hold fewer seconds than this gives, because
+the rate can count metrics lower than the ceiling does.
+
+**What the value costs.** The same bytes are what the server can take in while
+the store fails:
+
+- A smaller ceiling loses less in a crash and refuses writes sooner in a storage
+  fault. Senders then have to queue more
+  ([how much](../ingest.md#how-much-a-sender-has-to-queue)). It can also lower
+  the memory limit of each shard buffer
+  ([ingest buffer budget](../../ingest.md#process-wide-ingest-buffer-byte-budget-adr-0069)).
+- A larger ceiling needs more memory. In `--mode all` the overhead reserve has to
+  cover it, which can leave less for the
+  [process memory budget](#process-memory-budget). A gateway reserves nothing for
+  it, so its memory limit has to cover it ([Gateway mode memory](#gateway-mode-memory)).
+
+To lose no acknowledged row in a crash, use strict mode and not a small ceiling.
 
 ## Admission limits
 

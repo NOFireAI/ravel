@@ -25225,6 +25225,221 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         }
     }
 
+    /// E8 of ADR-5567: the crash window expression as `docs/ingest.md` states
+    /// it, evaluated on the pages of two servers that each ingest metrics and
+    /// logs. It gives one sample for each `mode`, and without its sum over
+    /// `signal` it gives none.
+    #[tokio::test]
+    async fn documented_crash_window_expression_matches_one_sample() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use ravel_ingest::{IngestByteBudget, IngestByteBudgetLimit, IngestConfig, WriteMode};
+        use ravel_object_store::memory::MemoryStore;
+        use ravel_promql::{Evaluator, testsource::TestSource};
+        use ravel_types::logstream::{AttrValue, log_stream_id};
+        use ravel_types::{Label as SeriesLabel, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId};
+
+        struct Frozen(i64);
+        impl ravel_ingest::Clock for Frozen {
+            fn now_ns(&self) -> i64 {
+                self.0
+            }
+        }
+
+        const NOW_NS: i64 = 1_767_225_600_000_000_000;
+        const SCRAPES_MS: [i64; 2] = [15_000, 60_000];
+        const ACK_DEADLINE: Duration = Duration::from_secs(5);
+
+        let doc =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/ingest.md"))
+                .expect("read docs/ingest.md");
+        let documented = doc
+            .split_once("\n### The crash window in seconds\n")
+            .and_then(|(_, section)| section.split_once("\n```promql\n"))
+            .and_then(|(_, block)| block.split_once("\n```\n"))
+            .map(|(expression, _)| expression.split_whitespace().collect::<Vec<_>>().join(" "))
+            .expect("the section has a promql block");
+
+        let tenant = ravel_types::TenantId::new("acme");
+        let labels = Arc::new(
+            LabelSet::new(vec![SeriesLabel {
+                name: METRIC_NAME_LABEL.to_string(),
+                value: "cpu".to_string(),
+            }])
+            .expect("labels"),
+        );
+        let point = ravel_otlp::NormalizedPoint {
+            series_id: SeriesId::compute(&tenant, "cpu", &labels).expect("series id"),
+            labels,
+            sample: Sample {
+                ts_ns: NOW_NS,
+                value: 1.0,
+            },
+            is_monotonic_sum: false,
+            temporality: ravel_otlp::Temporality::Cumulative,
+        };
+        let resource = vec![(
+            "service.name".to_string(),
+            AttrValue::Str("api".to_string()),
+        )];
+        let record = ravel_otlp::NormalizedLogRecord {
+            stream_id: log_stream_id(&resource, "", "", &[]),
+            stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "", "", &[]).into(),
+            ts_ns: NOW_NS,
+            observed_ts_ns: NOW_NS,
+            severity_num: 9,
+            severity_text: "INFO".to_string(),
+            body: "line".to_string(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        };
+
+        let mut series: BTreeMap<String, Vec<(i64, f64)>> = BTreeMap::new();
+        let servers = [(Mode::All, 1_000_000), (Mode::Gateway, 3_000_000)];
+        for (mode, ceiling) in servers {
+            let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(ceiling));
+            let metrics = IngestRouter::new(
+                IngestConfig::default(),
+                Arc::new(MemoryStore::new()),
+                Signal::Metrics,
+                Arc::new(Frozen(NOW_NS)),
+                Arc::new(PendingAckBudget::new(0)),
+            )
+            .with_budget(Arc::clone(&budget));
+            let logs = LogIngestRouter::new(
+                IngestConfig::default(),
+                Arc::new(MemoryStore::new()),
+                Arc::new(Frozen(NOW_NS)),
+                Arc::new(PendingAckBudget::new(0)),
+            )
+            .with_budget(Arc::clone(&budget));
+            for (scrape, at_ms) in SCRAPES_MS.into_iter().enumerate() {
+                let points = vec![point.clone(); 10 * (scrape + 1)];
+                metrics
+                    .write(tenant.clone(), points, WriteMode::Buffered, ACK_DEADLINE)
+                    .await
+                    .expect("metrics write");
+                let records = vec![record.clone(); 3 * (scrape + 1)];
+                logs.write(tenant.clone(), records, WriteMode::Buffered, ACK_DEADLINE)
+                    .await
+                    .expect("logs write");
+                // A flush is answered after the writes queued ahead of it, so
+                // both counters are final here.
+                metrics.flush_all().await;
+                logs.flush_all().await;
+                let page = render(
+                    mode,
+                    &StoreFamilySnapshot::default(),
+                    &[
+                        IngestPipelineSnapshot::from_metrics(metrics.metrics().snapshot()),
+                        IngestPipelineSnapshot::from_log_metrics(logs.metrics().snapshot()),
+                    ],
+                    &CatalogCountersSnapshot::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &AdmissionCountersSnapshot::default(),
+                    &[],
+                    0,
+                    IngestBufferBudgetSnapshot::read(&budget, &Default::default()),
+                    PendingStrictAckSnapshot::default(),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    crate::mem_stats::AllocatorStats::Other { name: "test" },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    MemoryBudgetSnapshot::default(),
+                    true,
+                );
+                for line in page
+                    .lines()
+                    .filter(|l| l.starts_with("ravel_ingest_buffer"))
+                {
+                    let (name, value) = line.rsplit_once(' ').expect("a sample line");
+                    let value = value.parse().expect("a sample value");
+                    series
+                        .entry(name.to_string())
+                        .or_default()
+                        .push((at_ms, value));
+                }
+            }
+        }
+
+        let mut source = TestSource::new();
+        for (name, samples) in &series {
+            let (family, labels) = name.split_once('{').expect("a label list");
+            let mut pairs = vec![(METRIC_NAME_LABEL, family)];
+            for label in labels.trim_end_matches('}').split(',') {
+                let (key, value) = label.split_once('=').expect("a label");
+                pairs.push((key, value.trim_matches('"')));
+            }
+            let samples: Vec<(i64, f64)> = samples
+                .iter()
+                .map(|(at_ms, value)| (at_ms * 1_000_000, *value))
+                .collect();
+            source = source.with_series(&pairs, &samples).expect("a series");
+        }
+        let eval = |expression: &str| -> Vec<(Vec<String>, f64)> {
+            let mut samples: Vec<_> = Evaluator::new()
+                .instant(&source, expression, SCRAPES_MS[1])
+                .unwrap_or_else(|err| panic!("{expression}: {err}"))
+                .into_iter()
+                .map(|sample| {
+                    let labels = sample.labels.iter();
+                    let labels = labels.map(|l| format!("{}={}", l.name, l.value)).collect();
+                    (labels, sample.value)
+                })
+                .collect();
+            samples.sort_by(|a: &(Vec<String>, f64), b| a.0.cmp(&b.0));
+            samples
+        };
+
+        let window = eval(&documented);
+        let label_sets: Vec<&[String]> = window.iter().map(|(labels, _)| &labels[..]).collect();
+        assert_eq!(
+            label_sets,
+            [["mode=all".to_string()], ["mode=gateway".to_string()]],
+            "one sample for each mode from `{documented}`"
+        );
+        for ((mode, ceiling), (_, seconds)) in servers.into_iter().zip(&window) {
+            let rate = |signal: &str| -> f64 {
+                let counter = "ravel_ingest_buffered_bytes_total";
+                let mode = mode_name(mode);
+                let rate = eval(&format!(
+                    "rate({counter}{{mode=\"{mode}\",signal=\"{signal}\"}}[1m])"
+                ));
+                assert_eq!(rate.len(), 1, "{mode} {signal}: {rate:?}");
+                assert!(rate[0].1 > 0.0, "{mode} {signal} has input: {rate:?}");
+                rate[0].1
+            };
+            let expected = ceiling as f64 / (rate("metrics") + rate("logs"));
+            assert!(
+                (seconds / expected - 1.0).abs() < 1e-9,
+                "{mode:?}: {seconds} s, not {expected} s"
+            );
+        }
+
+        let unsummed = documented.replacen("sum without (signal) ", "", 1);
+        assert_ne!(unsummed, documented, "the documented expression sums");
+        assert_eq!(eval(&unsummed), [], "no label sets match in `{unsummed}`");
+    }
+
     /// The `trigger` field of the `flush committed` line and the data-PUT
     /// series name the six triggers alike.
     #[test]
