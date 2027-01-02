@@ -25,6 +25,7 @@ use ravel_types::shard_for_log;
 mod support;
 
 const GAUGE: &str = "ravel_ingest_buffer_bytes{mode=\"gateway\"}";
+const PEAK: &str = "ravel_ingest_buffer_bytes_peak_1m{mode=\"gateway\"}";
 const UNWRITTEN: &str =
     "ravel_ingest_acknowledged_rows_unwritten{mode=\"gateway\",signal=\"logs\"}";
 
@@ -193,6 +194,11 @@ async fn readings(rule: &str) -> Readings {
     assert_eq!(release(&commits, |shard| shard == HELD_SHARD), 1);
     until_unwritten(&base, 0).await;
     let after = sample(&base, GAUGE).await;
+    assert_eq!(
+        sample(&base, PEAK).await,
+        before,
+        "the peak keeps the export's charge after the buffer has drained"
+    );
     support::stop(running).await;
     Readings {
         before,

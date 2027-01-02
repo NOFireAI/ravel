@@ -210,6 +210,7 @@ fn harness(
         ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
             crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
         ),
+        ingest_buffer_peaks: Default::default(),
         ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
             ravel_ingest::IngestByteBudgetLimit::Unlimited,
         ),
@@ -463,6 +464,7 @@ fn promql_harness_on(
         ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
             crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
         ),
+        ingest_buffer_peaks: Default::default(),
         ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
             ravel_ingest::IngestByteBudgetLimit::Unlimited,
         ),
@@ -1744,6 +1746,7 @@ fn sql_budget_harness(
         ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
             crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
         ),
+        ingest_buffer_peaks: Default::default(),
         ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
             ravel_ingest::IngestByteBudgetLimit::Unlimited,
         ),

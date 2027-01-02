@@ -2195,8 +2195,8 @@ fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestP
         "Seconds since the oldest row a shard holds arrived there, in an open buffer or in a \
          flush that has not ended, of a buffered or a strict write, by signal (ADR-5567). A \
          gauge, computed at the scrape; 0 when there is no such row or the clock went back. Unless \
-         the clock stepped back it can only be too old: a row written since the shard's last flush tick can \
-         still be the one it names. A row still in a shard's channel is not in it \
+         the clock stepped back it can only be too old: a row written since the shard's last \
+         flush tick can still be the one it names. A row still in a shard's channel is not in it \
          (ravel_ingest_shard_queue_depth). It keeps the buffered-mode rows of a shard actor \
          that a flush panic ended, as ravel_ingest_acknowledged_rows_unwritten does.",
         "gauge",
@@ -5092,8 +5092,8 @@ fn render_pending_strict_ack_family(
 
 /// The process-wide ingest buffer byte budget family (ADR-0069 decision 1,
 /// amended): the current gauge of estimated buffered bytes plus in-flight
-/// OTLP HTTP gzip and Remote Write snappy decode state, the configured
-/// ceiling, and the cumulative shed counter. Mode-only labeled like `render_ingest_concurrency_family`
+/// OTLP HTTP gzip and Remote Write snappy decode state, its peak of the last
+/// 60 s, the configured ceiling, and the cumulative shed counter. Mode-only labeled like `render_ingest_concurrency_family`
 /// above: the budget is a single gauge shared across metrics/logs/traces
 /// with no per-signal breakdown.
 ///
@@ -5101,12 +5101,10 @@ fn render_pending_strict_ack_family(
 /// (`--max-ingest-buffer-bytes 0`), matching the flag's own "0 = unlimited"
 /// convention; a scraper reads a `0` limit as "no ceiling", not "reject
 /// everything".
-fn render_ingest_buffer_budget_family(
+pub(crate) fn render_ingest_buffer_budget_family(
     out: &mut String,
     mode: Mode,
-    in_flight_bytes: u64,
-    ceiling: u64,
-    shed_total: u64,
+    budget: IngestBufferBudgetSnapshot,
 ) {
     write_header(
         out,
@@ -5118,7 +5116,19 @@ fn render_ingest_buffer_budget_family(
         out,
         "ravel_ingest_buffer_bytes",
         &[Label::Mode(mode)],
-        in_flight_bytes,
+        budget.in_flight_bytes,
+    );
+    write_header(
+        out,
+        "ravel_ingest_buffer_bytes_peak_1m",
+        "Highest value of ravel_ingest_buffer_bytes in the last 60 s, also of a charge that came and went between two scrapes (ADR-5567). In the first 60 s of the process it is the highest since start.",
+        "gauge",
+    );
+    write_sample(
+        out,
+        "ravel_ingest_buffer_bytes_peak_1m",
+        &[Label::Mode(mode)],
+        budget.peak_1m_bytes,
     );
     write_header(
         out,
@@ -5130,7 +5140,7 @@ fn render_ingest_buffer_budget_family(
         out,
         "ravel_ingest_buffer_bytes_limit",
         &[Label::Mode(mode)],
-        ceiling,
+        budget.ceiling,
     );
     write_header(
         out,
@@ -5142,7 +5152,7 @@ fn render_ingest_buffer_budget_family(
         out,
         "ravel_ingest_buffer_shed_total",
         &[Label::Mode(mode)],
-        shed_total,
+        budget.shed_total,
     );
 }
 
@@ -12325,13 +12335,7 @@ pub fn render(
     render_query_family(&mut out, mode, query_accounting);
     render_attribution_family(&mut out, mode, attribution);
     render_ingest_concurrency_family(&mut out, mode, ingest_concurrency_shed_total);
-    render_ingest_buffer_budget_family(
-        &mut out,
-        mode,
-        ingest_buffer_budget.in_flight_bytes,
-        ingest_buffer_budget.ceiling,
-        ingest_buffer_budget.shed_total,
-    );
+    render_ingest_buffer_budget_family(&mut out, mode, ingest_buffer_budget);
     render_pending_strict_ack_family(&mut out, mode, pending_strict_acks);
     if let Some(snapshot) = distrib {
         render_distrib_family(&mut out, mode, snapshot);
@@ -12358,14 +12362,30 @@ pub fn render(
     out
 }
 
-/// The three process-wide ingest byte budget readings the `/metrics` handler
+/// The four process-wide ingest byte budget readings the `/metrics` handler
 /// snapshots from [`ravel_ingest::IngestByteBudget`] at scrape time (ADR-0069).
 /// `ceiling` is `0` for unlimited, matching the flag's convention.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IngestBufferBudgetSnapshot {
     pub in_flight_bytes: u64,
+    /// The highest `in_flight_bytes` of the last 60 s.
+    pub peak_1m_bytes: u64,
     pub ceiling: u64,
     pub shed_total: u64,
+}
+
+impl IngestBufferBudgetSnapshot {
+    pub(crate) fn read(
+        budget: &ravel_ingest::IngestByteBudget,
+        peaks: &crate::ingest_buffer_watch::BufferPeaks,
+    ) -> Self {
+        IngestBufferBudgetSnapshot {
+            in_flight_bytes: budget.in_flight_bytes(),
+            peak_1m_bytes: peaks.peak_bytes(budget),
+            ceiling: budget.ceiling().unwrap_or(0),
+            shed_total: budget.shed_total(),
+        }
+    }
 }
 
 /// The process-wide pending strict-ack budget readings (ADR-2793 decision 4),
@@ -12510,6 +12530,9 @@ pub struct MetricsState {
     /// at scrape time for the `ravel_ingest_buffer_bytes` gauge, its limit, and
     /// the `ravel_ingest_buffer_shed_total` counter.
     pub ingest_buffer_budget: Arc<ravel_ingest::IngestByteBudget>,
+    /// The budget's marks of the last 60 ticks, for
+    /// `ravel_ingest_buffer_bytes_peak_1m`.
+    pub ingest_buffer_peaks: Arc<crate::ingest_buffer_watch::BufferPeaks>,
     /// The ADR-0071 distributed read fan-out counters. `Some` only
     /// when the process serves queries with `--distributed-query` on; `None`
     /// otherwise leaves the whole `ravel_distrib_*` family off the exposition.
@@ -12789,11 +12812,8 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
 
     let ingest_concurrency_shed_total = state.ingest_concurrency.shed_total();
 
-    let ingest_buffer_budget = IngestBufferBudgetSnapshot {
-        in_flight_bytes: state.ingest_buffer_budget.in_flight_bytes(),
-        ceiling: state.ingest_buffer_budget.ceiling().unwrap_or(0),
-        shed_total: state.ingest_buffer_budget.shed_total(),
-    };
+    let ingest_buffer_budget =
+        IngestBufferBudgetSnapshot::read(&state.ingest_buffer_budget, &state.ingest_buffer_peaks);
 
     // The three routers share one pending-ack budget, so the first present
     // router's snapshot is the process-wide figure; summing would count it
@@ -13188,6 +13208,7 @@ pub(crate) mod scrape_test_support {
             ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
                 crate::ingest_concurrency::IngestConcurrencyLimit::Unlimited,
             ),
+            ingest_buffer_peaks: Default::default(),
             ingest_buffer_budget: IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited),
             distrib: None,
             #[cfg(feature = "flight-sql")]
@@ -23144,6 +23165,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
                 crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
             ),
+            ingest_buffer_peaks: Default::default(),
             ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
                 ravel_ingest::IngestByteBudgetLimit::Unlimited,
             ),
@@ -23310,6 +23332,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             ingest_concurrency: crate::ingest_concurrency::IngestConcurrencyController::shared(
                 crate::ingest_concurrency::IngestConcurrencyLimit::Bounded(1024),
             ),
+            ingest_buffer_peaks: Default::default(),
             ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
                 ravel_ingest::IngestByteBudgetLimit::Unlimited,
             ),

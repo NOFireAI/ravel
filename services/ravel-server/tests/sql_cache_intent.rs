@@ -627,6 +627,7 @@ fn metrics_app(store: Arc<dyn ObjectStoreBackend>, cache: &ReadCache) -> Router 
             std::collections::HashSet::new(),
         )),
         metrics_tenant_allowlist: Arc::new(std::collections::HashSet::new()),
+        ingest_buffer_peaks: Default::default(),
         ingest_buffer_budget: ravel_ingest::IngestByteBudget::shared(
             ravel_ingest::IngestByteBudgetLimit::Unlimited,
         ),
