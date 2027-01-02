@@ -5093,9 +5093,9 @@ fn render_pending_strict_ack_family(
 /// The process-wide ingest buffer byte budget family (ADR-0069 decision 1,
 /// amended): the current gauge of estimated buffered bytes plus in-flight
 /// OTLP HTTP gzip and Remote Write snappy decode state, its peak of the last
-/// 60 s, the configured ceiling, and the cumulative shed counter. Mode-only labeled like `render_ingest_concurrency_family`
-/// above: the budget is a single gauge shared across metrics/logs/traces
-/// with no per-signal breakdown.
+/// 60 s, the configured ceiling, and the cumulative shed counter. Mode-only
+/// labeled like `render_ingest_concurrency_family` above: the budget is a
+/// single gauge shared across metrics/logs/traces with no per-signal breakdown.
 ///
 /// `ravel_ingest_buffer_bytes_limit` is `0` when the ceiling is unlimited
 /// (`--max-ingest-buffer-bytes 0`), matching the flag's own "0 = unlimited"
