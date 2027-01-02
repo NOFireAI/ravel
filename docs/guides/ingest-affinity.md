@@ -59,7 +59,9 @@ do not control it. Under the operator, set `spec.gateway.maxInflightFlushes`
 and `spec.gateway.maxInflightFlushesPerTenant` on the `RavelCluster` (see
 [kubernetes.md](kubernetes.md)). They render `--max-inflight-flushes` and
 `--max-inflight-flushes-per-tenant` onto the gateway Deployment; the server
-defaults are 8 <!-- pin: server:--max-inflight-flushes --> and `max(1, N - 1)`.
+defaults are 8 <!-- pin: server:--max-inflight-flushes --> and `max(1, N - 1)`. Both apply to metrics, logs and spans. On a
+server you start yourself, `--max-inflight-flushes-logs` sets the permits of
+logs alone.
 
 ## What it costs
 
