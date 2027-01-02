@@ -340,8 +340,8 @@ struct Ends {
     rows_uncommitted: u64,
 }
 
-/// [`run_load`], and checks that no flush is abandoned and that every admitted
-/// row is in a commit record once.
+/// [`run_load`], and checks that no flush is abandoned and that the commit
+/// records hold as many rows as were admitted.
 async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> Run {
     drive_and_read(config, window, rules, None).await.0
 }
@@ -1347,8 +1347,8 @@ fn all_puts_failed(
     }
 }
 
-/// Starts the run of `rules` by shard piece, each admitted row of which must
-/// be committed once.
+/// Starts the run of `rules` by shard piece, which must abandon no flush and
+/// commit as many rows as it admitted.
 fn ride(permits: u32, window: u64, rules: fn() -> Vec<HoldRule>) -> JoinHandle<(Run, Readings)> {
     let window = Duration::from_secs(window);
     on_a_thread(move || drive_and_read(by_shard_piece(permits), window, rules(), None))
@@ -1369,7 +1369,8 @@ fn ride_with_five_calls(
 }
 
 /// The pinned count of flushes is abandoned with the pinned rows, which are the
-/// rows of the objects that those flushes sent, and the rest is committed once.
+/// rows of the objects that those flushes sent, and as many rows are committed
+/// as were admitted less those.
 fn assert_abandons(ends: &Ends, flushes: u64, rows: u64) {
     assert!(ends.abandoned > 0);
     assert_eq!(ends.flushes_uncommitted, ends.abandoned);
