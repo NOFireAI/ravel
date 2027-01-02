@@ -120,14 +120,34 @@ log segments at once (`fetch_log_series`), and so does a `match[]` log
 selector on the series and label endpoints. Segments can finish in any order;
 their results are merged in snapshot order, so the samples, the counters and
 which failing segment's error is reported do not depend on the fan-out. The
-deadline, the byte and request budgets and the memory budget below are the
-exceptions: they can refuse a query at a different segment. A finished
+deadline, the byte and request budgets and what is already reserved of
+the memory budget below are the exceptions: they can refuse a query at a different segment. A finished
 segment keeps its place in the fan-out until it is merged. A decoded segment
 keeps only its matching samples while it waits, and it stops decoding at its
 first match past `max_samples` or `max_series`. Each object being read
 reserves its bytes against the process memory budget, which refuses a read
-that does not fit instead of waiting. A query that fits at a small fan-out can
-therefore be refused at a larger one with `FetchMemoryExhausted`.
+that does not fit instead of waiting. When a segment of a fan-out above 1 was
+refused, the selector starts no further segment once that segment is next to
+merge, lets the reads in flight finish, and reads the refused one again with no
+other read of this query in flight. A segment that waits for an earlier one to
+merge, because it holds a stream attribute blob that does not decode, keeps
+waiting and has no object bytes reserved
+(`a_refused_segment_does_not_wait_for_one_that_waits_for_its_merge`). The
+selector then reads its remaining segments one at
+a time, and a second time only those that were refused
+(`one_segment_is_in_flight_after_a_memory_refusal` and
+`only_segments_refused_by_the_memory_budget_are_read_twice` in
+`crates/ravel-query/tests/log_series.rs`). The query fails with
+`FetchMemoryExhausted` when one object read alone does not fit beside what is
+reserved already. A second read repeats the GETs the segment had issued before it
+was refused, none if the first one was refused. Those requests and bytes count
+against `max_s3_requests` and `max_bytes_scanned`, so under memory pressure a
+query close to one of these limits can exceed it at a fan-out above 1.
+
+The log lane's `serviceBatches` is `ceil(segment_count / promql_fetch_fanout)`
+per query, added to the metrics lane's
+(`log_service_batches_follow_the_promql_fan_out`). It does not model the shared
+GET permits or second reads.
 
 `padded_range`: the union, over every selector `plan_selectors` reports, of
 that selector's own fetch window (its lookback or matrix range, plus its
@@ -3729,8 +3749,10 @@ its own size before the next check fires.
 A log selector checks this bound and `max_s3_requests` after it merges each
 segment, against counters that include the segments still in flight
 (`fetch_log_series`). A query whose total is within the bound is not refused
-by these checks, and one whose total is over it is. The overshoot is up to
-`promql_fetch_fanout` segments, and the refusal can come at an earlier segment
+by these checks, and one whose total is over it is. The total includes the
+second read of a segment the memory budget refused ("Log selectors" above). The
+overshoot is up to
+`promql_fetch_fanout` segments and one second read, and the refusal can come at an earlier segment
 than one-at-a-time reads would give.
 
 An operator configures the budget in `ravel-server`'s `--limits-file`, the
@@ -5225,7 +5247,9 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   once. The engine does not dedupe across selectors, so an expression with
   N log selectors that all read one object counts that object N times
   (`two_log_selectors_on_api_v1_query_count_each_footer_once_per_selector`
-  in `crates/ravel-query/tests/log_series_engine.rs`). The metrics lane
+  in `crates/ravel-query/tests/log_series_engine.rs`). A log object that the
+  memory budget refused after its footer was decoded is opened again for its
+  second read ("Log selectors" above) and counts twice. The metrics lane
   fetches once per distinct matcher set (`distinct_plans_by_matcher`) and
   each such fetch opens its objects through the RSEG fetcher, so selectors
   with identical matchers share one count and selectors with different

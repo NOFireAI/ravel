@@ -313,14 +313,14 @@ pub struct LogSeriesRequest<'a> {
     /// Checked after each segment that issued a read is merged, in segment
     /// order, against what `accounting` holds at that moment. That figure
     /// includes the segments still in flight, so a query can overshoot the
-    /// limit by up to `fan_out` segments' bytes, and a query over the limit
+    /// limit by up to `fan_out` segments' bytes and one second read, and a query over the limit
     /// can be refused at an earlier segment than a `fan_out` of 1 refuses it
     /// at. A query whose total is within the limit is not refused, and one
     /// whose total is over it is. The total includes the second read of a
     /// segment the memory budget refused (see [`fetch_log_series`]).
     pub max_bytes_scanned: ByteLimit,
     /// Checked at the same point as `max_bytes_scanned`, with the same
-    /// overshoot of up to `fan_out` segments' requests.
+    /// overshoot of up to `fan_out` segments' requests and one second read.
     pub max_s3_requests: RequestLimit,
     /// Checked before a segment starts and after each block it decodes.
     pub deadline: Option<Instant>,
